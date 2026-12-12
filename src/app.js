@@ -485,7 +485,8 @@ async function loadConfig() {
     const o = document.createElement('option'); o.value = f; o.textContent = f; fmt.appendChild(o);
   }
   $('archive-fmt').title = '仅解压：' + cfg.extractOnly.join(', ');
-  // 进入压缩页即按默认格式置灰。
+  // 进压缩页按默认格式置灰并同步自定义分卷输入行。
+  applyVolumePreset();
   syncArchiveFormatOptions();
   await loadVault();
 }
@@ -644,7 +645,18 @@ function buildEntryTree(entries) {
       node = child;
     });
   }
+  computeNodeSizes(root);
   return root;
+}
+
+// 自底向上一次算出每个节点的解压后大小并缓存，避免渲染每行时重复递归整棵子树。
+// 口径与旧 nodeSize 一致：条目自带非零 Size 就用它，否则累加子目录大小。
+function computeNodeSizes(node) {
+  let childSum = 0;
+  for (const c of node.children.values()) childSum += computeNodeSizes(c);
+  const own = node.entry ? (Number(node.entry.Size) || 0) : 0;
+  node._size = own || childSum;
+  return node._size;
 }
 function treePaths(node, out) {
   out.push(node.path);
@@ -687,9 +699,8 @@ function displayName(node) {
   return node.name;
 }
 function nodeSize(node) {
-  let s = node.entry ? (Number(node.entry.Size) || 0) : 0;
-  if (!s) for (const c of node.children.values()) s += nodeSize(c);
-  return s;
+  // 建树时已自底向上算好并缓存，这里直接读取，避免逐行重复递归子树。
+  return node._size || 0;
 }
 // 包内所有条目的解压后总大小，与每行显示口径一致。
 function totalExtractSize() {
@@ -886,8 +897,13 @@ let monitorTimer = null;      // 面板打开时轮询任务列表
 let firstTaskSync = true;
 
 function describe(j) {
+  // 进行中的任务还没有 result，不能落到末尾的“完成”兜底，
+  // 否则状态明明是“进行中”，详情却显示“完成”，容易被误读为已结束。
+  if (!j.done) return j.stage || '';
   const r = j.result || {};
   if (j.cancelled) return '已停止';
+  if (j.confirmResolved === 'continued') return '已确认继续解压，任务已重新提交';
+  if (j.confirmResolved === 'cancelled') return '已取消解压';
   if (j.needConfirm && !j.ok) return j.error || '体积超限，等待确认';
   if (j.done && !j.ok) return '失败: ' + (j.error || '未知错误');
   if (r.dest) {
@@ -909,7 +925,8 @@ function describe(j) {
 function jobStatus(j) {
   if (j.queued && !j.done) return { text: '排队中', cls: 'queued' };
   if (!j.done) return { text: '进行中', cls: 'running' };
-  if (j.cancelled || (j.error && j.error.indexOf('已取消') >= 0)) return { text: '已停止', cls: 'cancelled' };
+  if (j.confirmResolved === 'continued') return { text: '已继续', cls: 'done' };
+  if (j.confirmResolved === 'cancelled' || j.cancelled || (j.error && j.error.indexOf('已取消') >= 0)) return { text: '已停止', cls: 'cancelled' };
   if (j.ok) return { text: '完成', cls: 'done' };
   if (j.needConfirm) return { text: '待确认', cls: 'queued' };
   if (j.needPassword) return { text: '需要密码', cls: 'failed' };
@@ -921,6 +938,16 @@ function fmtElapsed(sec) {
   const m = Math.floor(sec / 60), s = Math.floor(sec % 60);
   if (!m) return s + ' 秒';
   return m + ' 分 ' + s + ' 秒';
+}
+
+function taskMetaText(j) {
+  const pct = Math.round(j.progress || 0);
+  let s = '';
+  if (!j.done && j.stage) s += j.stage + ' · ';
+  s += pct + '%';
+  if (j.started) s += ' · 用时 ' + fmtElapsed(j.elapsed);
+  if (!j.done) s += ' · 正在处理，可随时停止';
+  return s;
 }
 
 function taskRow(j, expanded) {
@@ -948,9 +975,7 @@ function taskRow(j, expanded) {
 
   const meta = document.createElement('div');
   meta.className = 'task-meta muted';
-  const pct = Math.round(j.progress || 0);
-  meta.textContent = pct + '%' + (j.started ? ' · 用时 ' + fmtElapsed(j.elapsed) : '') +
-    (j.done ? '' : ' · 正在处理，可随时停止');
+  meta.textContent = taskMetaText(j);
 
   const detail = document.createElement('div');
   detail.className = 'task-detail';
@@ -993,7 +1018,7 @@ function taskRow(j, expanded) {
     retry.onclick = () => retryPasswordJob(j.id);
     actions.appendChild(retry);
   }
-  if (j.done && j.needConfirm && !j.ok && jobParams.has(j.id)) {
+  if (j.done && j.needConfirm && !j.ok) {
     const confirm = document.createElement('button');
     confirm.className = 'ghost task-confirm'; confirm.type = 'button';
     confirm.textContent = '查看并确认';
@@ -1034,9 +1059,8 @@ function updateTaskRow(row, j) {
   }
   const meta = row.querySelector('.task-meta');
   if (meta) {
-    const pct = Math.round(j.progress || 0);
-    meta.textContent = pct + '%' + (j.started ? ' · 用时 ' + fmtElapsed(j.elapsed) : '') +
-      (j.done ? '' : ' · 正在处理，可随时停止');
+    const t = taskMetaText(j);
+    if (meta.textContent !== t) meta.textContent = t;
   }
   const detail = row.querySelector('.task-detail');
   if (detail) { const t = describe(j); if (detail.textContent !== t) detail.textContent = t; }
@@ -1044,7 +1068,7 @@ function updateTaskRow(row, j) {
   if (actions) {
     const wantRetry = !!(j.done && j.needPassword && !j.ok && jobParams.has(j.id));
     const hasRetry = !!actions.querySelector('.task-retry');
-    const wantConfirm = !!(j.done && j.needConfirm && !j.ok && jobParams.has(j.id));
+    const wantConfirm = !!(j.done && j.needConfirm && !j.ok);
     const hasConfirm = !!actions.querySelector('.task-confirm');
     if (wantRetry !== hasRetry || wantConfirm !== hasConfirm) {
       const fresh = taskRow(j, row.classList.contains('expanded')).querySelector('.task-actions');
@@ -1133,11 +1157,11 @@ async function refreshTasks() {
               startJob(params.endpoint, withPassword(payload, pwd, encoding), params.title);
             }
           }, passwordModeForEndpoint(params.endpoint));
-        } else if (j.needConfirm && !j.ok && jobParams.has(j.id)) {
+        } else if (j.needConfirm && !j.ok) {
           seenJobs.add(j.id);
           showConfirm(j.error,
-            () => retrySizeConfirm(j.id, j.error, false),
-            () => toast('已取消解压'));
+            () => resolveSizeConfirm(j.id, 'continued'),
+            () => resolveSizeConfirm(j.id, 'cancelled'));
         } else if (j.needPassword && !j.ok) {
           seenJobs.add(j.id);
         } else {
@@ -1167,17 +1191,25 @@ function retryPasswordJob(id) {
   }, passwordModeForEndpoint(params.endpoint), null);
 }
 
-// 体积超限后由用户确认是否继续：reason=false 用弹窗消息，true 由按钮直接触发。
-function retrySizeConfirm(id, message, fromButton = true) {
-  const params = jobParams.get(id);
-  if (!params) { toast('无法继续：该任务的参数已不在当前会话中'); return; }
-  const doContinue = () => {
-    if (!params.endpoint || !params.payload) { toast('无法继续：该任务的参数不完整'); return; }
-    seenJobs.delete(id);   // 重新提交后当作新任务，允许再次提示结果。
-    startJob(params.endpoint, Object.assign({}, params.payload, { sizeConfirmed: true }), params.title);
-  };
-  if (fromButton) showConfirm(message || '该任务解压体积超过上限，是否继续解压？', doContinue, null);
-  else doContinue();
+// 体积超限任务的用户处置：由服务端按任务 id 保存参数并重新提交，
+// 前端重开（后端仍在）后依然可处理，不再依赖前端内存里的 jobParams。
+// mode: 'ask'=弹确认框（按钮触发）、'continue'=直接继续（自动弹框的确认回调）、'cancel'=直接取消。
+async function resolveSizeConfirm(id, action) {
+  seenJobs.add(id);   // 立即登记，避免轮询在请求返回前重复弹窗
+  try {
+    const r = await api('/api/resolve-confirm', 'POST', { id, action });
+    if (action === 'continued' && r.id) { seenJobs.add(r.id); startMonitor(); }
+    refreshTasks();
+    if (action === 'cancelled') toast('已取消解压');
+  } catch (e) {
+    toast('处理失败: ' + e.message);
+  }
+}
+function retrySizeConfirm(id, message) {
+  // "查看并确认"按钮：再次弹框，用户选择继续或取消。
+  showConfirm(message || '该任务解压体积超过上限，是否继续解压？',
+    () => resolveSizeConfirm(id, 'continued'),
+    () => resolveSizeConfirm(id, 'cancelled'));
 }
 
 function anyActiveJobs(jobs) {
@@ -1300,18 +1332,19 @@ $('src-path').addEventListener('input', syncArchiveButton);
 $('archive-fmt').onchange = () => { syncArchiveFormatOptions(); syncArchiveButton(); };
 $('archive-codepage').onchange = () => syncArchiveFormatOptions();
 $('volume').onchange = () => {
-  syncVolumeCustomRow();
+  applyVolumePreset();
   // 加密 ZIP 不落分卷：直接拒绝这次选择，避免静默丢弃密码或分卷。
   const zip = formatCapabilities($('archive-fmt').value).passwordEncoding;
   if (zip && archivePwd && volumeSelected()) {
     $('volume').value = '0';
-    syncVolumeCustomRow();
+    $('volume-size').value = '';
+    applyVolumePreset();
     toast('加密 ZIP 不支持分卷；如需分卷请先清除密码或改用 7z');
     return;
   }
   syncArchiveFormatOptions();
 };
-// 自定义数值/单位变化时重算按钮状态（空值等同于不分卷）。
+// 自定义数值/单位变化时只需刷新按钮状态，下拉仍是唯一入口。
 $('volume-size').addEventListener('input', syncArchiveButton);
 $('volume-unit').onchange = syncArchiveButton;
 let archivePwd = '';
@@ -1330,24 +1363,22 @@ function formatCapabilities(fmt) {
     passwordEncoding: fmt === 'zip'
   };
 }
-function volumeSelected() {
-  const v = $('volume').value;
-  if (v === 'custom') return !!customVolumeValue();
-  return v !== '' && !['0', '0b', '0k', '0m', '0g'].includes(v);
-}
-// 自定义分卷：数值 + 单位拼成 7-Zip 的 -v 参数，空值返回空串。
-function customVolumeValue() {
-  const n = ($('volume-size').value || '').trim();
-  if (!n || !(Number(n) > 0)) return '';
-  return n + $('volume-unit').value;
-}
-// 当前实际提交的分卷值：预设直接用选项值，自定义走输入行。
+// 分卷大小以下拉为准：预设值即 7-Zip 的 -v 参数（如 10m/1g）；"自定义…"时才用数值+单位。
 function selectedVolumeValue() {
-  return $('volume').value === 'custom' ? customVolumeValue() : $('volume').value;
+  const v = $('volume').value;
+  if (v === 'custom') {
+    const n = ($('volume-size').value || '').trim();
+    if (!n || !(Number(n) > 0)) return '';
+    return n + $('volume-unit').value;
+  }
+  return v === '0' ? '' : v;
 }
-// 显示/隐藏自定义分卷输入行。
-function syncVolumeCustomRow() {
-  $('volume-custom').hidden = $('volume').value !== 'custom';
+function volumeSelected() { return !!selectedVolumeValue(); }
+// 自定义输入行只在选择“自定义…”时显示；其余情况隐藏并保留上次填的数值。
+function applyVolumePreset() {
+  const custom = $('volume').value === 'custom';
+  $('volume-custom').hidden = !custom;
+  if (custom) $('volume-size').focus();
 }
 // 组合约束与 do_archive 的分支一一对应：传统编码 ZIP 不支持加密与分卷，加密 ZIP 不支持分卷。
 function archiveCaps() {
@@ -1374,18 +1405,19 @@ function syncArchiveFormatOptions(opts) {
   if (!fmtCaps.archiveCodepage && cp.value) { cp.value = ''; notes.push('文件名编码已重置为自动'); }
   const legacyCp = !!fmtCaps.archiveCodepage && !!cp.value;
   const zip = fmtCaps.passwordEncoding;
-  // 格式本身不支持分卷时清零，别把旧值留给下次切换。
-  if (!fmtCaps.volume && volume.value !== '0') {
-    volume.value = '0'; notes.push('该格式不支持分卷，已改为不分卷');
+  // 格式本身不支持分卷时清空输入，别把旧值留给下次切换。
+  const clearVolume = () => { volume.value = '0'; $('volume-size').value = ''; applyVolumePreset(); };
+  if (!fmtCaps.volume && volumeSelected()) {
+    clearVolume(); notes.push('该格式不支持分卷，已改为不分卷');
   }
   if (legacyCp) {
     if (archivePwd) {
       archivePwd = ''; archivePwdEnc = ''; syncArchivePwdButton();
       notes.push('非 UTF-8 文件名的 ZIP 不支持加密，已清除密码');
     }
-    if (volume.value !== '0') { volume.value = '0'; notes.push('非 UTF-8 文件名的 ZIP 不支持分卷，已改为不分卷'); }
-  } else if (zip && archivePwd && volume.value !== '0') {
-    volume.value = '0'; notes.push('加密 ZIP 不支持分卷，已改为不分卷');
+    if (volumeSelected()) { clearVolume(); notes.push('非 UTF-8 文件名的 ZIP 不支持分卷，已改为不分卷'); }
+  } else if (zip && archivePwd && volumeSelected()) {
+    clearVolume(); notes.push('加密 ZIP 不支持分卷，已改为不分卷');
   }
   if (!fmtCaps.password && archivePwd) {
     archivePwd = ''; archivePwdEnc = ''; syncArchivePwdButton();
@@ -1398,10 +1430,9 @@ function syncArchiveFormatOptions(opts) {
     : legacyCp ? '非 UTF-8 文件名的 ZIP 不支持分卷'
     : (zip && archivePwd) ? '加密 ZIP 不支持分卷，如需分卷请先清除密码或改用 7z' : '';
   setMuted(volume, !caps.volume, volTitle);
-  // 自定义分卷输入跟随分卷控件的可用状态。
+  // 分卷数值/单位输入跟随分卷控件的可用状态。
   $('volume-size').disabled = !caps.volume;
   $('volume-unit').disabled = !caps.volume;
-  syncVolumeCustomRow();
   setMuted(cp, !caps.archiveCodepage, caps.archiveCodepage ? '' : '非 UTF-8 文件名编码仅支持 ZIP');
   const pwdTitle = !fmtCaps.password
     ? '当前格式不支持加密，请改用 7z 或 zip'
@@ -1462,9 +1493,10 @@ $('btn-archive').onclick = async () => {
   // 置灰的项不再提交，避免后端按无效组合报错。
   const caps = archiveCaps();
   const volume = caps.volume ? selectedVolumeValue() : '';
-  // 选了自定义却没填有效数值时拒绝提交，避免静默不分卷。
-  if (caps.volume && $('volume').value === 'custom' && !volume) {
-    toast('请填写有效的分卷大小（正整数，单位 KB/MB/GB/B）'); return;
+  // 仅“自定义…”需要校验数值；预设值来自下拉，无需校验。
+  const volRaw = ($('volume').value === 'custom') ? ($('volume-size').value || '').trim() : '';
+  if (caps.volume && $('volume').value === 'custom' && !(Number(volRaw) > 0)) {
+    toast('请填写有效的分卷大小（正整数，单位 KB/MB/GB）'); return;
   }
   runJob('/api/archive', {
     sources: allSources, output: out || defaultOut(), fmt: $('archive-fmt').value,

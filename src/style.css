@@ -178,7 +178,7 @@ label.inline-field{
   white-space:nowrap;color:var(--muted);
 }
 label.inline-field select{min-width:88px}
-/* 编码框与压缩页保持同宽。 */
+/* 解压页编码框固定宽度；压缩页编码框在 grid 里按列宽自适应。 */
 #codepage{min-width:212px}
 /* 压缩页密码按钮与解压页同尺寸，设置后高亮。 */
 .pw-picker button{font-size:14px}
@@ -249,27 +249,31 @@ button.icon{padding:7px 10px;line-height:1}
 .grid label.check.inline{align-self:center;padding-top:14px}
 
 /* ---------- 源文件标签 ---------- */
-.chips{display:flex;gap:7px;flex-wrap:wrap;margin-top:10px}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:9px}
 .chips:empty{display:none}
 .chip{
-  display:inline-flex;align-items:center;gap:7px;
+  display:inline-flex;align-items:center;gap:6px;
   background:var(--accent-weak);color:var(--accent-ink);
-  border:1px solid color-mix(in srgb,var(--accent) 16%,transparent);
-  border-radius:999px;padding:4px 11px;font-size:12px;
+  border-radius:7px;padding:3px 9px;font-size:12px;
   max-width:100%;word-break:break-all;
 }
 .chip-name{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .chip-meta{font-size:11px;opacity:.8}
 .chip-x{
+  border:0;background:none;padding:0;
+  min-width:0;min-height:0;
+  font-size:14px;line-height:1;
   cursor:pointer;font-weight:700;flex:none;
-  opacity:.5;transition:opacity .15s,color .15s;
+  color:#93a5c8;
 }
-.chip-x:hover{opacity:1;color:var(--danger)}
+.chip-x:hover{color:var(--danger)}
 .chip.cant-volume{opacity:.55;border-style:dashed}
 .grid label.is-muted,.pw-picker.is-muted,.field.is-muted{opacity:.55}
 .field.is-muted select{cursor:not-allowed}
 .grid label.is-muted select,.pw-picker.is-muted button{cursor:not-allowed}
 
+/* 自定义分卷输入行仅在下拉选中“自定义…”时显示。 */
+#volume-custom[hidden]{display:none}
 /* 不支持分卷时在下方加小字说明。 */
 #file-fmt-tip{display:block;font-size:11px;color:var(--muted);margin-top:4px}
 #file-fmt-tip[hidden]{display:none}
@@ -528,11 +532,9 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
     font-size:16px; /* 16px 可防止 iOS 聚焦时自动放大页面 */
   }
   label{font-size:13px}
-  label.inline-field{width:100%}
-  label.inline-field select{flex:1;min-width:0}
-  /* 编码框独占整行。 */
-  .open-actions label.inline-field{flex-wrap:wrap}
-  .open-actions .inline-field select{flex:1 1 100%}
+  label.inline-field{width:100%;flex-wrap:wrap}
+  label.inline-field select{flex:1 1 100%;min-width:0}
+  /* 解压页三个 inline-field 独占整行，文字在上。 */
 
   .path-row input[type=text],.src-row input[type=text],
   .action-fields input[type=text]{
@@ -547,6 +549,9 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
   #vault-label{flex:0 1 180px;min-width:120px;max-width:220px}
 
   .grid{grid-template-columns:1fr;gap:12px}
+  /* 压缩页编码框独占整行，文字在上；两页 select 统一最小宽。 */
+  #archive-codepage-wrap{display:flex;flex-wrap:wrap;min-width:0}
+  #archive-codepage-wrap select{min-width:212px}
   .grid .grow{width:100%}
   /* 输入框整行，浏览按钮换行。 */
 
@@ -560,7 +565,9 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
     display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;
     overflow:hidden;word-break:break-all;
   }
-  .file-row input[type=checkbox]{width:19px;height:19px}
+  /* checkbox 保持 16px 视觉尺寸，整行可点：扩展勾选热区。 */
+  .file-row input[type=checkbox]{width:16px;height:16px;position:relative}
+  .file-row input[type=checkbox]::after{content:"";position:absolute;inset:-12px}
   .list-tools{gap:10px}
 
   .task-row{padding:12px}

@@ -535,11 +535,11 @@ check("partial cleanup keeps pre-existing volumes", _drop_partial_preserves_exis
 # 分卷兜底：拼接全部数字分卷后重试
 def _split_fallback_run7z(original):
     """模拟某些 7-Zip 构建从 .001 找不到后续分卷：首次列目录直接失败。"""
-    def wrapped(args, job=None, timeout=None, capture_log=True):
+    def wrapped(args, job=None, timeout=None, capture_log=True, **kwargs):
         lowered = [str(a).lower() for a in args]
         if "l" in lowered and any(a.endswith(".001") for a in lowered):
             return 2, "ERROR: Cannot open the file as [7z] archive\nUnexpected end of archive"
-        return original(args, job=job, timeout=timeout, capture_log=capture_log)
+        return original(args, job=job, timeout=timeout, capture_log=capture_log, **kwargs)
     return wrapped
 
 def _test_split_fallback_list():
@@ -1044,6 +1044,43 @@ def _test_zip_prefix_cache():
     return 'ZIP 前缀探测缓存命中与失效正常'
 check('zip prefix cache', _test_zip_prefix_cache)
 
+def _test_rar_prefix_cache():
+    """RAR 前缀探测按 (大小, mtime) 缓存，文件变化后重新探测。"""
+    p = write_file(ROOT + '/rar-cache.exe',
+                   b'MZ' + bytes(65534) + b'Rar!\x1a\x07\x01\x00' + bytes(64), 'wb')
+    server._RAR_PREFIX_CACHE.clear()
+    real = server._rar_prefix_offset_uncached
+    calls = []
+    def counting(path):
+        calls.append(path)
+        return real(path)
+    with reassign(server, _rar_prefix_offset_uncached=counting):
+        assert server.rar_prefix_offset(p) == 65536
+        assert server.rar_prefix_offset(p) == 65536
+        assert len(calls) == 1, '重复调用应命中缓存，实际 %d 次' % len(calls)
+        st = os.stat(p)
+        os.utime(p, (st.st_atime, st.st_mtime + 10))
+        assert server.rar_prefix_offset(p) == 65536
+        assert len(calls) == 2, '文件变化后应重新探测，实际 %d 次' % len(calls)
+    server._RAR_PREFIX_CACHE.clear()
+    return 'RAR 前缀探测缓存命中与失效正常'
+check('rar prefix cache', _test_rar_prefix_cache)
+
+def _test_plain_archive_skips_prefix_scan():
+    """普通 ZIP/RAR 头部魔数即可识别，不应触发读尾部的 ZIP 前缀扫描。"""
+    rar = write_file(ROOT + '/plain-skip.rar', b'Rar!\x1a\x07\x01\x00' + bytes(32), 'wb')
+    calls = []
+    real = server._zip_prefix_offset_uncached
+    def counting(path):
+        calls.append(path)
+        return real(path)
+    with reassign(server, _zip_prefix_offset_uncached=counting):
+        assert server.detect_format(ROOT + '/a.zip') == 'zip'
+        assert server.detect_format(rar) == 'rar5'
+        assert calls == [], '普通归档不应触发 ZIP 前缀扫描，实际 %d 次' % len(calls)
+    return '普通归档识别跳过前缀扫描'
+check('plain archive skips prefix scan', _test_plain_archive_skips_prefix_scan)
+
 def _test_parallel_cache():
     """并行数缓存到内存：重复读不碰磁盘，set_parallel 写盘后同步更新缓存。"""
     tmp = ROOT + '/parallel-cache.json'
@@ -1212,12 +1249,9 @@ def _test_disguised_rar():
     assert server.detect_format(path) == 'rar5', '应按文件头识别为 rar5'
     job = {}
     stripped, forced = server.sfx_archive_path(path, job)
-    assert forced == 'rar5' and stripped != path, '应切出干净的 RAR 副本并指定类型'
-    assert job.get('tempfiles') and os.path.exists(stripped)
-    with open(stripped, 'rb') as f:
-        assert f.read(8) == b'Rar!\x1a\x07\x01\x00'
-    for tmp in job['tempfiles']:
-        os.unlink(tmp)
+    assert forced == 'rar5', '应识别出 RAR5 并强制类型'
+    assert stripped == path, '直读设计：不复制整包剥前缀，返回原路径'
+    assert not job.get('tempfiles'), '直读设计不应产生临时副本'
     # 普通 RAR 文件开头就是标志，偏移应为 0。
     plain = write_file(ROOT + '/plain.rar', b'Rar!\x1a\x07\x01\x00' + bytes(32), 'wb')
     assert server.rar_prefix_offset(plain) == 0
@@ -1567,6 +1601,45 @@ def _test_tar_stream_size_bomb_rejected():
 check('tar stream size bomb rejected', _test_tar_stream_size_bomb_rejected)
 
 
+def _test_tar_stream_member_direct():
+    """按成员解压 tar.gz：只解出选中的文件，不落中间包、不写出其它成员。"""
+    import os as _os
+    p = write_file(ROOT + '/tar_member.tar.gz',
+                   _make_tar_gz([('keep.txt', 'file', b'KEEP'),
+                                 ('drop.txt', 'file', b'DROP'),
+                                 ('sub/nested.bin', 'file', b'NEST')]), 'wb')
+    dest = fresh_dir(ROOT + '/out_tar_member')
+    _os.makedirs(dest, exist_ok=True)
+    r = server.extract_tar_stream(job(), p, dest, ['keep.txt'], True, 1, None)
+    assert open(dest + '/keep.txt', 'rb').read() == b'KEEP', '选中成员应解出'
+    assert not _os.path.exists(dest + '/drop.txt'), '未选成员不应解出'
+    assert not _os.path.exists(dest + '/sub'), '未选目录不应解出'
+    # 直读设计：不应残留 YuZip-tar-* 临时目录
+    assert not any(n.startswith('YuZip-tar-') for n in _os.listdir(__import__('tempfile').gettempdir())), \
+        '按成员解压不应留下 YuZip-tar-* 临时目录'
+    return '按成员直解 tar.gz，无中间临时包'
+
+
+check('tar stream member direct extract', _test_tar_stream_member_direct)
+
+
+def _test_pump_pipeline_percent():
+    """_pump_pipeline parse_percent 解析 \\x08 覆盖刷新的进度并映射 job.progress。"""
+    import io as _io
+    j = job()
+    j['log'] = []
+    # 模拟 -bsp1 输出：多段百分比用退格刷新，最后一段才是当前值
+    stream = _io.BytesIO(b'  10%\x08\x08\x08  55%\x08\x08\x08 100%')
+    out = server._pump_pipeline(j, [], stream=stream, log=j['log'],
+                                collect=True, parse_percent=True)
+    assert j['progress'] == 100, '应取最后一段百分比作为进度: %r' % j['progress']
+    assert '100%' in out, 'collect 应返回原始输出: %r' % out
+    return 'parse_percent 解析退格刷新的进度到 100%'
+
+
+check('pump pipeline parse percent', _test_pump_pipeline_percent)
+
+
 def _test_size_confirm_bypass():
     """用户确认后跳过体积上限，但压缩比守卫仍生效。"""
     state = {"plain": 0, "packed": 64 * 1024 ** 3, "size_confirmed": True}
@@ -1628,6 +1701,71 @@ def _test_free_space_guard():
 
 
 check('extract free space guard', _test_free_space_guard)
+
+
+def _test_selected_size_guard():
+    """按成员解压时体积提醒按选中项估算，而非整包；目录含其下文件。"""
+    # 直接验证公共判定函数：整包 75 GiB 超限，但只选中一个 100 字节的小文件。
+    entries = [
+        {"Path": "big.bin", "Size": 75 * 1024 ** 3, "Folder": False},
+        {"Path": "small/a.txt", "Size": 100, "Folder": False},
+        {"Path": "small/b.txt", "Size": 200, "Folder": False},
+        {"Path": "small", "Size": 300, "Folder": True},
+    ]
+    link = lambda e: False
+    # 全量解压 -> 超限抛确认。
+    try:
+        server._check_archive_members(entries, 0, link, size_confirmed=False)
+    except server.SizeConfirmRequired as e:
+        assert e.size_bytes > 64 * 1024 ** 3
+    else:
+        raise AssertionError('整包超限未抛确认')
+    # 只选小文件 -> 100 字节，不超限。
+    size = server._check_archive_members(entries, 0, link, size_confirmed=False,
+                                         members=["small/a.txt"])
+    assert size == 100, '应按选中文件估算: %r' % size
+    # 选目录 -> 计入其下文件 300。
+    size = server._check_archive_members(entries, 0, link, size_confirmed=False,
+                                         members=["small"])
+    assert size == 300, '目录应计入其下文件: %r' % size
+    # 选不存在的成员 -> 回退整包口径（不误判成 0 绕过守卫）。
+    try:
+        server._check_archive_members(entries, 0, link, size_confirmed=False,
+                                      members=["nope"])
+    except server.SizeConfirmRequired:
+        pass
+    else:
+        raise AssertionError('无法匹配的成员应回退整包口径')
+    return '选中成员体积按实际选择估算，目录含子项，无法匹配回退整包'
+
+
+check('extract selected size guard', _test_selected_size_guard)
+
+
+def _test_size_guard_disk_fallback():
+    """l -slt 列不出成员体积时用归档磁盘大小兜底，避免静默放行超限包。"""
+    link = lambda e: False
+    # 空列表 + 超大归档：应抛 SizeConfirmRequired，体积取磁盘大小。
+    try:
+        server._check_archive_members([], 0, link, size_confirmed=False,
+                                      fallback_size=70 * 1024 ** 3)
+    except server.SizeConfirmRequired as e:
+        assert e.size_bytes == 70 * 1024 ** 3
+    else:
+        raise AssertionError('空列表 + 大归档未兜底拦截')
+    # 已确认继续：兜底不应再拦截。
+    size = server._check_archive_members([], 0, link, size_confirmed=True,
+                                         fallback_size=70 * 1024 ** 3)
+    assert size == 70 * 1024 ** 3
+    # 列表能拿到真实体积时以真实体积为准，不被兜底覆盖。
+    ents = [{'Path': 'a.bin', 'Size': 100, 'Folder': False}]
+    size = server._check_archive_members(ents, 0, link, size_confirmed=False,
+                                         members=['a.bin'], fallback_size=70 * 1024 ** 3)
+    assert size == 100
+    return '体积守卫磁盘大小兜底生效，已确认放行，真实体积优先'
+
+
+check('size guard disk-size fallback', _test_size_guard_disk_fallback)
 
 
 print("\n%d pass, %d fail" % (len(ok), len(fail)))

@@ -124,8 +124,8 @@
             <label for="volume">分卷大小</label>
             <select id="volume"><option value="0" selected>不分卷</option><option value="10m">10 MB</option><option value="50m">50 MB</option><option value="100m">100 MB</option><option value="500m">500 MB</option><option value="1g">1 GB</option><option value="4g">4 GB (FAT32)</option><option value="custom">自定义…</option></select>
             <span class="path-row" id="volume-custom" hidden>
-              <input id="volume-size" type="number" min="1" step="1" placeholder="输入大小" aria-label="分卷大小数值">
-              <select id="volume-unit" aria-label="分卷大小单位"><option value="m" selected>MB</option><option value="k">KB</option><option value="g">GB</option><option value="b">B</option></select>
+              <input id="volume-size" type="number" min="1" step="1" placeholder="留空不分卷" aria-label="分卷大小数值">
+              <select id="volume-unit" aria-label="分卷大小单位"><option value="k">KB</option><option value="m" selected>MB</option><option value="g">GB</option></select>
             </span>
             <span class="hint" id="file-fmt-tip"></span>
           </div>
