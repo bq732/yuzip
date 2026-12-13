@@ -26,11 +26,14 @@ function setSessionPassword(pwd, encoding, path) {
   sessionPasswordPath = path || '';
   updatePasswordHint();
 }
-// 只复用当前包的缓存密码，路径不符返回空。
+// 只复用当前包的缓存密码；未绑定包（用户先设密码、后开包）的密码也允许
+// 试用一次，成功后由调用方补绑到该路径，否则「先设密码再打开」永远不生效。
 function cachedPasswordFor(path) {
-  return sessionPassword && sessionPasswordPath === path
-    ? { password: sessionPassword, passwordEncoding: sessionPasswordEncoding }
-    : { password: '', passwordEncoding: '' };
+  if (!sessionPassword) return { password: '', passwordEncoding: '' };
+  if (sessionPasswordPath === path || !sessionPasswordPath) {
+    return { password: sessionPassword, passwordEncoding: sessionPasswordEncoding };
+  }
+  return { password: '', passwordEncoding: '' };
 }
 // 密码框排队，避免回调串台。
 let pendingQueue = [];
@@ -56,11 +59,18 @@ async function api(path, method = 'GET', payload = null, timeoutMs = 30000) {
   } catch (e) {
     if (e.name === 'AbortError') throw new Error('请求超时，请稍后重试');
     throw e;
+  }
+  let data = null;
+  // 响应体解析也算在超时窗口内：服务端迟迟不发 body 时同样要中止，
+  // 否则请求会永久挂起（任务轮询的 in-flight 标志也就再难复位）。
+  try {
+    data = await r.json();
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('请求超时，请稍后重试');
+    data = null;   // 空响应体或非 JSON 由下方按状态码处理
   } finally {
     clearTimeout(timer);
   }
-  let data = null;
-  try { data = await r.json(); } catch (e) { data = null; }
   if (!r.ok || (data && data.ok === false)) {
     const err = new Error((data && data.error) || ('HTTP ' + r.status));
     err.needPassword = !!(data && data.needPassword);
@@ -537,27 +547,40 @@ $('alert-ok').onclick = () => {
 };
 
 // 体积超限确认弹窗：继续 / 取消两个回调，点遮罩或 ESC 视为取消。
-let sizeConfirmOk = null, sizeConfirmCancel = null;
+// 多个任务同时超限时按到达顺序排队，避免后到的覆盖前一个的回调、
+// 用户点“继续”却把另一个任务确认掉（串任务）。
+const confirmQueue = [];
+let confirmCurrent = null;
+
 function showConfirm(message, onOk, onCancel) {
-  $('size-confirm-message').textContent = message || '';
-  sizeConfirmOk = onOk || null;
-  sizeConfirmCancel = onCancel || null;
+  confirmQueue.push({ message: message || '', onOk: onOk || null, onCancel: onCancel || null });
+  pumpConfirm();
+}
+
+function pumpConfirm() {
+  if (confirmCurrent) return;          // 已有一个在显示，等它收尾
+  const next = confirmQueue.shift();
+  if (!next) return;
+  confirmCurrent = next;
+  $('size-confirm-message').textContent = next.message;
   openModal('size-confirm-modal', '#size-confirm-ok');
 }
-$('size-confirm-ok').onclick = () => {
+
+function settleConfirm(which) {
+  const cur = confirmCurrent;
+  confirmCurrent = null;
   closeModal('size-confirm-modal');
-  const cb = sizeConfirmOk; sizeConfirmOk = null; sizeConfirmCancel = null;
-  if (cb) cb();
-};
-$('size-confirm-cancel').onclick = () => {
-  closeModal('size-confirm-modal');
-  const cb = sizeConfirmCancel; sizeConfirmOk = null; sizeConfirmCancel = null;
-  if (cb) cb();
-};
+  if (cur && cur[which]) cur[which]();
+  // 无论回调是否抛错都要推进队列，否则后续任务永远等不到确认。
+  pumpConfirm();
+}
+
+$('size-confirm-ok').onclick = () => settleConfirm('onOk');
+$('size-confirm-cancel').onclick = () => settleConfirm('onCancel');
 
 // 改路径即换包，清旧密码与旧列表，避免成员串包。
 function invalidateListing() {
-  if (sessionPassword && sessionPasswordPath !== $('open-path').value.trim()) clearSessionPassword();
+  if (sessionPassword && sessionPasswordPath && sessionPasswordPath !== $('open-path').value.trim()) clearSessionPassword();
   if (listing) { listing = null; renderListing(); }
 }
 
@@ -565,8 +588,8 @@ function invalidateListing() {
 async function doList(password, passwordEncoding) {
   const path = $('open-path').value.trim();
   if (!path) { toast('请先填写压缩包路径'); return; }
-  // 换包即丢弃旧包密码。
-  if (sessionPassword && sessionPasswordPath !== path) clearSessionPassword();
+  // 换包即丢弃旧包密码；已绑定到其它包的才清，未绑定的（先设密码后开包）保留试用。
+  if (sessionPassword && sessionPasswordPath && sessionPasswordPath !== path) clearSessionPassword();
   const cached = cachedPasswordFor(path);
   const usePwd = password || cached.password;
   const useEnc = password !== undefined
@@ -625,6 +648,8 @@ function humanSize(n) {
 let treeRoot = null;
 
 // 由扁平成员建树，中间目录按路径推断。
+// _expanded 只给顶层目录，深层默认折叠：几万条成员的包若全展开，一次就造出
+// 全量 DOM 且每次勾选都要遍历整棵树，界面会直接卡住。
 function buildEntryTree(entries) {
   const root = { name: '', path: '', folder: true, entry: null, children: new Map(), _expanded: true };
   for (const e of entries) {
@@ -637,7 +662,7 @@ function buildEntryTree(entries) {
       let child = node.children.get(part);
       if (!child) {
         child = { name: part, path: acc, folder: isLast ? !!e.Folder : true,
-                  entry: isLast ? e : null, children: new Map(), _expanded: true };
+                  entry: isLast ? e : null, children: new Map(), _expanded: i === 0 };
         node.children.set(part, child);
       } else if (isLast && e.Folder) {
         child.folder = true; child.entry = e;
@@ -651,40 +676,73 @@ function buildEntryTree(entries) {
 
 // 自底向上一次算出每个节点的解压后大小并缓存，避免渲染每行时重复递归整棵子树。
 // 口径与旧 nodeSize 一致：条目自带非零 Size 就用它，否则累加子目录大小。
-function computeNodeSizes(node) {
-  let childSum = 0;
-  for (const c of node.children.values()) childSum += computeNodeSizes(c);
-  const own = node.entry ? (Number(node.entry.Size) || 0) : 0;
-  node._size = own || childSum;
-  return node._size;
+// 自底向上累加体积。改成显式栈的迭代后序遍历：成员路径可以非常深
+// （畸形包甚至上千层），递归写法会直接把调用栈打爆。
+function computeNodeSizes(root) {
+  if (!root) return 0;
+  const stack = [[root, false]];
+  while (stack.length) {
+    const top = stack[stack.length - 1];
+    const node = top[0];
+    if (!top[1]) {
+      top[1] = true;                      // 标记为已展开子节点
+      for (const c of node.children.values()) stack.push([c, false]);
+      continue;
+    }
+    stack.pop();
+    let childSum = 0;
+    for (const c of node.children.values()) childSum += c._size || 0;
+    const own = node.entry ? (Number(node.entry.Size) || 0) : 0;
+    node._size = own || childSum;
+  }
+  return root._size || 0;
 }
+// 收集节点及其全部子孙路径。迭代版本：递归在深目录上会爆栈。
 function treePaths(node, out) {
-  out.push(node.path);
-  for (const c of node.children.values()) treePaths(c, out);
+  const stack = [node];
+  while (stack.length) {
+    const n = stack.pop();
+    out.push(n.path);
+    for (const c of n.children.values()) stack.push(c);
+  }
   return out;
 }
 function allTreePaths() {
   const out = [];
-  for (const c of treeRoot.children.values()) treePaths(c, out);
+  if (treeRoot) for (const c of treeRoot.children.values()) treePaths(c, out);
   return out;
 }
 // 自底向上算全树勾选态：一次遍历 O(n)，避免每行各走一遍子树。
 // 目录自身被直接勾选时视为整支选中，与 setNodeChecked 的行为一致。
+// 后序迭代统计勾选态：返回 路径→状态 的表，供行渲染直接查。
+// 用显式栈而非递归，深目录（畸形包可达上千层）不会打爆调用栈。
 function allTreeStates(selectedSet) {
   const set = selectedSet || new Set(listing.selected);
   const states = new Map();
-  const walk = (node) => {
-    let total = 1, hits = set.has(node.path) ? 1 : 0;
-    for (const c of node.children.values()) {
-      const child = walk(c);
-      total += child.total;
-      hits += child.hits;
+  if (!treeRoot) return states;
+  // 栈元素：[节点, 已展开子节点?, 累计总数, 命中数]
+  const stack = [];
+  for (const c of treeRoot.children.values()) stack.push([c, false, 1, set.has(c.path) ? 1 : 0]);
+  while (stack.length) {
+    const top = stack[stack.length - 1];
+    const node = top[0];
+    if (!top[1]) {
+      top[1] = true;
+      for (const c of node.children.values()) {
+        stack.push([c, false, 1, set.has(c.path) ? 1 : 0]);
+      }
+      continue;
     }
-    const st = hits === 0 ? 'unchecked' : (hits === total ? 'checked' : 'partial');
-    states.set(node.path, st);
-    return { total, hits };
-  };
-  if (treeRoot) for (const c of treeRoot.children.values()) walk(c);
+    stack.pop();
+    let total = top[2], hits = top[3];
+    for (const c of node.children.values()) {
+      // 子节点已在弹出时把结果写到 map 里，这里按累计值取回。
+      total += c._treeTotal || 0;
+      hits += c._treeHits || 0;
+    }
+    node._treeTotal = total; node._treeHits = hits;
+    states.set(node.path, hits === 0 ? 'unchecked' : (hits === total ? 'checked' : 'partial'));
+  }
   return states;
 }
 function treeCheckedState(node, states) {
@@ -737,12 +795,11 @@ function refreshTreeChecks() {
   $('btn-extract').disabled = !listing || !listing.entries || !listing.entries.length;
   updateSelCount();
 }
-function renderTreeNode(node, container, depth, states) {
+function makeTreeRow(node, depth, states, sel) {
   const row = document.createElement('div');
   row.className = 'file-row tree-row';
   row.dataset.path = node.path;
   row.style.paddingLeft = (6 + depth * 16) + 'px';
-  const sel = document.createElement('input'); sel.type = 'checkbox';
   const st = treeCheckedState(node, states);
   sel.checked = st === 'checked'; sel.indeterminate = st === 'partial';
   sel.onchange = () => setNodeChecked(node, sel.checked);
@@ -750,7 +807,13 @@ function renderTreeNode(node, container, depth, states) {
   const tog = document.createElement('span'); tog.className = 'tree-toggle';
   if (node.children.size) {
     tog.textContent = node._expanded ? '▾' : '▸';
-    tog.onclick = () => { node._expanded = !node._expanded; renderTree(); };
+    tog.setAttribute('role', 'button');
+    tog.setAttribute('tabindex', '0');
+    tog.setAttribute('aria-label', (node._expanded ? '折叠 ' : '展开 ') + displayName(node));
+    tog.onclick = () => toggleTreeNode(node);
+    tog.onkeydown = (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleTreeNode(node); }
+    };
   }
   row.appendChild(tog);
   const name = document.createElement('span');
@@ -763,20 +826,40 @@ function renderTreeNode(node, container, depth, states) {
   const sz = document.createElement('span'); sz.className = 'file-size muted';
   sz.textContent = humanSize(nodeSize(node));
   row.appendChild(sz);
-  container.appendChild(row);
-  if (node.children.size && node._expanded) {
-    const kids = [...node.children.values()];
-    kids.sort((a, b) => (b.folder - a.folder) || a.name.localeCompare(b.name));
-    for (const c of kids) renderTreeNode(c, container, depth + 1, states);
-  }
+  return row;
 }
+
+function sortKids(node) {
+  const kids = [...node.children.values()];
+  kids.sort((a, b) => (b.folder - a.folder) || a.name.localeCompare(b.name));
+  return kids;
+}
+
+// 展开/折叠单个目录只重画它的子树，几万条成员时不必整棵树重建。
+function toggleTreeNode(node) {
+  node._expanded = !node._expanded;
+  renderTree();
+}
+
+// 迭代渲染：显式栈代替递归，深度不再受调用栈限制；
+// 先攒进 DocumentFragment 再一次性入 DOM，减少重排次数。
 function renderTree() {
   const fl = $('filelist'); const top = fl.scrollTop;
   fl.innerHTML = '';
   const states = allTreeStates();
-  const kids = [...treeRoot.children.values()];
-  kids.sort((a, b) => (b.folder - a.folder) || a.name.localeCompare(b.name));
-  for (const c of kids) renderTreeNode(c, fl, 0, states);
+  const frag = document.createDocumentFragment();
+  // 栈元素：[节点, 深度]；push 顺序反转后即为显示顺序。
+  const stack = [];
+  for (const c of sortKids(treeRoot).reverse()) stack.push([c, 0]);
+  while (stack.length) {
+    const [node, depth] = stack.pop();
+    const sel = document.createElement('input'); sel.type = 'checkbox';
+    frag.appendChild(makeTreeRow(node, depth, states, sel));
+    if (node.children.size && node._expanded) {
+      for (const c of sortKids(node).reverse()) stack.push([c, depth + 1]);
+    }
+  }
+  fl.appendChild(frag);
   fl.scrollTop = top;
   // 全选框跟随实际勾选，部分选中时半选。
   refreshTreeChecks();
@@ -1283,6 +1366,7 @@ $('btn-list').onclick = () => doList();
 $('codepage').onchange = () => { if ($('open-path').value.trim()) doList(); };
 
 let extracting = false;
+let archiving = false;
 $('btn-extract').onclick = async () => {
   if (extracting) return;
   const path = $('open-path').value.trim();
@@ -1352,6 +1436,8 @@ let archivePwdEnc = '';
 // 以 /api/config 的 archiveCapabilities 为准，未就绪时同规则兜底：
 // 仅 7z/zip 可加密，仅 zip 可自定义编码。
 const ZIP_LIKE = ['zip','jar','whl','apk','epub','docx','xlsx','pptx','odt','ods','odp'];
+// 单流单文件格式：只能压一个文件，界面与后端都按此提前拦截。
+const SINGLE_STREAM_FORMATS = ['xz', 'bz2', 'gz'];
 const VOLUME_OK_FORMATS = ['7z','zip','tar.gz','tgz','tar.bz2','tbz2','tar.xz','txz','jar','whl','apk','epub','docx','xlsx','pptx','odt','ods','odp'];
 function formatCapabilities(fmt) {
   if (cfg && cfg.archiveCapabilities && cfg.archiveCapabilities[fmt]) return cfg.archiveCapabilities[fmt];
@@ -1485,10 +1571,22 @@ $('btn-archive-pwd').onclick = () => {
   }, 'archive');
 };
 $('btn-archive').onclick = async () => {
+  // 与解压按钮同理：慢网下双击会起两个任务写同一输出文件。
+  if (archiving) return;
   const out = $('archive-out').value.trim();
   const typed = $('src-path').value.split(',').map(s => s.trim()).filter(Boolean);
   const allSources = [...new Set([...sources, ...typed])];
   if (!allSources.length) { toast('请先添加要压缩的文件或文件夹'); return; }
+  // xz/bz2/gz 是单流单文件格式：7-Zip 遇到目录或多个源会直接报退出码 2，
+  // 提前拦住并给出可操作的建议，别让用户对着看不懂的输出猜原因。
+  const curFmt = $('archive-fmt').value;
+  if (SINGLE_STREAM_FORMATS.includes(curFmt)) {
+    const anyDir = allSources.some(s => sourceStats[s] && sourceStats[s].dir);
+    if (allSources.length > 1 || anyDir) {
+      toast(curFmt + ' 只能压缩单个文件，目录或多个文件请改用 tar.' + curFmt);
+      return;
+    }
+  }
   sources = allSources; $('src-path').value = ''; refreshSources();
   // 置灰的项不再提交，避免后端按无效组合报错。
   const caps = archiveCaps();
@@ -1498,16 +1596,21 @@ $('btn-archive').onclick = async () => {
   if (caps.volume && $('volume').value === 'custom' && !(Number(volRaw) > 0)) {
     toast('请填写有效的分卷大小（正整数，单位 KB/MB/GB）'); return;
   }
-  runJob('/api/archive', {
-    sources: allSources, output: out || defaultOut(), fmt: $('archive-fmt').value,
-    level: Number($('level').value), threads: Number($('ar-threads').value),
-    volume: volume,
-    password: caps.password ? (archivePwd || null) : null,
-    passwordEncoding: caps.passwordEncoding ? (archivePwdEnc || '') : '',
-    archiveCodepage: caps.archiveCodepage ? $('archive-codepage').value : '',
-    overwrite: $('ar-overwrite').checked,
-    autoRename: $('ar-auto-rename').checked
-  }, '压缩 ' + allSources.length + ' 项');
+  archiving = true; $('btn-archive').disabled = true;
+  try {
+    await runJob('/api/archive', {
+      sources: allSources, output: out || defaultOut(), fmt: $('archive-fmt').value,
+      level: Number($('level').value), threads: Number($('ar-threads').value),
+      volume: volume,
+      password: caps.password ? (archivePwd || null) : null,
+      passwordEncoding: caps.passwordEncoding ? (archivePwdEnc || '') : '',
+      archiveCodepage: caps.archiveCodepage ? $('archive-codepage').value : '',
+      overwrite: $('ar-overwrite').checked,
+      autoRename: $('ar-auto-rename').checked
+    }, '压缩 ' + allSources.length + ' 项');
+  } finally {
+    archiving = false; $('btn-archive').disabled = false;
+  }
 };
 $('btn-clear-tasks').onclick = async () => {
   try { await api('/api/jobs/clear', 'POST', {}); renderTaskList(); toast('已清除'); }
@@ -1537,7 +1640,8 @@ async function pickInto(target, directory, multiple) {
   if (picked && picked.length) {
     target.value = [...new Set(picked)].join(', ');
     // 换包则清掉旧密码。
-    if (target === $('open-path') && sessionPassword && sessionPasswordPath !== target.value.trim()) {
+    if (target === $('open-path') && sessionPassword && sessionPasswordPath
+        && sessionPasswordPath !== target.value.trim()) {
       clearSessionPassword();
     }
     if (target === $('open-path')) invalidateListing();

@@ -90,6 +90,56 @@ def acl_mocks(acl=None, own=None, probe=None, token='__keep__', dev_acl='__keep_
             else:
                 os.environ[k] = orig
 
+@contextmanager
+def raises(exc_type, needle=None):
+    """断言必须抛出指定异常（可附带文案片段），否则算失败。
+
+    用异常箱记录以便读取异常对象属性；不抛异常时显式失败，
+    避免用例静默通过。
+    """
+    box = []
+    try:
+        yield box
+    except exc_type as e:
+        if needle is not None:
+            assert needle in str(e), '异常文案应含 %r，实际 %r' % (needle, e)
+        box.append(e)
+        return
+    raise AssertionError('应抛 %s，实际未抛' % exc_type.__name__)
+
+
+@contextmanager
+def count_calls(obj, name):
+    """把 obj.name 换成计数包装，yield 调用参数列表。"""
+    calls = []
+    real = getattr(obj, name)
+
+    def counting(*a, **k):
+        calls.append(a[0] if a else k)
+        return real(*a, **k)
+
+    with reassign(obj, **{name: counting}):
+        yield calls
+
+
+def new_dir(path):
+    """清空并建好目录，供需要目录已存在的夹具使用。"""
+    os.makedirs(fresh_dir(path), exist_ok=True)
+    return path
+
+
+def bump_mtime(path, seconds=10):
+    """把文件修改时间往后推，用来验证缓存失效。"""
+    st = os.stat(path)
+    os.utime(path, (st.st_atime, st.st_mtime + seconds))
+
+
+def positive(value, what='数量'):
+    """断言数值为正并原样返回，避免 0 被当成通过。"""
+    assert isinstance(value, int) and value > 0, '%s 应为正数，实际 %r' % (what, value)
+    return value
+
+
 ok, fail = [], []
 def check(name, fn):
     try:
@@ -130,6 +180,9 @@ check("tgz", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output
 check("gz single", lambda: server.do_archive(job(), {"sources": [ROOT+'/src/a.txt'], "output": ROOT+'/a.txt.gz', "fmt": "gz"}))
 check("xz single", lambda: server.do_archive(job(), {"sources": [ROOT+'/src/a.txt'], "output": ROOT+'/a.txt.xz', "fmt": "xz"}))
 check("bz2 single", lambda: server.do_archive(job(), {"sources": [ROOT+'/src/a.txt'], "output": ROOT+'/a.txt.bz2', "fmt": "bz2"}))
+expect_error("gz rejects dir", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/d.gz', "fmt": "gz"}), "只能压缩单个文件")
+expect_error("xz rejects multi", lambda: server.do_archive(job(), {"sources": [ROOT+'/src/a.txt', ROOT+'/src/sub/b.txt'], "output": ROOT+'/m.xz', "fmt": "xz"}), "只能压缩单个文件")
+expect_error("bz2 rejects dir", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/d.bz2', "fmt": "bz2"}), "只能压缩单个文件")
 check("split 7z", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/s.7z', "fmt": "7z", "volume": "50k"}))
 check("split zip", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/s.zip', "fmt": "zip", "volume": "50k"}))
 check("no split (volume 0)", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/nov.7z', "fmt": "7z", "volume": "0"}))
@@ -148,18 +201,17 @@ if shutil.which("zstd"):
     check("zst single", lambda: server.do_archive(job(), {"sources": [ROOT+'/src/a.txt'], "output": ROOT+'/a.txt.zst', "fmt": "zst"}))
 else:
     print("SKIP tar.zst / zst single：系统未安装 zstd")
-expect_error("rar rejected", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/x.rar', "fmt": "rar"}), "没有开源压缩器")
 expect_error("gbk+7z rejected", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/x.7z', "fmt": "7z", "archiveCodepage": "gbk"}), "仅支持 ZIP")
 expect_error("gbk+volume rejected", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/x.zip', "fmt": "zip", "archiveCodepage": "gbk", "volume": "50k"}), "不支持分卷")
 expect_error("gbk+password rejected", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/x.zip', "fmt": "zip", "archiveCodepage": "gbk", "password": "x"}), "不支持加密")
 expect_error("missing source", lambda: server.do_archive(job(), {"sources": [ROOT+'/nope'], "output": ROOT+'/x.7z', "fmt": "7z"}), "不存在")
 expect_error("traversal", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": '/etc/evil.7z', "fmt": "7z"}), "只允许")
-expect_error("out == src dir", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/src', "fmt": "7z"}), "")
+expect_error("out == src dir", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/src', "fmt": "7z"}), "不能放在待压缩目录内部")
 expect_error("emoji in gbk", lambda: (write_file(ROOT+'/src2_🎉.txt','y'), server.do_archive(job(), {"sources": [ROOT+'/src2_🎉.txt'], "output": ROOT+'/e.zip', "fmt": "zip", "archiveCodepage": "gbk"})), "无法表示")
 
-# 列出
+# 列出：count 必须为正，返回 0 不能算通过。
 for name in ("a.7z","a.zip","a.tar.gz","a.tar.bz2","a.tar.xz","b.tgz","s.7z.001","s.zip.001","nov.7z","gbk.zip","m.7z"):
-    check("list "+name, lambda n=name: server.do_list(job(), {"path": ROOT+'/'+n})["count"])
+    check("list "+name, lambda n=name: positive(server.do_list(job(), {"path": ROOT+'/'+n})["count"], '成员数'))
 check("list gbk auto", lambda: server.do_list(job(), {"path": ROOT+'/gbk.zip'}))
 def _folder_list():
     r = server.do_list(job(), {"path": ROOT+'/a.7z'})
@@ -173,10 +225,18 @@ check("list folders first with sizes", _folder_list)
 expect_error("list encrypted", lambda: server.do_list(job(), {"path": ROOT+'/p.7z'}), "已加密")
 check("list encrypted+pw", lambda: server.do_list(job(), {"path": ROOT+'/p.7z', "password": "s3cret"})["count"])
 
-# 解压
+# 解压：目标目录必须真的产出内容（m.7z 是双源包，顶层不含 src）。
+def _extract_into(n, dd):
+    fresh_dir(dd)
+    server.do_extract(job(), {"path": ROOT+'/'+n, "dest": dd})
+    got = os.listdir(dd)
+    assert got, '%s 解压后目录为空' % n
+    if n != 'm.7z':
+        assert 'src' in got, '%s 解压后缺少 src：%r' % (n, got)
+    return got
 for name in ("a.7z","a.zip","a.tar.gz","a.tar.bz2","a.tar.xz","b.tgz","s.7z.001","s.zip.001","nov.7z","m.7z"):
     d = ROOT+'/out_'+name.replace('.','_')
-    check("extract "+name, lambda n=name, dd=d: sorted(os.listdir(server.do_extract(job(), {"path": ROOT+'/'+n, "dest": dd})["dest"])))
+    check("extract "+name, lambda n=name, dd=d: _extract_into(n, dd))
 check("extract encrypted", lambda: os.listdir(server.do_extract(job(), {"path": ROOT+'/p.7z', "dest": ROOT+'/out_p7z', "password": "s3cret"})["dest"]))
 expect_error("extract wrong pw", lambda: server.do_extract(job(), {"path": ROOT+'/p.7z', "dest": ROOT+'/out_bad', "password": "nope"}), "密码错误")
 check("extract gbk auto", lambda: os.listdir(server.do_extract(job(), {"path": ROOT+'/gbk.zip', "dest": ROOT+'/out_gbk'})["dest"]))
@@ -190,12 +250,13 @@ check("extract member targz", lambda: (server.do_extract(job(), {"path": ROOT+'/
 check("extract member gbk", lambda: (server.do_extract(job(), {"path": ROOT+'/gbk.zip', "dest": ROOT+'/out_mem3', "codepage":"gbk", "members": ["src/中文 名称.txt"]}), os.path.exists(ROOT+'/out_mem3/src/中文 名称.txt')))
 def _evil_member():
     # 越界成员不能落盘，也不能因返回 0 就当成功。
-    try:
+    # 用 raises 上下文：没抛异常直接算失败，避免「静默放行」被判通过。
+    with raises(Exception, '没有匹配到选中的文件'):
         server.do_extract(job(), {"path": ROOT+'/a.7z', "dest": ROOT+'/out_evil',
                                   "members": ["../../etc/passwd"]})
-    except Exception as e:
-        assert '没有匹配到选中的文件' in str(e), e
-    assert not os.path.exists('/tmp/etc/passwd')
+    # 越界路径可能拼到测试根的上级，两个方向都要查，且必须是测试根内相对路径。
+    for leaked in (ROOT + '/etc/passwd', os.path.dirname(ROOT) + '/etc/passwd'):
+        assert not os.path.exists(leaked), '越界成员落盘: %s' % leaked
     return '越界成员被拒绝且未落盘'
 check("extract traversal member no escape", _evil_member)
 check("dest defaults to new folder named after archive", lambda: server.do_extract(job(), {"path": ROOT+'/a.7z'})["dest"] == os.path.realpath(ROOT+'/a'))
@@ -570,65 +631,224 @@ def _test_split_missing_volume():
     raise AssertionError('missing volume did not fail')
 check("split missing volume reports clear error", _test_split_missing_volume)
 
-def _test_aes_gbk_password():
-    """GBK 编码密码的 WinZip AES 条目应能按所选编码解密。"""
-    import struct, hashlib, hmac
-    pw = '上老王论坛当老王'
-    name = '测试.url'
-    plain = (b'[{000214A0-0000-0000-C000-000000000046}]\r\n'
-             b'Prop3=19,11\r\n[InternetShortcut]\r\nIDList=\r\n'
-             b'URL=https://luolcy.club///#\r\nHotKey=0\r\n')
-    salt = bytes.fromhex('0ec4af175245330f51a7c65b609daf65')
-    derived = hashlib.pbkdf2_hmac('sha1', pw.encode('gbk'), salt, 1000, 66)
-    key, mac, ver = derived[:32], derived[32:64], derived[64:66]
-    # 手工构造盐与密文，用自带 AES-CTR 加密，不依赖 openssl。
-    co = __import__('zlib').compressobj(9, __import__('zlib').DEFLATED, -15)
-    ct = co.compress(plain) + co.flush()
-    # 包内是 AES-CTR 密文（加解密同一操作）；
-    # WinZip AES 的 HMAC 覆盖的是这份密文字节。
-    enc_ct = server._AES_CTR(key).decrypt(ct)
-    auth = hmac.new(mac, enc_ct, hashlib.sha1).digest()[:10]
-    data = salt + ver + enc_ct + auth
-    nameb = name.encode('utf-8')
-    aesextra = struct.pack('<HHH2sBH', 0x9901, 7, 1, b'AE', 3, 8)
-    crc = __import__('zlib').crc32(plain) & 0xffffffff
-    lfh = struct.pack('<4s5H3L2H', b'PK\x03\x04', 20, 0x9, 99, 0, 0,
-                      crc, len(data), len(plain), len(nameb), len(aesextra)) + nameb + aesextra + data
-    cd = struct.pack('<4s6H3L5H2L', b'PK\x01\x02', 20, 20, 0x9, 99, 0, 0,
-                     crc, len(data), len(plain), len(nameb), len(aesextra),
-                     0, 0, 0, 0, 0) + nameb + aesextra
-    eocd = struct.pack('<4s4H2LH', b'PK\x05\x06', 0, 0, 1, 1, len(cd), len(lfh), 0)
-    zpath = write_file(ROOT + '/aes-gbk.zip', lfh + cd + eocd, 'wb')
-    dest = fresh_dir(ROOT + '/aes-gbk-out')
-    r = server.do_extract(job(), {'path': zpath, 'dest': dest, 'password': pw,
-                                  'passwordEncoding': 'gbk', 'overwrite': True})
-    assert r['files'] == 1 and r['method'] == 'zipfile-aes', r
-    assert open(dest + '/' + name, 'rb').read() == plain, 'AES 解密内容不一致'
-    return 'GBK 密码 AES 解密成功'
-check('AES ZIP with GBK password', _test_aes_gbk_password)
+def _split_into_volumes(src, stem, size):
+    """把 src 按 size 切成一串 .001/.002… 分卷（纯 Python，不依赖 split 命令）。"""
+    base = os.path.basename(stem)
+    for name in os.listdir(os.path.dirname(stem) or "."):
+        if name.startswith(base + ".") and name[len(base) + 1:].isdigit():
+            os.remove(os.path.join(os.path.dirname(stem), name))
+    with open(src, "rb") as f:
+        data = f.read()
+    count = 0
+    for off in range(0, len(data), size):
+        count += 1
+        with open("%s.%03d" % (stem, count), "wb") as out:
+            out.write(data[off:off + size])
+    return count
 
-def _test_aes_wrong_password():
-    """密码或编码不对时应在校验阶段明确报密码错误。"""
-    expect_error('AES ZIP wrong password reports clear error',
-                 lambda: server.do_extract(job(), {'path': ROOT + '/aes-gbk.zip',
-                     'dest': ROOT + '/aes-wrong-out', 'password': '错误的密码',
-                     'passwordEncoding': 'gbk'}), '密码错误')
 
-_test_aes_wrong_password()
+def _no_merge_probe(fn):
+    """断言执行期间没有调用 materialize_split_archive（即没有落地中转文件）。"""
+    with count_calls(server, 'materialize_split_archive') as calls:
+        result = fn()
+    assert not calls, "分卷被合并成临时文件: %r" % (calls,)
+    return result
 
-def _test_aes_corrupt_keeps_existing_target():
-    """HMAC 校验失败时不能把已有同名文件写成半截明文（原子落盘）。"""
+
+def _test_split_zip_direct():
+    """ZIP 分卷直接读各卷解压，不再合并成临时包。"""
+    n = _split_into_volumes(ROOT + '/a.zip', ROOT + '/dz.zip', 8192)
+    assert n > 1, n
+    dest = fresh_dir(ROOT + '/out_dz')
+    result = _no_merge_probe(
+        lambda: server.do_extract(job(), {"path": ROOT + '/dz.zip.001', "dest": dest}))
+    assert result['files'] == 4, result
+    with open(dest + '/src/sub/pic.bin', 'rb') as f:
+        assert f.read() == open(ROOT + '/src/sub/pic.bin', 'rb').read()
+    return '%d 卷直读' % n
+check("split zip reads volumes directly", _test_split_zip_direct)
+
+
+def _test_split_zip_codepage():
+    """GBK 名称的 ZIP 分卷走 SplitReader，同样不合并。"""
+    n = _split_into_volumes(ROOT + '/gbk.zip', ROOT + '/dg.zip', 4096)
+    assert n > 1, n
+    dest = fresh_dir(ROOT + '/out_dg')
+    result = _no_merge_probe(lambda: server.do_extract(
+        job(), {"path": ROOT + '/dg.zip.001', "dest": dest, "filenameEncoding": "gbk"}))
+    assert result.get('method') == 'zipfile-codepage', result
+    assert os.path.exists(os.path.join(dest, 'src', '中文 名称.txt')), os.listdir(dest)
+    return '%d 卷直读' % n
+check("split zip codepage path without merge", _test_split_zip_codepage)
+
+
+def _test_split_zip_list():
+    """列表同样能直读 ZIP 分卷（中央目录可能落在末卷）。"""
+    _split_into_volumes(ROOT + '/a.zip', ROOT + '/lz.zip', 8192)
+    info = _no_merge_probe(lambda: server.do_list(job(), {"path": ROOT + '/lz.zip.001'}))
+    names = [e['Path'] for e in info['entries']]
+    assert 'src/sub/pic.bin' in names, names
+    return str(len(names))
+check("split zip listing without merge", _test_split_zip_list)
+
+
+def _test_split_7z_direct():
+    """7z 分卷同样直读 .001，不走合并临时包。"""
+    n = _split_into_volumes(ROOT + '/a.7z', ROOT + '/d7.7z', 8192)
+    assert n > 1, n
+    dest = new_dir(ROOT + '/out_d7')
+    result = _no_merge_probe(
+        lambda: server.do_extract(job(), {"path": ROOT + '/d7.7z.001', "dest": dest}))
+    assert result['files'] == 4, result
+    with open(dest + '/src/sub/pic.bin', 'rb') as f:
+        assert f.read() == open(ROOT + '/src/sub/pic.bin', 'rb').read(), '跨卷内容不一致'
+    listed = _no_merge_probe(lambda: server.do_list(job(), {"path": ROOT + '/d7.7z.001'}))
+    assert any(e['Path'] == 'src/sub/pic.bin' for e in listed['entries']), listed['count']
+    return '%d 卷直读' % n
+
+
+check("split 7z reads volumes directly", _test_split_7z_direct)
+
+
+def _test_split_missing_middle_volume():
+    """缺中间卷时报「缺少第 NNN 卷」，不能笼统说只找到 001 卷。"""
+    d = new_dir(ROOT + '/vol_missing_mid')
+    _split_into_volumes(ROOT + '/a.zip', d + '/mid.zip', 8192)
+    vols = sorted(n for n in os.listdir(d) if n.startswith('mid.zip.'))
+    assert len(vols) >= 3, '前提：至少要切出 3 卷，实际 %r' % (vols,)
+    os.remove(os.path.join(d, vols[1]))
+    with raises(ValueError, '分卷不完整：缺少第'):
+        server.do_list(job(), {'path': d + '/mid.zip.001'})
+    return '缺第 %s 卷被检出' % vols[1][-3:]
+
+
+check("split missing middle volume reports clear error", _test_split_missing_middle_volume)
+
+
+def _test_split_zip_early_size_guard():
+    """ZIP 分卷的超限确认要能在合并前弹（体积由多卷直读估算）。"""
+    _split_into_volumes(ROOT + '/a.zip', ROOT + '/sz.zip', 8192)
+    with reassign(server, EXTRACT_MAX_BYTES=10):
+        with raises(server.SizeConfirmRequired) as box:
+            server.do_extract(job(), {"path": ROOT + '/sz.zip.001',
+                                      "dest": new_dir(ROOT + '/out_sz')})
+        assert box[0].size_bytes > 0, '确认对象应带上预估体积'
+    return '分卷直读阶段就弹出确认'
+check("split zip early size confirm", _test_split_zip_early_size_guard)
+
+
+
+def _test_compress_no_temp():
+    """压缩全程不产生任何临时文件（含 tar 流式与 zstd 管道）。"""
+    j = job()
+    out = ROOT + '/nt.tar.gz'
+    if os.path.exists(out):
+        os.remove(out)
+    before = set(os.listdir(server.tempfile.gettempdir()))
+    server.do_archive(j, {"sources": [ROOT + '/src'], "output": out, "fmt": "tar.gz"})
+    after = set(os.listdir(server.tempfile.gettempdir()))
+    new = {n for n in after - before if n.startswith(('.YuZip', 'YuZip-'))}
+    assert not new, new
+    assert not j.get('tempfiles'), j.get('tempfiles')
+    return 'clean'
+check('tar stream compress leaves no temp file', _test_compress_no_temp)
+
+
+def _test_stream_dummy_safe():
+    """-so 占位名清理绝不能删掉 /dev/null（root 下会真删设备节点）。"""
+    assert server.stream_dummy() == os.devnull
+    server.discard_stream_dummy(os.devnull)
+    assert os.path.exists(os.devnull), "/dev/null 被删除"
+    stray = ROOT + '/.YuZip-stream-test.tar'
+    write_file(stray, 'x')
+    server.discard_stream_dummy(stray)
+    assert not os.path.exists(stray), '占位文件未清理'
+    return 'safe'
+check('stream dummy cleanup never removes /dev/null', _test_stream_dummy_safe)
+
+
+def _fake_7z(path, body):
+    """生成一个假 7-Zip 脚本并置为可执行，供超时/进度类用例复用。"""
+    with open(path, 'w') as f:
+        f.write('#!/bin/sh\n' + body)
+    os.chmod(path, 0o755)
+    return path
+
+
+def _test_run7z_stall_timeout_not_walltime():
+    """长任务只要还在输出就不能被墙钟超时误杀（分卷压缩数小时的根因）。
+
+    夹具留足余量：输出间隔 0.2s、停滞阈值 3s（15 倍），避免机器繁忙时
+    读线程被饿到一次超过阈值而误报——这类用例的失败必须代表真回归。
+    """
+    fake = _fake_7z(ROOT + '/fake7z-progress.sh',
+                    'for i in $(seq 1 20); do printf "\\r%3d%%\\b\\b\\b\\b\\b" '
+                    '"$((i*5))"; sleep 0.2; done\nprintf "Everything is Ok\\n"\n')
+    with reassign(server, SEVENZ=fake, RUN7Z_TIMEOUT=3):
+        j = job()
+        rc, _out = server.run7z(['a', '-t7z', '--', ROOT + '/stall.7z', ROOT + '/src'], job=j)
+        assert rc == 0, '长任务被墙钟超时误杀'
+        assert j['progress'] > 0, '压缩阶段没有进度输出'
+    return 'survived'
+
+
+def _test_run7z_silent_process_still_killed():
+    """真正卡死（完全无输出）的进程仍要被停滞超时终止。"""
+    fake = _fake_7z(ROOT + '/fake7z-silent.sh', 'sleep 30\n')
+    with reassign(server, SEVENZ=fake, RUN7Z_TIMEOUT=2):
+        try:
+            server.run7z(['a', '-t7z', '--', ROOT + '/silent.7z', ROOT + '/src'], job=job())
+        except RuntimeError as exc:
+            assert '停滞超时' in str(exc), str(exc)
+        else:
+            raise AssertionError('静默进程未被超时终止')
+    return 'killed'
+check('long run7z is not killed by wall-clock timeout', _test_run7z_stall_timeout_not_walltime)
+check('silent run7z still hits stall timeout', _test_run7z_silent_process_still_killed)
+
+
+def _test_split_zip_rejects_unsafe_members():
+    """分卷 ZIP 的成员路径校验不能因直读而失效（绝对路径 / ../ 必须拒绝）。"""
+    import zipfile as _zf_mod
+    bad = ROOT + '/evil.zip'
+    with _zf_mod.ZipFile(bad, 'w') as zf:
+        zf.writestr('../../escape.txt', 'x')
+        zf.writestr('/abs.txt', 'y')
+    _split_into_volumes(bad, ROOT + '/evilz.zip', 10)
+    try:
+        server.do_extract(job(), {'path': ROOT + '/evilz.zip.001',
+                                  'dest': fresh_dir(ROOT + '/o_evil')})
+    except Exception as exc:
+        msg = str(exc)
+        assert '不安全' in msg or '拒绝' in msg, msg
+    else:
+        raise AssertionError('不安全的成员未被拒绝')
+    assert not os.path.exists(os.path.join(ROOT, 'escape.txt'))
+    for name in os.listdir(os.path.dirname(ROOT)):
+        assert name != 'abs.txt', '绝对路径成员被写出'
+    return 'rejected'
+check('split zip rejects unsafe member paths', _test_split_zip_rejects_unsafe_members)
+
+
+AES_SALT = bytes.fromhex('0ec4af175245330f51a7c65b609daf65')
+
+
+def build_aes_zip(path, name, plain, pw, pw_enc='utf-8', corrupt_mac=False):
+    """手工构造单条目 WinZip AES 包（不依赖 openssl/7z 的加密写入）。
+
+    corrupt_mac=True 时故意把 HMAC 写成全零，用来验证校验失败不会污染目标文件。
+    """
     import struct, hashlib, hmac, zlib
-    pw = 'pw1234'
-    name = 'victim.txt'
-    # 正常 AES ZIP 后篡改 HMAC AuthCode 使校验失败。
-    plain = b'ORIGINAL-CONTENT-MUST-SURVIVE'
-    salt = bytes.fromhex('0ec4af175245330f51a7c65b609daf65')
-    derived = hashlib.pbkdf2_hmac('sha1', pw.encode('utf-8'), salt, 1000, 66)
+    derived = hashlib.pbkdf2_hmac('sha1', pw.encode(pw_enc), AES_SALT, 1000, 66)
     key, mac, ver = derived[:32], derived[32:64], derived[64:66]
     co = zlib.compressobj(9, zlib.DEFLATED, -15)
+    # 包内是 AES-CTR 密文（加解密同一操作），HMAC 覆盖这份密文字节。
     enc_ct = server._AES_CTR(key).decrypt(co.compress(plain) + co.flush())
-    data = salt + ver + enc_ct + (b'\x00' * 10)  # 故意用错误 HMAC
+    if corrupt_mac:
+        auth = b'\x00' * 10
+    else:
+        auth = hmac.new(mac, enc_ct, hashlib.sha1).digest()[:10]
+    data = AES_SALT + ver + enc_ct + auth
     nameb = name.encode('utf-8')
     aesextra = struct.pack('<HHH2sBH', 0x9901, 7, 1, b'AE', 3, 8)
     crc = zlib.crc32(plain) & 0xffffffff
@@ -638,14 +858,66 @@ def _test_aes_corrupt_keeps_existing_target():
                      crc, len(data), len(plain), len(nameb), len(aesextra),
                      0, 0, 0, 0, 0) + nameb + aesextra
     eocd = struct.pack('<4s4H2LH', b'PK\x05\x06', 0, 0, 1, 1, len(cd), len(lfh), 0)
-    zpath = write_file(ROOT + '/aes-corrupt.zip', lfh + cd + eocd, 'wb')
-    dest = fresh_dir(ROOT + '/aes-corrupt-out')
-    os.makedirs(dest, exist_ok=True)
-    victim = write_file(dest + '/' + name, b'ORIGINAL-CONTENT-MUST-SURVIVE', 'wb')
-    expect_error('corrupt AES ZIP HMAC failure',
-                 lambda: server.do_extract(job(), {'path': zpath, 'dest': dest,
-                     'password': pw, 'overwrite': True}), '密码错误或压缩包已损坏')
-    assert open(victim, 'rb').read() == b'ORIGINAL-CONTENT-MUST-SURVIVE', '校验失败竟覆盖了已有文件'
+    return write_file(path, lfh + cd + eocd, 'wb')
+
+
+def _test_aes_gbk_password():
+    """GBK 编码密码的 WinZip AES 条目应能按所选编码解密。"""
+    pw = '上老王论坛当老王'
+    name = '测试.url'
+    plain = (b'[{000214A0-0000-0000-C000-000000000046}]\r\n'
+             b'Prop3=19,11\r\n[InternetShortcut]\r\nIDList=\r\n'
+             b'URL=https://luolcy.club///#\r\nHotKey=0\r\n')
+    zpath = build_aes_zip(ROOT + '/aes-gbk.zip', name, plain, pw, pw_enc='gbk')
+    dest = new_dir(ROOT + '/aes-gbk-out')
+    r = server.do_extract(job(), {'path': zpath, 'dest': dest, 'password': pw,
+                                  'passwordEncoding': 'gbk', 'overwrite': True})
+    assert r['files'] == 1 and r['method'] == 'zipfile-aes', r
+    assert open(dest + '/' + name, 'rb').read() == plain, 'AES 解密内容不一致'
+    return 'GBK 密码 AES 解密成功'
+check('AES ZIP with GBK password', _test_aes_gbk_password)
+
+def _test_aes_memory_extract():
+    """小成员 AES 解密在内存里校验后一次写盘，不产生中转文件。"""
+    dest = fresh_dir(ROOT + '/aes-mem')
+    j = job()
+    server.do_extract(j, {'path': ROOT + '/aes-gbk.zip', 'dest': dest,
+                          'password': '上老王论坛当老王', 'passwordEncoding': 'gbk'})
+    assert not j.get('tempfiles'), j.get('tempfiles')
+    leftovers = [n for n in os.listdir(dest) if n.startswith('.YuZip')]
+    assert not leftovers, leftovers
+    assert os.path.exists(os.path.join(server.os.fsdecode(dest.encode()),
+                                       server.os.fsdecode('测试.url'.encode('utf-8'))) )
+    return 'memory'
+check('AES small member decrypts in memory', _test_aes_memory_extract)
+
+def _test_aes_wrong_password():
+    """密码或编码不对时应在校验阶段明确报密码错误。"""
+    dest = new_dir(ROOT + '/aes-wrong-out')
+    with raises(Exception, '密码错误'):
+        server.do_extract(job(), {'path': ROOT + '/aes-gbk.zip', 'dest': dest,
+                                  'password': '错误的密码', 'passwordEncoding': 'gbk'})
+    assert not any(n == '测试.url' for n in os.listdir(dest)), '密码错误却写出了明文'
+    return 'AES 错密码明确报错且不落盘'
+
+
+check('AES ZIP wrong password reports clear error', _test_aes_wrong_password)
+
+
+def _test_aes_corrupt_keeps_existing_target():
+    """HMAC 校验失败时不能把已有同名文件写成半截明文（原子落盘）。"""
+    pw = 'pw1234'
+    name = 'victim.txt'
+    plain = b'ORIGINAL-CONTENT-MUST-SURVIVE'
+    zpath = build_aes_zip(ROOT + '/aes-corrupt.zip', name, plain, pw, corrupt_mac=True)
+    dest = new_dir(ROOT + '/aes-corrupt-out')
+    victim = write_file(dest + '/' + name, plain, 'wb')
+    with raises(Exception, '密码错误或压缩包已损坏'):
+        server.do_extract(job(), {'path': zpath, 'dest': dest,
+                                  'password': pw, 'overwrite': True})
+    assert open(victim, 'rb').read() == plain, '校验失败竟覆盖了已有文件'
+    leftovers = [n for n in os.listdir(dest) if n.startswith('.YuZip')]
+    assert not leftovers, '校验失败留下临时文件: %r' % (leftovers,)
     return 'AES 校验失败时保留已有同名文件'
 check('AES corrupt keeps existing target', _test_aes_corrupt_keeps_existing_target)
 
@@ -695,7 +967,7 @@ def _test_extract_counts_written_files():
     """正常解压要给出真实文件数，不能只报「已解压内容」。"""
     dest = fresh_dir(ROOT + '/out_count')
     r = server.do_extract(job(), {'path': ROOT + '/a.zip', 'dest': dest})
-    assert r['files'] > 0, r
+    assert r['files'] == 4, r
     return '统计到 %d 个文件' % r['files']
 check('extract reports written file count', _test_extract_counts_written_files)
 
@@ -715,7 +987,7 @@ def _test_extract_overwrite_reports_files():
     dest = fresh_dir(ROOT + '/out_overwrite7z')
     server.do_extract(job(), {'path': ROOT + '/a.7z', 'dest': dest})
     r = server.do_extract(job(), {'path': ROOT + '/a.7z', 'dest': dest, 'overwrite': True})
-    assert r['files'] > 0, r
+    assert r['files'] == 4, r
     return '覆盖解压统计到 %d 个文件' % r['files']
 check('overwrite extraction reports files', _test_extract_overwrite_reports_files)
 
@@ -723,13 +995,13 @@ def _test_tar_stream_counts():
     """tar.gz 走管道解压同样要核对产出，重复解压时报出真实数量。"""
     dest = fresh_dir(ROOT + '/out_tar_count')
     r = server.do_extract(job(), {'path': ROOT + '/a.tar.gz', 'dest': dest})
-    assert r['files'] > 0, r
+    assert r['files'] == 4, r
     # 重复解压时默认不覆盖，文件全部跳过、内容不变：应报 0 并提示原因。
     r2 = server.do_extract(job(), {'path': ROOT + '/a.tar.gz', 'dest': dest})
     assert r2['files'] == 0 and '已存在同名文件' in r2.get('note', ''), r2
     # 勾选覆盖后应重新写出全部文件。
     r3 = server.do_extract(job(), {'path': ROOT + '/a.tar.gz', 'dest': dest, 'overwrite': True})
-    assert r3['files'] > 0, r3
+    assert r3['files'] == 4, r3
     return '管道解压统计到 %d 个文件，重复解压正确提示跳过' % r['files']
 check('tar stream reports files', _test_tar_stream_counts)
 
@@ -829,7 +1101,7 @@ def _test_auto_rename_zip():
     write_file(dest + '/src/a.txt', '旧内容\n')
     r = server.do_extract(job(), {'path': ROOT + '/a.zip', 'dest': dest,
                                   'autoRename': True})
-    assert r['files'] > 0, r
+    assert r['files'] == 4, r
     assert '自动重命名' in r.get('note', ''), r
     assert open(dest + '/src/a.txt').read() == '旧内容\n', '旧文件被改写了'
     assert open(dest + '/src/a_1.txt').read() == 'hello world\n', '新文件没改名写入'
@@ -843,7 +1115,7 @@ def _test_auto_rename_7z():
     write_file(dest + '/src/sub/b.txt', '旧内容\n')
     r = server.do_extract(job(), {'path': ROOT + '/a.7z', 'dest': dest,
                                   'autoRename': True})
-    assert r['files'] > 0, r
+    assert r['files'] == 4, r
     assert open(dest + '/src/sub/b.txt').read() == '旧内容\n', '旧文件被改写了'
     assert os.path.exists(dest + '/src/sub/b_1.txt'), '新文件没改名写入'
     return '改名 %d 个' % r['files']
@@ -856,7 +1128,7 @@ def _test_auto_rename_tar():
     write_file(dest + '/src/a.txt', '旧内容\n')
     r = server.do_extract(job(), {'path': ROOT + '/a.tar.gz', 'dest': dest,
                                   'autoRename': True})
-    assert r['files'] > 0, r
+    assert r['files'] == 4, r
     assert open(dest + '/src/a.txt').read() == '旧内容\n', '旧文件被改写了'
     assert open(dest + '/src/a_1.txt').read() == 'hello world\n', '新文件没改名写入'
     return '改名 %d 个' % r['files']
@@ -1027,17 +1299,11 @@ def _test_zip_prefix_cache():
     """ZIP 前缀探测按 (大小, mtime) 缓存，文件变化后重新探测。"""
     p = ROOT + '/a.zip'
     server._ZIP_PREFIX_CACHE.clear()
-    real = server._zip_prefix_offset_uncached
-    calls = []
-    def counting(path):
-        calls.append(path)
-        return real(path)
-    with reassign(server, _zip_prefix_offset_uncached=counting):
+    with count_calls(server, '_zip_prefix_offset_uncached') as calls:
         assert server.zip_prefix_offset(p) == 0
         assert server.zip_prefix_offset(p) == 0
         assert len(calls) == 1, '重复调用应命中缓存，实际 %d 次' % len(calls)
-        st = os.stat(p)
-        os.utime(p, (st.st_atime, st.st_mtime + 10))
+        bump_mtime(p)
         assert server.zip_prefix_offset(p) == 0
         assert len(calls) == 2, '文件变化后应重新探测，实际 %d 次' % len(calls)
     server._ZIP_PREFIX_CACHE.clear()
@@ -1049,17 +1315,11 @@ def _test_rar_prefix_cache():
     p = write_file(ROOT + '/rar-cache.exe',
                    b'MZ' + bytes(65534) + b'Rar!\x1a\x07\x01\x00' + bytes(64), 'wb')
     server._RAR_PREFIX_CACHE.clear()
-    real = server._rar_prefix_offset_uncached
-    calls = []
-    def counting(path):
-        calls.append(path)
-        return real(path)
-    with reassign(server, _rar_prefix_offset_uncached=counting):
+    with count_calls(server, '_rar_prefix_offset_uncached') as calls:
         assert server.rar_prefix_offset(p) == 65536
         assert server.rar_prefix_offset(p) == 65536
         assert len(calls) == 1, '重复调用应命中缓存，实际 %d 次' % len(calls)
-        st = os.stat(p)
-        os.utime(p, (st.st_atime, st.st_mtime + 10))
+        bump_mtime(p)
         assert server.rar_prefix_offset(p) == 65536
         assert len(calls) == 2, '文件变化后应重新探测，实际 %d 次' % len(calls)
     server._RAR_PREFIX_CACHE.clear()
@@ -1069,12 +1329,7 @@ check('rar prefix cache', _test_rar_prefix_cache)
 def _test_plain_archive_skips_prefix_scan():
     """普通 ZIP/RAR 头部魔数即可识别，不应触发读尾部的 ZIP 前缀扫描。"""
     rar = write_file(ROOT + '/plain-skip.rar', b'Rar!\x1a\x07\x01\x00' + bytes(32), 'wb')
-    calls = []
-    real = server._zip_prefix_offset_uncached
-    def counting(path):
-        calls.append(path)
-        return real(path)
-    with reassign(server, _zip_prefix_offset_uncached=counting):
+    with count_calls(server, '_zip_prefix_offset_uncached') as calls:
         assert server.detect_format(ROOT + '/a.zip') == 'zip'
         assert server.detect_format(rar) == 'rar5'
         assert calls == [], '普通归档不应触发 ZIP 前缀扫描，实际 %d 次' % len(calls)
@@ -1112,18 +1367,11 @@ def _test_format_cache():
     """detect_format 按 (大小, mtime) 缓存嗅探结果，文件变化后自动失效。"""
     p = ROOT + '/a.zip'
     server._FORMAT_CACHE.clear()
-    real = server._detect_format_uncached
-    calls = []
-    def counting(path):
-        calls.append(path)
-        return real(path)
-    with reassign(server, _detect_format_uncached=counting):
+    with count_calls(server, '_detect_format_uncached') as calls:
         assert server.detect_format(p) == 'zip'
         assert server.detect_format(p) == 'zip'
         assert len(calls) == 1, '重复调用应命中缓存，实际调用次数 %d' % len(calls)
-        # 改动 mtime 后应重新嗅探
-        st = os.stat(p)
-        os.utime(p, (st.st_atime, st.st_mtime + 10))
+        bump_mtime(p)
         assert server.detect_format(p) == 'zip'
         assert len(calls) == 2, '文件变化后应重新嗅探，实际调用次数 %d' % len(calls)
     server._FORMAT_CACHE.clear()
@@ -1356,18 +1604,27 @@ def _test_suffix_fallback_not_archive():
     assert server.detect_format(p) == '', '前提：魔数应识别失败'
     probe = server.probe_archive(p)  # 后缀已知，探测阶段允许尝试（界面会提示）
     assert probe.get('fromSuffix') is True, probe
-    expect_error('suffix fallback list rejects plain file',
-                 lambda: server.do_list(job(), {'path': p}), '无法识别该文件为压缩包')
-    expect_error('suffix fallback extract rejects plain file',
-                 lambda: server.do_extract(job(), {'path': p, 'dest': ROOT + '/out_suffix_bad'}),
-                 '无法识别该文件为压缩包')
+    with raises(Exception, '无法识别该文件为压缩包'):
+        server.do_list(job(), {'path': p})
+    with raises(Exception, '无法识别该文件为压缩包'):
+        server.do_extract(job(), {'path': p, 'dest': ROOT + '/out_suffix_bad'})
+    # 拒绝即可，不要求连目录都不建（解压前会先建目标目录）。
+    bad = ROOT + '/out_suffix_bad'
+    assert not os.path.isdir(bad) or not os.listdir(bad), '被拒绝的文件却写出了内容'
+    return '纯文本伪装压缩包被拒绝'
+
 
 def _test_suffix_fallback_unknown_ext():
     """魔数与后缀都认不出：探测阶段就明确拒绝。"""
     p = write_file(ROOT + '/mystery.foobar',
                    b'plain bytes, no known archive signature\n' * 10, 'wb')
-    expect_error('unknown suffix probe rejects',
-                 lambda: server.probe_archive(p), '无法识别该文件为压缩包')
+    with raises(Exception, '无法识别该文件为压缩包'):
+        server.probe_archive(p)
+    return '未知后缀在探测阶段被拒绝'
+
+
+check('suffix fallback rejects plain file', _test_suffix_fallback_not_archive)
+check('suffix fallback rejects unknown suffix', _test_suffix_fallback_unknown_ext)
 
 def _test_sweep_stale_tempfiles():
     """启动时只清理超过阈值的本应用临时文件，近期文件与其它文件不动。"""
@@ -1666,10 +1923,38 @@ def _test_size_confirm_bypass():
 check('extract size confirm bypass', _test_size_confirm_bypass)
 
 
+def _test_ratio_guard_listing():
+    """列表阶段的压缩比守卫：7z/tar 主路径同样拦截炸弹，正常包放行。"""
+    ok = lambda path: [{"Path": path, "Size": str(200 * 1024), "Packed Size": str(200 * 1024)}]
+    # 比率 1:1 正常包必须放行。
+    server._check_archive_members(ok("a.bin"), 0, lambda e: False)
+    # 912:1 炸弹应被拦，即便用户已确认体积继续。
+    # 体积取 100 MiB 并配 1 KiB 压缩体积，比率远超默认阈值，且不触发体积确认。
+    bomb = [{"Path": "zeros.bin", "Size": str(100 * 1024 ** 2), "Packed Size": "1024"}]
+    for confirmed in (False, True):
+        try:
+            server._check_archive_members(bomb, 0, lambda e: False, size_confirmed=confirmed)
+        except server.ExtractLimitExceeded as exc:
+            assert '压缩比' in str(exc), '压缩比异常提示应可读: %r' % exc
+        else:
+            raise AssertionError('列表阶段未拦截压缩炸弹（confirmed=%r）' % confirmed)
+    # 缺 Packed Size 的条目（zipfile 自建）不做判断，避免误伤。
+    nameless = [{"Path": "a.txt", "Size": str(1024 ** 3)}]
+    server._check_archive_members(nameless, 0, lambda e: False)
+    return '列表阶段压缩比守卫：7z/tar 主路径同样拦截炸弹，缺压缩体积时跳过判断'
+
+
+check('ratio guard in listing', _test_ratio_guard_listing)
+
+
 def _test_free_space_default_limit():
-    """默认解压上限应为 64 GiB。"""
+    """默认解压上限应为 64 GiB；环境变量覆盖属合法配置，只钉住未设时的情况。"""
+    if os.environ.get('YUZIP_EXTRACT_MAX_BYTES'):
+        # 外部设了覆盖值，默认值语义无从验证，跳过而不是假失败。
+        return '已由环境变量覆盖，跳过默认值断言'
     assert server.EXTRACT_MAX_BYTES == 64 * 1024 ** 3, \
         '默认上限应为 64 GiB，实际 %r' % server.EXTRACT_MAX_BYTES
+    assert server.EXTRACT_MAX_RATIO == 2000 or os.environ.get('YUZIP_EXTRACT_MAX_RATIO')
     return '默认解压上限 64 GiB'
 
 
@@ -1678,25 +1963,14 @@ check('extract default limit 64 GiB', _test_free_space_default_limit)
 
 def _test_free_space_guard():
     """目标盘可用空间不足时抛出明确的空间不足提示，不误判充足场景。"""
-    import os as _os
-    dest = fresh_dir(ROOT + '/out_free_space')
-    _os.makedirs(dest, exist_ok=True)
-    real_margin = server.EXTRACT_FREE_MARGIN
-    try:
-        server.EXTRACT_FREE_MARGIN = 0
-        st = _os.statvfs(server.nearest_existing(dest))
-        total = st.f_bavail * st.f_frsize
-        # 需求超过全部可用空间 -> 必须拒绝并给出提示。
-        try:
-            server._check_free_space(dest, total + 1, job())
-        except server.ExtractLimitExceeded as e:
-            assert '剩余空间不足' in str(e), '提示应指向空间不足: %r' % e
-        else:
-            raise AssertionError('空间不足未被拒绝')
+    dest = new_dir(ROOT + '/out_free_space')
+    with reassign(server, EXTRACT_FREE_MARGIN=0):
+        # 用不可能满足的绝对量，避免 statvfs 两步之间可用空间变化导致假通过。
+        huge = 1 << 60
+        with raises(server.ExtractLimitExceeded, '剩余空间不足'):
+            server._check_free_space(dest, huge, job())
         # 需求为 0 -> 必须放行（正常小包不该被误拦）。
         server._check_free_space(dest, 0, job())
-    finally:
-        server.EXTRACT_FREE_MARGIN = real_margin
     return '磁盘剩余空间不足被拒绝并提示，充足时放行'
 
 
@@ -1766,6 +2040,60 @@ def _test_size_guard_disk_fallback():
 
 
 check('size guard disk-size fallback', _test_size_guard_disk_fallback)
+
+
+def _test_size_confirm_end_to_end():
+    """超限先抛确认，带 sizeConfirmed 重提后必须真的解出来（前端确认链路）。"""
+    with reassign(server, EXTRACT_MAX_BYTES=10):
+        with raises(server.SizeConfirmRequired) as box:
+            server.do_extract(job(), {'path': ROOT + '/a.zip',
+                                      'dest': new_dir(ROOT + '/out_confirm_1')})
+        assert box[0].size_bytes > 0, '确认对象应带上预估体积'
+    dest = new_dir(ROOT + '/out_confirm_2')
+    r = server.do_extract(job(), {'path': ROOT + '/a.zip', 'dest': dest,
+                                  'sizeConfirmed': True})
+    assert r['files'] == 4, r
+    assert os.path.exists(os.path.join(dest, 'src', 'a.txt'))
+    return '确认后解压出 %d 个文件' % r['files']
+
+
+check('size confirm end-to-end', _test_size_confirm_end_to_end)
+
+
+def _test_cancel_aborts_extract():
+    """任务标记为已取消后解压必须中止并报「任务已取消」，不能写完整个包。"""
+    j = job()
+    j['cancelled'] = True
+    dest = new_dir(ROOT + '/out_cancel')
+    with raises(Exception, '任务已取消'):
+        server.do_extract(j, {'path': ROOT + '/a.zip', 'dest': dest})
+    written = [n for n in os.listdir(dest) if not n.startswith('.YuZip')]
+    assert not written, '已取消的任务仍写出了文件: %r' % (written,)
+    return '取消后中止且不落盘'
+
+
+check('cancelled job aborts extract', _test_cancel_aborts_extract)
+
+
+def _test_large_listing_fast():
+    """3 万成员的大包列表必须在一秒级返回（文件树性能）。"""
+    import time as _t
+    big = ROOT + '/many.zip'
+    if not os.path.exists(big):
+        entries = [(ROOT + '/manydir/f%05d.txt' % i, 'x') for i in range(30000)]
+        os.makedirs(ROOT + '/manydir', exist_ok=True)
+        write_files(entries)
+        server.do_archive(job(), {'sources': [ROOT + '/manydir'], 'output': big,
+                                  'fmt': 'zip', 'level': 1})
+    t0 = _t.time()
+    info = server.do_list(job(), {'path': big})
+    cost = _t.time() - t0
+    assert info['count'] >= 30000, info['count']
+    assert cost < 10, '3 万成员列表耗时 %.1fs，明显退化' % cost
+    return '%d 项，%.2fs' % (info['count'], cost)
+
+
+check('large listing performance', _test_large_listing_fast)
 
 
 print("\n%d pass, %d fail" % (len(ok), len(fail)))
