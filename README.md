@@ -88,7 +88,7 @@ fnpack cert status                  # 确认 Key/Cert 都在
 
 ## 测试
 
-`tests-regress.py` 功能回归（各格式压缩/解压、分卷、分卷 ZIP 直读与零临时文件、
+`tools/tests-regress.py` 功能回归（各格式压缩/解压、分卷、分卷 ZIP 直读与零临时文件、
 AES 内存解密、密码、GBK 与非 UTF-8 文件名还原、伪装 ZIP、真实格式检测、文件夹排序与大小、
 按成员解压、路径穿越与越界拒绝、密码库与按需弹框、SFX ZIP、分卷清理、覆盖与自动重命名、
 智能解压布局（顶层文件夹复用/合并、松散内容归包名文件夹、整套另存）、
@@ -96,7 +96,7 @@ AES 内存解密、密码、GBK 与非 UTF-8 文件名还原、伪装 ZIP、真�
 它不依赖 fnOS，任何平台的 7-Zip CLI 都能跑（macOS 本机需设 `YUZIP_DEV_NO_ACL=1` 绕过网关 ACL）：
 
 ```bash
-YUZIP_DEV_NO_ACL=1 YUZIP_7Z=/path/to/7zz python3 tests-regress.py
+YUZIP_DEV_NO_ACL=1 YUZIP_7Z=/path/to/7zz python3 tools/tests-regress.py
 # 可用 YUZIP_TMP 换测试目录；期望输出：210 pass, 0 fail（未装 zstd 时跳过 2 项）
 ```
 
@@ -121,7 +121,7 @@ template/cmd/        fnpack 项目骨架的各生命周期脚本（含卸载保�
 template/wizard/     卸载向导（选择保留/删除配置与数据）
 tools/trim_python.py 裁剪内置 Python 运行时
 build.sh             下载依赖 → 裁剪 Python → 生成 stage → 打包
-tests-regress.py     功能回归
+tools/               测试脚本（功能回归、契约、分卷、卸载）与裁剪工具
 docs/screenshots/    README 界面截图（不参与打包）
 ```
 
@@ -161,5 +161,5 @@ wizard/uninstall      卸载数据处理选择
 
 ## 许可证
 
-本项目源码（`src/`、`build.sh`、`tools/`、`tests-regress.py`）以 MIT 发布，见 [LICENSE](LICENSE)。
+本项目源码（`src/`、`build.sh`、`tools/`、`tools/tests-regress.py` 等测试脚本）以 MIT 发布，见 [LICENSE](LICENSE)。
 包内捆绑的 7-Zip 二进制遵循其自身许可证（LGPL + unRAR restriction），不适用 MIT。

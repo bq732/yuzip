@@ -31,7 +31,7 @@ jobs:
           echo "YUZIP_7Z=/tmp/7zmac/7zzs" >> "$GITHUB_ENV"
 
       - name: 语法检查（Python）
-        run: python3 -m py_compile src/server.py tests-regress.py test_resolve_confirm.py test_split_bigfile.py test_split_merge.py tests-uninstall.py
+        run: python3 -m py_compile src/server.py tools/tests-regress.py tools/test_resolve_confirm.py tools/test_split_bigfile.py tools/test_split_merge.py tools/tests-uninstall.py
 
       - name: 前端语法检查（Node）
         run: node --check src/app.js
@@ -86,7 +86,7 @@ jobs:
         env:
           YUZIP_DEV_NO_ACL: '1'
           YUZIP_TMP: /tmp/yuzip-ci
-        run: python3 tests-regress.py
+        run: python3 tools/tests-regress.py
 
       - name: 定向测试
         env:
@@ -94,7 +94,7 @@ jobs:
           YUZIP_TMP: /tmp/yuzip-ci
         run: |
           set -euo pipefail
-          python3 test_resolve_confirm.py
-          python3 test_split_merge.py
-          python3 test_split_bigfile.py
-          python3 tests-uninstall.py
+          python3 tools/test_resolve_confirm.py
+          python3 tools/test_split_merge.py
+          python3 tools/test_split_bigfile.py
+          python3 tools/tests-uninstall.py

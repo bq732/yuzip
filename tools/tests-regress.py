@@ -8,7 +8,7 @@ import os, re, sys, json, shutil, subprocess, collections
 from contextlib import contextmanager
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "src"))
+sys.path.insert(0, os.path.join(HERE, os.pardir, "src"))
 import server as server
 
 server.SEVENZ = os.environ.get("YUZIP_7Z", "/tmp/7zmac/7zz")
@@ -1861,7 +1861,7 @@ check('stale tempfile sweep', _test_sweep_stale_tempfiles)
 
 def _test_log_rotation_script():
     """cmd-main 仅在 start 时按大小轮转 info.log，运行中零开销。"""
-    p = os.path.join(HERE, 'src', 'cmd-main')
+    p = os.path.join(HERE, os.pardir, 'src', 'cmd-main')
     with open(p, 'r', encoding='utf-8') as f:
         text = f.read()
     assert 'LOG_MAX_BYTES' in text and 'mv -f "$LOG_FILE" "$LOG_FILE.1"' in text

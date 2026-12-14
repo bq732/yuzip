@@ -5,7 +5,7 @@
 import os, sys, tempfile, shutil, collections, subprocess, gzip, re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "src"))
+sys.path.insert(0, os.path.join(HERE, os.pardir, "src"))
 os.environ["YUZIP_DEV_NO_ACL"] = "1"
 import server
 

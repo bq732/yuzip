@@ -3,7 +3,7 @@ import os, sys, json, collections
 from contextlib import contextmanager
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "src"))
+sys.path.insert(0, os.path.join(HERE, os.pardir, "src"))
 import server as server
 
 # 复用回归测试的 ACL mock 环境辅助
@@ -149,7 +149,7 @@ with server.JOBS_LOCK:
 # 这段从 app.js 源码里抓取 resolveSizeConfirm 的调用实参，防止前端改了字符串而后端没跟上
 # （正是 "cancelled" 取消曾被当成继续解压的那类回归）。
 import re as _re
-_appjs = os.path.join(HERE, "src", "app.js")
+_appjs = os.path.join(HERE, os.pardir, "src", "app.js")
 with open(_appjs, "r", encoding="utf-8") as _f:
     _app_src = _f.read()
 _sent_actions = set(_re.findall(r"resolveSizeConfirm\([^,]+,\s*'([^']+)'\)", _app_src))

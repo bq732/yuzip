@@ -17,8 +17,8 @@ import tempfile
 from contextlib import contextmanager
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-INIT = os.path.join(HERE, "template", "cmd", "uninstall_init")
-CALLBACK = os.path.join(HERE, "template", "cmd", "uninstall_callback")
+INIT = os.path.join(HERE, os.pardir, "template", "cmd", "uninstall_init")
+CALLBACK = os.path.join(HERE, os.pardir, "template", "cmd", "uninstall_callback")
 ENV_KEYS = [
     "wizard_uninstall_action", "TRIM_APPDEST", "TRIM_PKGETC", "TRIM_PKGVAR",
     "TRIM_PKGHOME", "TRIM_PKGTMP", "TRIM_TEMP_LOGFILE", "SOCKET_PATH",
