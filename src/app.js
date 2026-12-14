@@ -53,21 +53,24 @@ async function api(path, method = 'GET', payload = null, timeoutMs = 30000) {
   const ctrl = new AbortController();
   init.signal = ctrl.signal;
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  let r;
+  let r, data = null;
+  // fetch 与响应体解析都放在同一个 finally 里：任何路径（含 fetch 抛错/超时）
+  // 都必须清掉定时器，否则每次失败请求都会泄漏一个 timeout。
   try {
-    r = await fetch(BASE + path.replace(/^\//, ''), init);
-  } catch (e) {
-    if (e.name === 'AbortError') throw new Error('请求超时，请稍后重试');
-    throw e;
-  }
-  let data = null;
-  // 响应体解析也算在超时窗口内：服务端迟迟不发 body 时同样要中止，
-  // 否则请求会永久挂起（任务轮询的 in-flight 标志也就再难复位）。
-  try {
-    data = await r.json();
-  } catch (e) {
-    if (e.name === 'AbortError') throw new Error('请求超时，请稍后重试');
-    data = null;   // 空响应体或非 JSON 由下方按状态码处理
+    try {
+      r = await fetch(BASE + path.replace(/^\//, ''), init);
+    } catch (e) {
+      if (e.name === 'AbortError') throw new Error('请求超时，请稍后重试');
+      throw e;
+    }
+    // 响应体解析也算在超时窗口内：服务端迟迟不发 body 时同样要中止，
+    // 否则请求会永久挂起（任务轮询的 in-flight 标志也就再难复位）。
+    try {
+      data = await r.json();
+    } catch (e) {
+      if (e.name === 'AbortError') throw new Error('请求超时，请稍后重试');
+      data = null;   // 空响应体或非 JSON 由下方按状态码处理
+    }
   } finally {
     clearTimeout(timer);
   }
@@ -121,12 +124,18 @@ for (const t of document.querySelectorAll('.tab')) {
   });
 }
 
-// 状态 / 提示：连接状态只在任务监测页显示
-function setStatus(ok, text) {
+// 状态 / 提示：连接状态只在任务监测页显示。
+// ping（3s 探活）与 jobs（1s 任务刷新）两条轮询都会写这里：按来源分开记，
+// 各来源只覆盖自己写的消息——否则 ping 成功会瞬间清掉 jobs 写入的失败提示，
+// 用户看到错误一闪而过或永远不出现。
+const statusMsgs = {};   // source -> 最后一条错误消息（'' 表示该来源正常）
+function setStatus(ok, text, source) {
   const el = $('conn-status');
   if (!el) return;
-  el.hidden = ok;
-  el.textContent = ok ? '' : (text || '连接失败');
+  statusMsgs[source || 'ping'] = ok ? '' : (text || '连接失败');
+  const failed = Object.values(statusMsgs).find(Boolean);
+  el.hidden = !failed;
+  el.textContent = failed || '';
 }
 // 每 3 秒探活，异常时写入任务页。只在任务页或监测运行时探活，
 // 否则空闲时约 1200 次/小时的无用请求；单飞避免慢网下请求堆叠。
@@ -137,9 +146,9 @@ async function checkStatus() {
   statusInFlight = true;
   try {
     await api('/api/ping');
-    setStatus(true);
+    setStatus(true, '', 'ping');
   } catch (e) {
-    setStatus(false, '连接失败: ' + e.message);
+    setStatus(false, '连接失败: ' + e.message, 'ping');
   } finally {
     statusInFlight = false;
   }
@@ -1036,7 +1045,14 @@ function defaultOut() {
 }
 
 // 任务
-const seenJobs = new Set();   // 已报告为完成的任务（用于提示/角标）
+// 已报告为完成的任务（用于提示/角标）。容量封顶：Set 只增不删会在长会话里
+// 无限累积任务 id；超出后按插入序淘汰最旧的——最旧的早就不在列表里，安全。
+const SEEN_JOBS_MAX = 500;
+function rememberJob(id) {
+  seenJobs.add(id);
+  if (seenJobs.size > SEEN_JOBS_MAX) seenJobs.delete(seenJobs.values().next().value);
+}
+const seenJobs = new Set();
 let jobsInFlight = false;     // 上一个任务请求未回来时跳过本次轮询。
 let monitorTimer = null;      // 面板打开时轮询任务列表（setTimeout 链，空闲退避）
 let monitorRunning = false;
@@ -1287,12 +1303,12 @@ async function refreshTasks() {
       if (j.done && !seenJobs.has(j.id)) {
         // 首次同步只登记不提示：jobParams 仅在内存，重开后为空；本会话仍在
         // jobParams 里的任务不可能是历史，避免秒级任务首刷前完成被误吞提示。
-        if (firstTaskSync && !jobParams.has(j.id)) { seenJobs.add(j.id); continue; }
+        if (firstTaskSync && !jobParams.has(j.id)) { rememberJob(j.id); continue; }
         if (j.needPassword && !j.ok && jobParams.has(j.id)) {
           const params = jobParams.get(j.id);
           const payload = params.payload;
           // 进入分支即登记，避免弹框打开时每秒轮询重复排队。
-          seenJobs.add(j.id);
+          rememberJob(j.id);
           // 缓存密码已失效，先清掉再弹框。
           clearSessionPassword();
           askPassword(j.error, (pwd, encoding) => {
@@ -1303,14 +1319,14 @@ async function refreshTasks() {
             }
           }, passwordModeForEndpoint(params.endpoint));
         } else if (j.needConfirm && !j.ok) {
-          seenJobs.add(j.id);
+          rememberJob(j.id);
           showConfirm(j.error,
             () => resolveSizeConfirm(j.id, 'continued'),
             () => resolveSizeConfirm(j.id, 'cancelled'));
         } else if (j.needPassword && !j.ok) {
-          seenJobs.add(j.id);
+          rememberJob(j.id);
         } else {
-          seenJobs.add(j.id);
+          rememberJob(j.id);
           toast(j.ok ? '任务完成: ' + (j.title || j.kind) : (j.cancelled ? '任务已停止' : '任务失败: ' + (j.error || '')));
         }
       }
@@ -1318,7 +1334,7 @@ async function refreshTasks() {
     firstTaskSync = false;   // 之后完成的任务才需要提示
     return jobs;
   } catch (e) {
-    setStatus(false, '任务监测连接失败: ' + e.message);
+    setStatus(false, '任务监测连接失败: ' + e.message, 'jobs');
     return null;   // 未知状态，调用方据此不要停表。
   } finally {
     jobsInFlight = false;
@@ -1339,10 +1355,10 @@ function retryPasswordJob(id) {
 // 体积超限任务的处置：服务端按任务 id 保存参数并重新提交，前端重开后仍可处理，不依赖 jobParams。
 // mode: 'ask'=弹确认框（按钮触发）、'continue'=直接继续（自动弹框的确认回调）、'cancel'=直接取消。
 async function resolveSizeConfirm(id, action) {
-  seenJobs.add(id);   // 立即登记，避免轮询在请求返回前重复弹窗
+  rememberJob(id);   // 立即登记，避免轮询在请求返回前重复弹窗
   try {
     const r = await api('/api/resolve-confirm', 'POST', { id, action });
-    if (action === 'continued' && r.id) { seenJobs.add(r.id); startMonitor(); }
+    if (action === 'continued' && r.id) { rememberJob(r.id); startMonitor(); }
     refreshTasks();
     if (action === 'cancelled') toast('已取消解压');
   } catch (e) {
@@ -1380,7 +1396,7 @@ async function monitorTick() {
     if (idle && activeTab !== 'tasks') { stopMonitor(); return; }
   } catch (e) {
     idle = true;
-    setStatus(false, '任务监测连接失败: ' + e.message);
+    setStatus(false, '任务监测连接失败: ' + e.message, 'jobs');
   }
   monitorDelay = idle ? Math.min(monitorDelay * 2, 5000) : 1000;
   scheduleMonitor(monitorDelay);

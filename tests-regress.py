@@ -2499,3 +2499,5 @@ check("encrypted 7z partial corrupt keeps good files", _test_encrypted_partial_c
 
 print("\n%d pass, %d fail" % (len(ok), len(fail)))
 for n, e in fail: print(" -", n, e)
+# 供 CI 使用：有任何失败即以非零码退出，否则测试形同虚设。
+sys.exit(1 if fail else 0)

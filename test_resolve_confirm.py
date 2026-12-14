@@ -145,4 +145,29 @@ check("cross-uid rejected", h.code == 400, h.response_json())
 with server.JOBS_LOCK:
     check("cross-uid job untouched", not server.JOBS[jid5].get("confirmResolved"))
 
+# ---- 6) 前后端契约：app.js 实际发送的 action 必须被后端正确解释 ----
+# 这段从 app.js 源码里抓取 resolveSizeConfirm 的调用实参，防止前端改了字符串而后端没跟上
+# （正是 "cancelled" 取消曾被当成继续解压的那类回归）。
+import re as _re
+_appjs = os.path.join(HERE, "src", "app.js")
+with open(_appjs, "r", encoding="utf-8") as _f:
+    _app_src = _f.read()
+_sent_actions = set(_re.findall(r"resolveSizeConfirm\([^,]+,\s*'([^']+)'\)", _app_src))
+check("app.js sends 'continued'", "continued" in _sent_actions, _sent_actions)
+check("app.js sends 'cancelled'", "cancelled" in _sent_actions, _sent_actions)
+
+# 前端"取消"字面量必须走取消分支（标记终态、绝不重新入队/带 sizeConfirmed）
+jid6 = new_pending_job({"path": "/vol1/e.zip"})
+with no_worker() as calls6:
+    h = post("/api/resolve-confirm", {"id": jid6, "action": "cancelled"})
+    check("frontend 'cancelled' returns ok", h.code == 200, h.response_json())
+    check("frontend 'cancelled' means cancel (action field)",
+          h.response_json().get("action") == "cancelled", h.response_json())
+    check("frontend 'cancelled' does NOT resubmit job", len(calls6) == 0, calls6)
+with server.JOBS_LOCK:
+    j6 = server.JOBS[jid6]
+check("frontend 'cancelled' marks cancelled/done",
+      j6.get("confirmResolved") == "cancelled" and j6.get("cancelled") and j6.get("done"),
+      dict(j6))
+
 print("\n%d checks passed" % len(PASS))

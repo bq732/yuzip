@@ -5287,7 +5287,9 @@ class Handler(BaseHTTPRequestHandler):
             if not job or not is_pending or params is None:
                 error(self, 400, "该任务当前不接受确认处理")
                 return
-            if action == "cancel":
+            # 兼容两种写法：前端 app.js 发送 "cancelled"，历史接口/测试用 "cancel"。
+            # 二者都表示取消；其余值（continue/continued/缺省）才走继续解压分支。
+            if action in ("cancel", "cancelled"):
                 with JOBS_LOCK:
                     job["confirmResolved"] = "cancelled"
                     job["cancelled"] = True

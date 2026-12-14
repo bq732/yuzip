@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 设置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # 7z CLI 由构建脚本固定版本；CI 用同一版本并校验 sha256，避免供应链漂移。
+      - name: 下载并校验 7-Zip 26.06 (x64)
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o /tmp/7z2606-linux-x64.tar.xz \
+            "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-x64.tar.xz"
+          echo "2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922ea62e  /tmp/7z2606-linux-x64.tar.xz" | sha256sum -c -
+          mkdir -p /tmp/7zmac
+          tar -xJf /tmp/7z2606-linux-x64.tar.xz -C /tmp/7zmac 7zzs
+          chmod +x /tmp/7zmac/7zzs
+          # 测试默认找 /tmp/7zmac/7zz；CI 里统一指向 7zzs。
+          echo "YUZIP_7Z=/tmp/7zmac/7zzs" >> "$GITHUB_ENV"
+
+      - name: 语法检查（Python）
+        run: python3 -m py_compile src/server.py tests-regress.py test_resolve_confirm.py test_split_bigfile.py test_split_merge.py tests-uninstall.py
+
+      - name: 前端语法检查（Node）
+        run: node --check src/app.js
+
+      # 单一事实来源防护：manifest 是权威，zh-CN/en-US 的 changelog/desc 必须与之一致。
+      - name: 校验 manifest 与 i18n 同步
+        run: |
+          python3 - <<'PY'
+          import configparser, re, sys
+
+          def manifest_kv(path):
+              out = {}
+              for line in open(path, encoding='utf-8'):
+                  line = line.strip()
+                  if '=' in line and not line.startswith('#'):
+                      k, v = line.split('=', 1)
+                      out[k.strip()] = v.strip().strip('"')
+              return out
+
+          def section(path):
+              cp = configparser.ConfigParser()
+              cp.optionxform = str
+              cp.read(path, encoding='utf-8')
+              return {k: v.strip('"') for k, v in cp['common'].items()}
+
+          m = manifest_kv('src/manifest')
+          zh = section('src/i18n/zh-CN')
+          en = section('src/i18n/en-US')
+          errors = []
+          if m.get('desc') != zh.get('desc'):
+              errors.append('manifest.desc != zh-CN.desc')
+          if m.get('change_log') != zh.get('changelog'):
+              errors.append('manifest.change_log != zh-CN.changelog')
+          if set(zh) != set(en):
+              errors.append('zh-CN 与 en-US 的键不一致')
+          # 文档与测试自述的回归计数必须一致，防止再出现 210/212 漂移。
+          def digits(s):
+              m2 = re.search(r'(\d+)\s*(?:项|pass|regression)', s)
+              return m2.group(1) if m2 else None
+          nums = {digits(m.get('change_log', '')),
+                  digits(zh.get('changelog', '')),
+                  digits(en.get('changelog', ''))}
+          if None in nums or len(nums) != 1:
+              errors.append('回归计数不一致：%s' % sorted(map(str, nums)))
+          if errors:
+              print('\n'.join(errors), file=sys.stderr)
+              sys.exit(1)
+          print('manifest/i18n 同步校验通过（回归 %s 项）' % nums.pop())
+          PY
+
+      - name: 回归测试（210 项）
+        env:
+          YUZIP_DEV_NO_ACL: '1'
+          YUZIP_TMP: /tmp/yuzip-ci
+        run: python3 tests-regress.py
+
+      - name: 定向测试
+        env:
+          YUZIP_DEV_NO_ACL: '1'
+          YUZIP_TMP: /tmp/yuzip-ci
+        run: |
+          set -euo pipefail
+          python3 test_resolve_confirm.py
+          python3 test_split_merge.py
+          python3 test_split_bigfile.py
+          python3 tests-uninstall.py
