@@ -101,6 +101,7 @@ function showTab(name) {
   if (changed) window.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
   if (name === 'vault') loadVault();
   if (name === 'tasks') startMonitor();
+  else if (!monitorRunning) stopStatus();   // 离开任务页且无监测时停掉 3 秒探活
 }
 for (const t of document.querySelectorAll('.tab')) {
   t.onclick = () => showTab(t.dataset.tab);
@@ -127,14 +128,20 @@ function setStatus(ok, text) {
   el.hidden = ok;
   el.textContent = ok ? '' : (text || '连接失败');
 }
-// 每 3 秒探活，异常时写入任务页。
+// 每 3 秒探活，异常时写入任务页。只在任务页或监测运行时探活，
+// 否则空闲时约 1200 次/小时的无用请求；单飞避免慢网下请求堆叠。
+let statusInFlight = false;
 async function checkStatus() {
-  if (document.hidden) return;
+  if (document.hidden || statusInFlight) return;
+  if (activeTab !== 'tasks' && !monitorRunning) return;
+  statusInFlight = true;
   try {
     await api('/api/ping');
     setStatus(true);
   } catch (e) {
     setStatus(false, '连接失败: ' + e.message);
+  } finally {
+    statusInFlight = false;
   }
 }
 let checkStatusTimer = null;
@@ -148,9 +155,8 @@ window.addEventListener('pagehide', () => {
   if (!document.persisted) { stopStatus(); stopMonitor(); }
 });
 window.addEventListener('pageshow', (e) => {
-  if (e.persisted) { startStatus(); startMonitor(); refreshTasks(); }
+  if (e.persisted) { refreshTasks(); if (activeTab === 'tasks') startMonitor(); }
 });
-startStatus();
 let toastTimer = null;
 function toast(msg) {
   const el = $('toast');
@@ -342,6 +348,8 @@ $('pwd-ok').onclick = () => {
 // 密码库
 // 失效后下次按需重拉；并发中的旧请求仍会在完成后重置 promise。
 function invalidateVault() { vaultLoaded = false; vaultPromise = null; }
+// 改动密码库后统一重拉；调用点原先各自写 invalidateVault + await loadVault。
+function reloadVault() { invalidateVault(); return loadVault(); }
 function loadVault() {
   if (vaultLoaded) return Promise.resolve();
   if (vaultPromise) return vaultPromise;   // 已在拉取：并发调用等同一个请求。
@@ -382,7 +390,7 @@ function renderVault() {
     const del = document.createElement('button');
     del.className = 'ghost icon'; del.textContent = '✕'; del.title = '删除';
     del.onclick = async () => {
-      try { await api('/api/vault', 'POST', { action: 'delete', id: v.id }); invalidateVault(); await loadVault(); toast('已删除'); }
+      try { await api('/api/vault', 'POST', { action: 'delete', id: v.id }); await reloadVault(); toast('已删除'); }
       catch (e) { toast('删除失败: ' + e.message); }
     };
     const main = document.createElement('div');
@@ -405,8 +413,7 @@ function vaultTimeLabel() {
 async function savePassword(password, label) {
   try {
     const r = await api('/api/vault', 'POST', { action: 'save', password, label });
-    invalidateVault();
-    await loadVault();
+    await reloadVault();
     return r;
   } catch (e) {
     toast('保存密码失败: ' + e.message);   // 失败要提示，不清空用户输入。
@@ -429,8 +436,7 @@ $('vault-edit-save').onclick = async () => {
     await api('/api/vault', 'POST', { action: 'update', id: editingVaultId,
       password, label: $('vault-edit-label').value.trim() });
     closeVaultEdit();
-    invalidateVault();
-    await loadVault();
+    await reloadVault();
     toast('已修改');
   } catch (e) { toast('修改失败: ' + e.message); }
 };
@@ -498,7 +504,6 @@ async function loadConfig() {
   // 进压缩页按默认格式置灰并同步自定义分卷输入行。
   applyVolumePreset();
   syncArchiveFormatOptions();
-  await loadVault();
 }
 
 function initFromUrl() {
@@ -642,10 +647,31 @@ function humanSize(n) {
   const u = ['B', 'KB', 'MB', 'GB', 'TB'];
   let i = 0, x = v;
   while (x >= 1024 && i < u.length - 1) { x /= 1024; i++; }
-  return (i === 0 ? x : x.toFixed(x >= 10 ? 0 : 1)) + ' ' + u[i];
+  let s = i === 0 ? String(x) : x.toFixed(x >= 10 ? 0 : 1);
+  // 四舍五入后可能正好进位到 1024（如 1048575 B 会显示成 1024 KB），再升一级。
+  if (Number(s) >= 1024 && i < u.length - 1) {
+    i++; s = (Number(s) / 1024).toFixed(1);
+  }
+  return s + ' ' + u[i];
+}
+
+// 任务控制台里 7-Zip 的 Size/Compressed 等字段是裸字节数，显示时换成自适应单位；
+// 只改显示，复制输出仍拿接口返回的原始日志。
+function formatLogSizes(text) {
+  return text.replace(/^(\s*(?:Physical Size|Packed Size|Size|Compressed)\s*[:=]\s*)(\d+)\s*$/gm,
+    (m, prefix, n) => prefix + humanSize(Number(n)));
+}
+
+function jobLogText(j) {
+  const raw = (j.log && j.log.length) ? j.log.join('\n') : (j.error || '暂无输出');
+  return formatLogSizes(raw);
 }
 
 let treeRoot = null;
+let treeNodeCount = 0;      // 全树节点数（不含虚拟根），建树时一次算好
+let treeStates = new Map(); // 最近一次渲染的勾选态缓存，展开/折叠时直接复用
+// 名称排序的 collator 复用：万级成员每次渲染都新建 Collator 太贵。
+const NAME_COLLATOR = new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' });
 
 // 由扁平成员建树，中间目录按路径推断。
 // _expanded 只给顶层目录，深层默认折叠：几万条成员的包若全展开，一次就造出
@@ -680,6 +706,7 @@ function buildEntryTree(entries) {
 // （畸形包甚至上千层），递归写法会直接把调用栈打爆。
 function computeNodeSizes(root) {
   if (!root) return 0;
+  let nodes = 0;
   const stack = [[root, false]];
   while (stack.length) {
     const top = stack[stack.length - 1];
@@ -690,11 +717,13 @@ function computeNodeSizes(root) {
       continue;
     }
     stack.pop();
+    nodes++;
     let childSum = 0;
     for (const c of node.children.values()) childSum += c._size || 0;
     const own = node.entry ? (Number(node.entry.Size) || 0) : 0;
     node._size = own || childSum;
   }
+  treeNodeCount = Math.max(0, nodes - 1);
   return root._size || 0;
 }
 // 收集节点及其全部子孙路径。迭代版本：递归在深目录上会爆栈。
@@ -776,21 +805,27 @@ function setNodeChecked(node, checked) {
   refreshTreeChecks();
 }
 // 把 DOM 中每行的勾选态同步到 listing.selected（全选/半选、解压按钮、计数也一并刷新）。
-function refreshTreeChecks() {
-  const states = allTreeStates();
+// states/total 可由调用方传入，避免重复做全树遍历与 allTreePaths 的数组分配。
+function refreshTreeChecks(states, total) {
+  states = states || allTreeStates();
+  treeStates = states;
   for (const row of $('filelist').querySelectorAll('.tree-row')) {
     const st = states.get(row.dataset.path);
     if (!st) continue;
-    const sel = row.querySelector('input[type=checkbox]');
+    const sel = row._sel;
     if (!sel) continue;
     sel.checked = st === 'checked'; sel.indeterminate = st === 'partial';
   }
-  const total = allTreePaths().length;
+  syncTreeHeader(total);
+}
+// 全选框、解压按钮与计数：与行勾选分离，建树后只调一次。
+function syncTreeHeader(total) {
+  const n = total == null ? treeNodeCount : total;
   const selCount = (listing && listing.selected || []).length;
   const selAll = $('sel-all');
   if (selAll) {
-    selAll.checked = total > 0 && selCount >= total;
-    selAll.indeterminate = selCount > 0 && selCount < total;
+    selAll.checked = n > 0 && selCount >= n;
+    selAll.indeterminate = selCount > 0 && selCount < n;
   }
   $('btn-extract').disabled = !listing || !listing.entries || !listing.entries.length;
   updateSelCount();
@@ -799,7 +834,10 @@ function makeTreeRow(node, depth, states, sel) {
   const row = document.createElement('div');
   row.className = 'file-row tree-row';
   row.dataset.path = node.path;
+  row.dataset.depth = depth;
   row.style.paddingLeft = (6 + depth * 16) + 'px';
+  // 缓存行内引用：勾选与展开时不必再 querySelector 整棵树。
+  if (!sel) { sel = document.createElement('input'); sel.type = 'checkbox'; }
   const st = treeCheckedState(node, states);
   sel.checked = st === 'checked'; sel.indeterminate = st === 'partial';
   sel.onchange = () => setNodeChecked(node, sel.checked);
@@ -826,19 +864,47 @@ function makeTreeRow(node, depth, states, sel) {
   const sz = document.createElement('span'); sz.className = 'file-size muted';
   sz.textContent = humanSize(nodeSize(node));
   row.appendChild(sz);
+  row._sel = sel;
+  node._row = row;
   return row;
 }
 
 function sortKids(node) {
   const kids = [...node.children.values()];
-  kids.sort((a, b) => (b.folder - a.folder) || a.name.localeCompare(b.name));
+  kids.sort((a, b) => (b.folder - a.folder) || NAME_COLLATOR.compare(a.name, b.name));
   return kids;
 }
 
 // 展开/折叠单个目录只重画它的子树，几万条成员时不必整棵树重建。
+// 勾选态不受展开影响，直接复用最近一次缓存，不再 O(全树) 重算。
 function toggleTreeNode(node) {
   node._expanded = !node._expanded;
-  renderTree();
+  const fl = $('filelist');
+  const row = node._row;
+  if (!row || !fl.contains(row)) { renderTree(); return; }
+  const depth = Number(row.dataset.depth || 0);
+  // 移除紧随其后、深度更大的行，即该节点的原子树。
+  let next = row.nextElementSibling;
+  while (next && next.classList.contains('tree-row') && Number(next.dataset.depth) > depth) {
+    const victim = next; next = next.nextElementSibling; victim.remove();
+  }
+  const tog = row.querySelector('.tree-toggle');
+  if (tog) {
+    tog.textContent = node._expanded ? '▾' : '▸';
+    tog.setAttribute('aria-label', (node._expanded ? '折叠 ' : '展开 ') + displayName(node));
+  }
+  if (!node._expanded || !node.children.size) return;
+  const frag = document.createDocumentFragment();
+  const stack = [];
+  for (const c of sortKids(node).reverse()) stack.push([c, depth + 1]);
+  while (stack.length) {
+    const [n, d] = stack.pop();
+    frag.appendChild(makeTreeRow(n, d, treeStates));
+    if (n.children.size && n._expanded) {
+      for (const c of sortKids(n).reverse()) stack.push([c, d + 1]);
+    }
+  }
+  if (next) fl.insertBefore(frag, next); else fl.appendChild(frag);
 }
 
 // 迭代渲染：显式栈代替递归，深度不再受调用栈限制；
@@ -847,14 +913,14 @@ function renderTree() {
   const fl = $('filelist'); const top = fl.scrollTop;
   fl.innerHTML = '';
   const states = allTreeStates();
+  treeStates = states;
   const frag = document.createDocumentFragment();
   // 栈元素：[节点, 深度]；push 顺序反转后即为显示顺序。
   const stack = [];
   for (const c of sortKids(treeRoot).reverse()) stack.push([c, 0]);
   while (stack.length) {
     const [node, depth] = stack.pop();
-    const sel = document.createElement('input'); sel.type = 'checkbox';
-    frag.appendChild(makeTreeRow(node, depth, states, sel));
+    frag.appendChild(makeTreeRow(node, depth, states));
     if (node.children.size && node._expanded) {
       for (const c of sortKids(node).reverse()) stack.push([c, depth + 1]);
     }
@@ -862,7 +928,7 @@ function renderTree() {
   fl.appendChild(frag);
   fl.scrollTop = top;
   // 全选框跟随实际勾选，部分选中时半选。
-  refreshTreeChecks();
+  syncTreeHeader();
 }
 
 function renderListing() {
@@ -973,9 +1039,10 @@ function defaultOut() {
 
 // 任务
 const seenJobs = new Set();   // 已报告为完成的任务（用于提示/角标）
-let jobsSeq = 0;              // /api/jobs 请求序号，丢弃乱序回包。
 let jobsInFlight = false;     // 上一个任务请求未回来时跳过本次轮询。
-let monitorTimer = null;      // 面板打开时轮询任务列表
+let monitorTimer = null;      // 面板打开时轮询任务列表（setTimeout 链，空闲退避）
+let monitorRunning = false;
+let monitorDelay = 1000;
 // 首次同步只对齐状态，不重放历史提示。
 let firstTaskSync = true;
 
@@ -1121,7 +1188,7 @@ function taskRow(j, expanded) {
 
   const console_ = document.createElement('pre');
   console_.className = 'task-console';
-  console_.textContent = (j.log && j.log.length) ? j.log.join('\n') : (j.error || '暂无输出');
+  console_.textContent = jobLogText(j);
 
   row.append(head, bar, meta, detail, actions, console_);
   return row;
@@ -1166,7 +1233,7 @@ function updateTaskRow(row, j) {
   }
   const pre = row.querySelector('.task-console');
   if (pre) {
-    const text = (j.log && j.log.length) ? j.log.join('\n') : (j.error || '暂无输出');
+    const text = jobLogText(j);
     if (pre.textContent !== text) {
       const follow = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
       pre.textContent = text;
@@ -1178,10 +1245,8 @@ function updateTaskRow(row, j) {
 async function refreshTasks() {
   if (jobsInFlight) return null;   // 上一请求未回，跳过本次避免乱序与重复处理。
   jobsInFlight = true;
-  const seq = ++jobsSeq;
   try {
     const r = await api('/api/jobs', 'GET', null, 20000);
-    if (seq !== jobsSeq) return null;   // 丢弃过期回包，不覆盖新状态。
     const jobs = r.jobs || [];
     const running = jobs.filter(j => !j.done && !j.queued).length;
     const badge = $('task-badge');
@@ -1256,7 +1321,7 @@ async function refreshTasks() {
     firstTaskSync = false;   // 之后完成的任务才需要提示
     return jobs;
   } catch (e) {
-    if (seq === jobsSeq) setStatus(false, '任务监测连接失败: ' + e.message);
+    setStatus(false, '任务监测连接失败: ' + e.message);
     return null;   // 未知状态，调用方据此不要停表。
   } finally {
     jobsInFlight = false;
@@ -1300,22 +1365,42 @@ function anyActiveJobs(jobs) {
   return jobs.some(j => !j.done);
 }
 function stopMonitor() {
-  if (monitorTimer) { clearInterval(monitorTimer); monitorTimer = null; }
+  monitorRunning = false;
+  clearTimeout(monitorTimer); monitorTimer = null;
 }
-// 有任务时轮询，全空闲则停。
+function scheduleMonitor(delay) {
+  clearTimeout(monitorTimer);
+  monitorTimer = setTimeout(monitorTick, delay);
+}
+// 有任务时 1 秒一刷；全空闲或后台时逐级退避到 5 秒，别一直空转。
 async function monitorTick() {
-  if (document.hidden) return;              // 标签页在后台：跳过本次轮询
+  monitorTimer = null;
+  if (!monitorRunning) return;
+  if (document.hidden) { scheduleMonitor(Math.max(monitorDelay, 3000)); return; }
+  let idle = false;
   try {
     const jobs = await refreshTasks();
-    if (activeTab !== 'tasks' && !anyActiveJobs(jobs)) stopMonitor();
+    idle = !anyActiveJobs(jobs);
+    if (idle && activeTab !== 'tasks') { stopMonitor(); return; }
   } catch (e) {
+    idle = true;
     setStatus(false, '任务监测连接失败: ' + e.message);
   }
+  monitorDelay = idle ? Math.min(monitorDelay * 2, 5000) : 1000;
+  scheduleMonitor(monitorDelay);
 }
 function startMonitor() {
-  if (monitorTimer) return;
+  if (monitorRunning) {
+    // 已有表在跑：新任务要尽快反映，把退避中的定时器拨回 1 秒。
+    monitorDelay = 1000;
+    if (monitorTimer != null) scheduleMonitor(1000);
+    return;
+  }
+  monitorRunning = true;
+  monitorDelay = 1000;
+  startStatus();
   refreshTasks();
-  monitorTimer = setInterval(monitorTick, 1000);
+  scheduleMonitor(monitorDelay);
 }
 
 async function startJob(endpoint, payload, title) {

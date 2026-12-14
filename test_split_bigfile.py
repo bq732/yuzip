@@ -69,11 +69,13 @@ try:
     j = job()
     dest_a = os.path.join(root, "dest_a")
     result = server.do_extract(j, {"path": vol1, "dest": dest_a})
+    # 智能布局会把松散归档放进以包名为名的文件夹，实际产物目录以 result["dest"] 为准。
+    final_a = result.get("dest") or dest_a
     # 只应有 hello.txt 与 sub/payload.bin 两个真实产物；合并临时文件不应计入。
     check("Bug A: files count excludes merge temp", result.get("files") == 2,
           "files=%r note=%r" % (result.get("files"), result.get("note")))
     check("Bug A: extracted content intact",
-          open(os.path.join(dest_a, "sub", "payload.bin"), "rb").read() == payload)
+          open(os.path.join(final_a, "sub", "payload.bin"), "rb").read() == payload)
     # 7z 数字分卷首卷可被 7-Zip 直读：不再合并、不生成 GB 级临时包。
     leftovers = [p for p in j["tempfiles"] if os.path.basename(p).startswith("YuZip-split-")]
     check("Bug A: 7z split read directly (no merge temp)", len(leftovers) == 0, j["tempfiles"])
@@ -93,7 +95,9 @@ try:
     j2 = job()
     dest_b = os.path.join(root, "dest_b")
     result2 = server.do_extract(j2, {"path": tgz_path + ".001", "dest": dest_b})
-    out_b = os.path.join(dest_b, "sub", "payload.bin")
+    # 同上，智能布局的实际产物目录以 result["dest"] 为准。
+    final_b = result2.get("dest") or dest_b
+    out_b = os.path.join(final_b, "sub", "payload.bin")
     check("Bug B: tar.gz split extracted payload intact",
           os.path.exists(out_b) and open(out_b, "rb").read() == payload,
           "note=%r files=%r" % (result2.get("note"), result2.get("files")))

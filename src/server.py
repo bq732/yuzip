@@ -10,7 +10,6 @@ import collections
 import contextlib
 import ctypes
 import ctypes.util
-import errno
 import queue as _queue
 import hashlib
 import hmac
@@ -101,8 +100,8 @@ PARALLEL_LOCK = threading.Lock()
 _PARALLEL_CACHE = None
 
 # 并发槽位
-# heavy：7z/xz 自带多线程，多开只增抢核，用界面配置的上限。
-# light：zip/tar.gz 与解压是单线程，按核数放宽。
+# heavy：7z/xz 等自带多线程的进程（含自动/多线程解压），多开只增抢核，用界面配置的上限。
+# light：zip/tar.gz 与单线程解压，按核数放宽。
 LIGHT_MAX = 16          # light 上限，防止核数很多时一次起太多进程
 LIGHT_TASK_MB = 160     # 单个 light 任务的经验内存峰值
 HEAVY_FMTS = frozenset((
@@ -114,14 +113,34 @@ _JOB_QUEUE = collections.deque()   # (任务号, 函数, 参数, 槽位类别)
 _RUNNING = 0           # heavy 占用数
 _RUNNING_LIGHT = 0     # light 占用数
 _MEM_CACHE = None      # (monotonic, 可用内存 MB)，避免轮询反复读 /proc
-_FORMAT_CACHE = {}       # 路径 -> (大小, mtime_ns, 格式)：避免列表/解压反复嗅探同一文件
+# 下列缓存用 OrderedDict：命中时 move_to_end，超限时淘汰最久未用项（真 LRU），
+# 而非旧版「pop 前半」的半量 FIFO——那样会误伤热点条目。均在 _CACHE_LOCK 下访问。
+_FORMAT_CACHE = collections.OrderedDict()  # 路径 -> ((大小, mtime_ns), 格式)
 _FORMAT_CACHE_MAX = 256  # 缓存上限，防止长期运行后无限增长
 # 前缀探测要读尾部 64 KiB，按 (大小, mtime_ns) 缓存。
-_ZIP_PREFIX_CACHE = {}
+_ZIP_PREFIX_CACHE = collections.OrderedDict()
 _ZIP_PREFIX_CACHE_MAX = 256
 # RAR 前缀探测要扫描最多 4 MiB，同样按 (大小, mtime_ns) 缓存。
-_RAR_PREFIX_CACHE = {}
+_RAR_PREFIX_CACHE = collections.OrderedDict()
 _RAR_PREFIX_CACHE_MAX = 256
+# ZIP 名称是否需代码页修复：按 (realpath, 大小, mtime_ns) 缓存判定，
+# 避免同一次解压在列目录、体积守卫、代码页探测里反复全量扫中央目录。
+_CODEPAGE_CACHE = collections.OrderedDict()
+_CODEPAGE_CACHE_MAX = 128
+
+def _lru_get(cache, key, miss=None):
+    """命中则把 key 移到末尾并返回 (True, value)；未命中返回 (False, miss)。须持锁调用。"""
+    if key in cache:
+        cache.move_to_end(key)
+        return True, cache[key]
+    return False, miss
+
+def _lru_put(cache, key, value, max_size):
+    """写入一个条目，超限时淘汰最久未用项。须持锁调用。"""
+    cache[key] = value
+    cache.move_to_end(key)
+    if len(cache) > max_size:
+        cache.popitem(last=False)
 
 def get_parallel():
     global _PARALLEL_CACHE
@@ -190,10 +209,22 @@ def light_limit(running_heavy=0):
         limit = min(limit, max(1, cores // (running_heavy + 1)))
     return max(1, limit)
 
+def parse_threads(value):
+    """把前端线程数参数收敛成 int；0/空/非法都视为「自动」（0）。"""
+    try:
+        return int(value) if value not in (None, "", 0, "0") else 0
+    except (TypeError, ValueError):
+        return 0
+
 def job_slot_kind(fn, params):
-    """按格式判断槽位类别：heavy 为自身多线程，light 为单线程。不嗅探文件。"""
-    if getattr(fn, "__name__", "") != "do_archive":
-        return "light"      # 解压一律单线程
+    """按格式/线程数判断槽位类别：heavy 自身多线程占满核，light 单线程可多开。不嗅探文件。"""
+    name = getattr(fn, "__name__", "")
+    if name == "do_extract":
+        # 解压的 -mmt 来自用户线程选择：显式 1 线程才可多开；自动/多线程会吃满核，
+        # 必须跟着解压包一起限制并发，否则多个 light 解压各占全核导致超订阅。
+        return "light" if parse_threads(params.get("threads")) == 1 else "heavy"
+    if name != "do_archive":
+        return "light"
     fmt = (params.get("fmt") or "7z").strip().lower()
     if fmt == "zip":        # 自研 ZIP 写入器是单线程的
         return "light"
@@ -214,9 +245,12 @@ def json_safe(obj):
     if isinstance(obj, str):
         return pua_escape(obj)
     if isinstance(obj, dict):
-        return {json_safe(k): json_safe(v) for k, v in obj.items()}
+        # 大列表里绝大多数值是不可变标量，直接复用省掉一整轮递归调用。
+        return {json_safe(k): (json_safe(v) if isinstance(v, (str, dict, list, tuple)) else v)
+                for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
-        return [json_safe(v) for v in obj]
+        return [json_safe(v) if isinstance(v, (str, dict, list, tuple)) else v
+                for v in obj]
     return obj
 
 def json_response(handler, code, obj):
@@ -365,10 +399,24 @@ def browse_dirs(path, uid):
     if not os.path.isdir(real):
         raise ValueError("不是目录: %s" % path)
     entries = []
+    # 一次 scandir 同时拿名字与类型；DirEntry.is_dir/is_file 内部缓存 stat，
+    # 避免旧写法「listdir + 每条目 isdir + isfile」的 2N 次额外系统调用。
     try:
-        names = sorted(os.listdir(real))
+        with os.scandir(real) as it:
+            scanned = []
+            for entry in it:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    is_dir = entry.is_dir()
+                    if not (is_dir or entry.is_file()):
+                        continue
+                except OSError:
+                    continue
+                scanned.append((entry.name, entry.path, is_dir))
     except OSError as exc:
         raise ValueError("无法读取目录: %s" % exc)
+    scanned.sort(key=lambda t: t[0])
 
     def _visible(item):
         name, child, is_dir = item
@@ -377,18 +425,7 @@ def browse_dirs(path, uid):
         return {"name": name, "path": child, "dir": is_dir}
 
     # ACL 查询是网络往返，大目录首次浏览串行会拖到数秒；小并发池摊平延迟。
-    todo = []
-    for name in names:
-        if name.startswith("."):
-            continue
-        child = os.path.join(real, name)
-        try:
-            is_dir = os.path.isdir(child)
-            if not (is_dir or os.path.isfile(child)):
-                continue
-        except OSError:
-            continue
-        todo.append((name, child, is_dir))
+    todo = scanned
     if len(todo) > 1:
         with ThreadPoolExecutor(max_workers=min(8, len(todo))) as pool:
             entries = [e for e in pool.map(_visible, todo) if e]
@@ -396,8 +433,11 @@ def browse_dirs(path, uid):
         entries = [e for e in (_visible(t) for t in todo) if e]
     return {"path": real, "entries": entries}
 
-def safe_join(base, member):
-    """将一个压缩包成员拼接到 base 下，拒绝目录穿越/绝对路径。"""
+def safe_join(base, member, base_real=None):
+    """将一个压缩包成员拼接到 base 下，拒绝目录穿越/绝对路径。
+
+    base_real 可由批量调用方预先算好传入，避免逐成员重复 realpath(base)。
+    """
     member = member.replace("\\", "/").lstrip("/")
     parts = []
     for part in member.split("/"):
@@ -407,7 +447,8 @@ def safe_join(base, member):
             continue
         parts.append(part)
     target = os.path.normpath(os.path.join(base, *parts))
-    base_real = os.path.realpath(base)
+    if base_real is None:
+        base_real = os.path.realpath(base)
     target_real = os.path.realpath(target)
     if target_real != base_real and not target_real.startswith(base_real + os.sep):
         raise ValueError("压缩包包含越界路径: %s" % member)
@@ -435,6 +476,10 @@ PUA_BASE = 0xEF00
 
 def has_raw_bytes(name):
     """当名称携带的是无法解码的文件名字节而非文本时为 True。"""
+    # 纯 ASCII 名不可能落入 PUA/代理转义区；大包里绝大多数成员走这条快路径，
+    # 省掉逐字符 ord() 生成器（3 万条目原本要跑百万次）。
+    if name.isascii():
+        return False
     return any(0xEF00 <= ord(ch) <= 0xEFFF or 0xDC80 <= ord(ch) <= 0xDCFF
                for ch in name)
 
@@ -443,6 +488,9 @@ def pua_escape(name):
 
     必须整名转换：旧式编码里某些字节序列本身合法 UTF-8，只改代理字符会丢字节。
     """
+    # ASCII 名不含代理转义字节，直接返回；列表里绝大多数条目走这条路径。
+    if name.isascii():
+        return name
     if not any(0xDC80 <= ord(ch) <= 0xDCFF for ch in name):
         return name
     return "".join(chr(b) if b < 0x80 else chr(PUA_BASE + b)
@@ -481,6 +529,9 @@ def fix_name(name, codec, from_bytes=False):
 
 def looks_garbled(name):
     """当列表中的名称不是纯文本（即字节并非 UTF-8）时为 True。"""
+    # ASCII 名既无 PUA/代理字符，也不含正则要求的 \x80-\xff 后继，直接判定。
+    if name.isascii():
+        return False
     return has_raw_bytes(name) or any(0x2500 <= ord(ch) <= 0x259F for ch in name) or bool(
         re.search(r"[ÃÂÐÑÒÓÔÕÖØÙÚÛÜÝÞß][\x80-\xff]", name)
     )
@@ -510,6 +561,26 @@ def score_decoded(text):
 # 面向中文 Windows 生成的旧式压缩包，得分相同时优先 GBK/Big5。
 CODEPAGE_PRIOR = {"gbk": 2, "big5": 1}
 
+def score_codepages(byte_names):
+    """用内置评分从候选代码页里挑出最能解释这批原始字节名的那个。
+
+    byte_names 是一串 bytes（原始文件名字节），返回 (最佳编码, 得分)。
+    pick_codepage 的回退路径与 repair_extracted_names 共用这里，避免两处
+    各写一遍 CODEPAGES × score_decoded 循环。
+    """
+    best, best_score = "", 0
+    for codec in CODEPAGES:
+        score = CODEPAGE_PRIOR.get(codec, 0)
+        for name in byte_names:
+            try:
+                decoded = name.decode(codec)
+            except (UnicodeDecodeError, LookupError):
+                continue
+            score += score_decoded(decoded)
+        if score > best_score:
+            best, best_score = codec, score
+    return best, best_score
+
 def pick_codepage(names):
     """选出最能解释这些名称字节的代码页；优先 charset_normalizer，缺失时用内置评分。"""
     if not names:
@@ -530,17 +601,7 @@ def pick_codepage(names):
                         return aliases[enc]
             except Exception:
                 pass
-    best, best_score = "", 0
-    for codec in CODEPAGES:
-        score = CODEPAGE_PRIOR.get(codec, 0)
-        for name in names:
-            try:
-                decoded = name_to_bytes(name).decode(codec)
-            except (UnicodeDecodeError, LookupError):
-                continue
-            score += score_decoded(decoded)
-        if score > best_score:
-            best, best_score = codec, score
+    best, _ = score_codepages([name_to_bytes(n) for n in names if n])
     return best
 
 def guess_codepage(entries):
@@ -596,9 +657,10 @@ def check_acl(path, uid, mode="read"):
             return None
         log("ACL check: missing TRIM_API_TOKEN, denying")
         return False
-    if not uid:
-        # 缺网关注入的 uid，说明请求并非来自网关，拒绝。
-        log("ACL check: missing X-Trim-Userid, denying")
+    if not valid_uid(uid):
+        # 缺/非法网关注入的 uid：既说明请求并非来自网关，也保证下面 int(uid)
+        # 不会因非数字或超长数字（Python 3.11+ int 位数上限）抛未捕获异常。
+        log("ACL check: missing or invalid X-Trim-Userid, denying")
         return False
     # 读模式走缓存；缓存键含路径，每个条目独立。
     cache_key = ("read", path, uid) if mode == "read" else None
@@ -682,22 +744,63 @@ def _check_free_space(dest, need_bytes, job=None):
     need = need_bytes + EXTRACT_FREE_MARGIN
     if free >= need:
         return
-    def _gib(n):
-        return "%.1f GiB" % (n / (1024.0 ** 3))
     msg = ("目标磁盘剩余空间不足：需要约 %s（含 %s 预留），当前仅剩 %s，"
            "已中止解压，请先清理磁盘或更换输出目录"
-           % (_gib(need), _gib(EXTRACT_FREE_MARGIN), _gib(free)))
+           % (_human_bytes(need), _human_bytes(EXTRACT_FREE_MARGIN),
+              _human_bytes(free)))
     if job is not None:
         job["log"].append(msg)
     raise ExtractLimitExceeded(msg)
 
-def acl_denied(path, uid, mode="read"):
-    """网关 ACL 返回 false 时是否真该拦。
+def _existing_child_dirs(path, limit=3):
+    """取目录下最多 limit 个已存在的子目录，供“授权继承”取证用。"""
+    out = []
+    try:
+        with os.scandir(path) as it:
+            for entry in it:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        out.append(entry.path)
+                except OSError:
+                    continue
+                if len(out) >= limit:
+                    break
+    except OSError:
+        return []
+    return out
 
-    路径不存在或拿不到属主时网关同样返回 false，故 false 不等于没权限；
-    仅自有存储目录可兜底放行（网关对共享根目录 writable 的已知误报），
-    必须先做归属校验再做写入探针，禁止被明确拒绝的 uid 借进程权限写别人目录。
-    开发开关下 check_acl 返回 None，视为放行。
+
+def _children_prove_grant(path, uid, mode):
+    """网关对“已授权的共享目录根”有已知误报（writable=false，子目录正常）。
+
+    fnOS 的授权按目录树继承，所以抽查最多 3 个已存在子目录：全部可写才认定该
+    目录已授权。空目录没有可抽查的子目录、或任一子目录不可写时仍拒绝——
+    宁可误拦，也不放行没有授权证据的写入。
+    """
+    if not os.path.isdir(path):
+        return False
+    children = _existing_child_dirs(path)
+    if not children:
+        return False
+    if all(check_acl(child, uid, mode) is True for child in children):
+        log("ACL: %s 被网关拒绝，但子目录均授予写权限，按授权继承放行" % path)
+        return True
+    return False
+
+
+def acl_denied(path, uid, mode="read"):
+    """网关 ACL 明确拒绝即拦下；尚未创建的新目标改问最近的已存在父目录。
+
+    不再按属主或进程实际可写兜底：即使管理员/目录所有者，也要先被网关授予该路径
+    的权限，否则进程权限会把文件写进没有单独授权的目录。路径不存在时网关同样
+    返回 false，因此写入模式落不到目标时，只能以目标所在目录的权限为准，改问最近
+    的已存在上级目录一次。开发开关下 check_acl 返回 None，视为放行。
+
+    唯一的例外是网关对已授权共享目录根的已知误报：明确拒绝时，若该目录下已存在
+    的子目录全部可写，按授权继承认定该目录已授权（见 _children_prove_grant）。
+    该例外仅适用于写"已存在的目录本身"：新建目标（target != path）只能依赖最近
+    存在父目录的明确授权，不得用子目录取证——父目录真无权限、仅个别子目录授权时，
+    子目录取证会越权放行在父目录里新建文件。
     """
     if check_acl(path, uid, mode) is not False:
         return False
@@ -705,62 +808,12 @@ def acl_denied(path, uid, mode="read"):
         target = nearest_existing(path)
         if target != path and check_acl(target, uid, mode) is not False:
             return False
-    else:
-        target = path
-    # 归属校验必须早于任何兜底探针：不能让被网关拒绝的 uid 靠进程权限写他人目录。
-    if not _own_storage(target, uid):
-        log("ACL denied: %s uid=%s mode=%s (not own storage)" % (path, uid, mode))
-        return True
-    # 网关对授权目录根本身可能误报 writable=false（其子目录却正常）：
-    # 仅在自有目录内用真实写入探针兜底，避免误拦。
-    if mode == "write" and os.path.isdir(target) and _probe_dir_writable(target):
-        log("ACL said denied but write probe succeeded on own storage, allowing: %s uid=%s" % (path, uid))
-        return False
-    try:
-        if mode == "write":
-            ok = os.path.isdir(target) and os.access(target, os.W_OK | os.X_OK)
-        else:
-            ok = os.access(target, os.R_OK)
-    except OSError:
-        ok = False
-    if not ok:
-        log("ACL denied: %s uid=%s mode=%s (no real access)" % (path, uid, mode))
-        return True
-    # 网关说不一致但实际可访问：记一笔便于排查，不阻断用户。
-    log("ACL said denied, allowing own storage path: %s (%s)" % (path, mode))
-    return False
-
-def _probe_dir_writable(directory):
-    """真实写入探针：能否在目录里创建并删除一个临时文件。"""
-    fd = tmp = None
-    try:
-        fd, tmp = tempfile.mkstemp(prefix=".yuzip-acl-", dir=directory)
-        os.close(fd)
-        fd = None
-        os.unlink(tmp)
-        tmp = None
-        return True
-    except OSError:
-        return False
-    finally:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        if tmp is not None:
-            _unlink_quiet(tmp)
-
-def _own_storage(path, uid):
-    """路径是否位于该网关用户自己的存储目录 /volN/<uid> 之内。
-
-    用 realpath 解析符号链接，避免 /vol1/1000/../其他uid 或软链伪造归属。
-    """
-    if not valid_uid(uid):
-        return False
-    parts = os.path.realpath(path).split(os.sep)
-    # parts 形如 ["", "vol1", "1000", ...]
-    return len(parts) >= 3 and parts[1].startswith("vol") and parts[2] == str(uid)
+        # 子目录取证只对写已存在的目标目录本身生效；新建目标回退到了父目录，
+        # 此处不得取证，否则会用子目录授权覆盖父目录的明确拒绝（越权新建）。
+        if target == path and _children_prove_grant(target, uid, mode):
+            return False
+    log("ACL denied: %s uid=%s mode=%s" % (path, uid, mode))
+    return True
 
 def mask_secrets(argv):
     """在记录命令行之前隐藏 -p<password> 的值。"""
@@ -1010,6 +1063,57 @@ def vault_forget(uid, entry_id):
 # 只有真正卡死（损坏归档、无响应挂载）才触发，避免正常大任务被误杀。
 RUN7Z_TIMEOUT = int(os.environ.get("YUZIP_RUN_TIMEOUT", "3600"))
 
+class _ProgressLogAccumulator:
+    """把 7-Zip -bsp1 的二进制输出块累积成 job.progress 百分比 + 完整日志行。
+
+    run7z 的进度分支与 _pump_pipeline 的 parse_percent 分支逻辑完全一致
+    （退格刷新取末段、\\d{1,3}% 正则、8 字节尾巴防截断、logbuf 65536 封顶），
+    集中到这里避免两处各维护一份、改一处漏一处。
+
+    feed() 返回本次解析出的最终日志行列表（可能含空串，由调用方决定是否记入日志）；
+    flush() 在流结束后吐出最后一段无换行文本。str 块（text=True 的 tar 流）统一转 bytes。
+    """
+    def __init__(self, job=None, progress_base=0, progress_span=100):
+        self.job = job
+        self.base = progress_base
+        self.span = progress_span
+        self.tail = b""
+        self.logbuf = ""
+
+    @staticmethod
+    def _final_line(raw):
+        line = raw.rstrip("\r")
+        if "\x08" in line:
+            line = line.rsplit("\x08", 1)[-1]
+        return line
+
+    def feed(self, chunk):
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8", "surrogateescape")
+        scan = self.tail + chunk
+        for m in re.finditer(rb"(\d{1,3})\s*%", scan):
+            val = int(m.group(1))
+            if 0 <= val <= 100:
+                mapped = self.base + int(val * self.span / 100)
+                if self.job is not None and mapped > self.job["progress"]:
+                    self.job["progress"] = mapped
+        self.tail = scan[-8:]  # 防 "4" 与 "5%" 被切到两个块
+        self.logbuf += chunk.decode("utf-8", "surrogateescape")
+        lines = []
+        while "\n" in self.logbuf:
+            raw, self.logbuf = self.logbuf.split("\n", 1)
+            lines.append(self._final_line(raw))
+        if len(self.logbuf) > 65536:
+            self.logbuf = self.logbuf.rsplit("\x08", 1)[-1][-4096:]
+        return lines
+
+    def flush(self):
+        if self.logbuf:
+            line = self._final_line(self.logbuf)
+            self.logbuf = ""
+            return [line]
+        return []
+
 def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progress_span=100):
     # -y 必须紧跟命令，否则 -- 之后会被当成文件名。
     cmd = [SEVENZ, args[0], "-y"] + args[1:]
@@ -1086,15 +1190,9 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
     lines = []
     # 停滞超时：每收到一块输出就续期，正常长任务不会被墙钟误杀。
     last = [time.monotonic()]
-    progress_tail = b""
-    logbuf = ""
+    acc = _ProgressLogAccumulator(job, progress_base, progress_span)
 
-    def _flush_line(raw):
-        line = raw.rstrip("\r")
-        # 退格刷新的进度段（"  0%\x08... 99%\x08...Everything is Ok"）在终端上
-        # 最终显示的是最后一段，取最后一个退格之后的内容，避免日志里堆满 "0% 45%"。
-        if "\x08" in line:
-            line = line.rsplit("\x08", 1)[-1]
+    def _flush_line(line):
         lines.append(line)
         if line.strip():
             job["log"].append(line)
@@ -1117,24 +1215,11 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
             if chunk is None:
                 break
             last[0] = time.monotonic()
-            scan = progress_tail + chunk
-            for m in re.finditer(rb"(\d{1,3})\s*%", scan):
-                val = int(m.group(1))
-                if 0 <= val <= 100:
-                    mapped = progress_base + int(val * progress_span / 100)
-                    if mapped > job["progress"]:
-                        job["progress"] = mapped
-            progress_tail = scan[-8:]  # 防 "4" 与 "5%" 被切到两个块
-            logbuf += chunk.decode("utf-8", "surrogateescape")
-            while "\n" in logbuf:
-                raw, logbuf = logbuf.split("\n", 1)
-                _flush_line(raw)
-            # -bsp1 的进度段靠退格覆盖刷新、可能长时间不换行；不设上限会让
-            # logbuf 随耗时线性膨胀（大包压缩数小时）。超过一屏只留最后一段。
-            if len(logbuf) > 65536:
-                logbuf = logbuf.rsplit("\x08", 1)[-1][-4096:]
-        if logbuf:
-            _flush_line(logbuf)
+            # 进度解析 + 退格日志行 + 尾巴防截断 + logbuf 封顶统一在累加器里。
+            for line in acc.feed(chunk):
+                _flush_line(line)
+        for line in acc.flush():
+            _flush_line(line)
         proc.wait(timeout=max(0.001, last[0] + timeout - time.monotonic()))
     except subprocess.TimeoutExpired:
         proc.kill()
@@ -1196,17 +1281,22 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
             except Exception:
                 pass
 
+    def _append_line(line):
+        if collect:
+            lines.append(line)
+        if log is not None and line.strip():
+            log.append(line)
+
     def _flush_line(raw):
         line = raw.rstrip("\r")
         if parse_percent:
             # 退格刷新的进度段在终端上最终只显示最后一段，避免日志堆满 "0% 45%"。
             if "\x08" in line:
                 line = line.rsplit("\x08", 1)[-1]
-        if collect:
-            lines.append(line)
-        if log is not None and line.strip():
-            log.append(line)
+        _append_line(line)
 
+    # parse_percent 分支的进度/日志解析统一走累加器，与 run7z 同一份实现。
+    acc = _ProgressLogAccumulator(job, progress_base, progress_span)
     try:
         if stream is not None:
             q = _queue.Queue()
@@ -1234,8 +1324,6 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
                         q.put(None)
 
             threading.Thread(target=_reader, daemon=True).start()
-            progress_tail = b""
-            logbuf = ""
             while True:
                 remaining = _remaining()
                 if remaining <= 0:
@@ -1251,28 +1339,15 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
                     break
                 last[0] = time.monotonic()
                 if parse_percent:
-                    scan = progress_tail + item
-                    for m in re.finditer(rb"(\d{1,3})\s*%", scan):
-                        val = int(m.group(1))
-                        if 0 <= val <= 100:
-                            mapped = progress_base + int(val * progress_span / 100)
-                            if job is not None and mapped > job["progress"]:
-                                job["progress"] = mapped
-                    progress_tail = scan[-8:]  # 防 "4" 与 "5%" 被切到两个块
-                    logbuf += item.decode("utf-8", "surrogateescape")
-                    while "\n" in logbuf:
-                        raw, logbuf = logbuf.split("\n", 1)
-                        _flush_line(raw)
-                    if len(logbuf) > 65536:
-                        logbuf = logbuf.rsplit("\x08", 1)[-1][-4096:]
+                    # 累加器已做退格取末段，直接收结果，不再经 _flush_line 二次处理。
+                    for line in acc.feed(item):
+                        _append_line(line)
                 else:
                     line = item.rstrip("\r\n")
-                    if collect:
-                        lines.append(line)
-                    if log is not None and line.strip():
-                        log.append(line)
-            if parse_percent and logbuf:
-                _flush_line(logbuf)
+                    _append_line(line)
+            if parse_percent:
+                for line in acc.flush():
+                    _append_line(line)
         # 所有进程都必须在同一 deadline 内结束；逐行读取提前结束时也要等生产者。
         for p in procs:
             if p is None:
@@ -1642,8 +1717,8 @@ def detect_format(path):
         st = os.stat(path)
         key = (st.st_size, st.st_mtime_ns)
         with _CACHE_LOCK:
-            hit = _FORMAT_CACHE.get(path)
-            if hit and hit[0] == key:
+            found, hit = _lru_get(_FORMAT_CACHE, path)
+            if found and hit[0] == key:
                 return hit[1]
     except OSError:
         key = None
@@ -1651,13 +1726,10 @@ def detect_format(path):
     if key is not None:
         with _CACHE_LOCK:
             # 双重检查：并发探测同一路径时只写一次，避免淘汰互相覆盖。
-            hit = _FORMAT_CACHE.get(path)
-            if hit and hit[0] == key:
+            found, hit = _lru_get(_FORMAT_CACHE, path)
+            if found and hit[0] == key:
                 return hit[1]
-            if len(_FORMAT_CACHE) >= _FORMAT_CACHE_MAX:
-                for old in list(_FORMAT_CACHE)[:_FORMAT_CACHE_MAX // 2]:
-                    _FORMAT_CACHE.pop(old, None)
-            _FORMAT_CACHE[path] = (key, fmt)
+            _lru_put(_FORMAT_CACHE, path, (key, fmt), _FORMAT_CACHE_MAX)
     return fmt
 
 # 魔数认不出时的后缀兜底；复合后缀在前（.tar.gz 先于 .gz）。
@@ -1840,6 +1912,83 @@ def parse_7z_listing(out):
         entries.sort(key=lambda x: (not x["Folder"], x["Path"].lower()))
     return entries
 
+# 列目录短缓存：同一归档常被列两三次（体积守卫、分卷探测、解压前检查、前端预览），
+# 7z l 对大包或网络盘不便宜，tar 流还要整包解压一遍。键含 realpath/size/mtime/密码
+# 指纹/强制类型；条目存解析后的列表，命中时浅拷贝，避免调用方补字段污染缓存。
+_LIST_CACHE = {}
+_LIST_CACHE_LOCK = threading.Lock()
+_LIST_CACHE_TTL = 600.0
+_LIST_CACHE_MAX_KEYS = 24
+_LIST_CACHE_MAX_ENTRIES = 120000
+
+def _list_cache_key(path, password="", forced_type=""):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    pwd = ""
+    if password:
+        pwd = hashlib.sha256(password.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+    return (os.path.realpath(path), st.st_size, st.st_mtime_ns, pwd, forced_type or "")
+
+def _list_cache_get(key):
+    if not key:
+        return None
+    now = time.monotonic()
+    with _LIST_CACHE_LOCK:
+        item = _LIST_CACHE.get(key)
+        if not item:
+            return None
+        if now - item[0] > _LIST_CACHE_TTL:
+            _LIST_CACHE.pop(key, None)
+            return None
+        return [dict(e) for e in item[1]]
+
+def _list_cache_put(key, entries):
+    if not key or not entries or len(entries) > 80000:
+        return
+    now = time.monotonic()
+    with _LIST_CACHE_LOCK:
+        _LIST_CACHE[key] = (now, [dict(e) for e in entries])
+        while len(_LIST_CACHE) > _LIST_CACHE_MAX_KEYS:
+            oldest = min(_LIST_CACHE, key=lambda k: _LIST_CACHE[k][0])
+            _LIST_CACHE.pop(oldest, None)
+        total = sum(len(v[1]) for v in _LIST_CACHE.values())
+        while total > _LIST_CACHE_MAX_ENTRIES and _LIST_CACHE:
+            oldest = min(_LIST_CACHE, key=lambda k: _LIST_CACHE[k][0])
+            total -= len(_LIST_CACHE[oldest][1])
+            _LIST_CACHE.pop(oldest, None)
+
+# 解压前的安全/体积判定缓存：只存两个数，不占多少内存。
+# 大归档（成员数超过列表缓存上限）列完目录后条目不会留在 _LIST_CACHE 里，
+# 但解压只需“安全 + 总体积”，缓存判定就能免掉解压前再整包解一遍。
+_LIST_VERDICTS = {}
+_LIST_VERDICT_TTL = 600.0
+_LIST_VERDICT_MAX = 64
+
+def _verdict_get(key):
+    if not key:
+        return None
+    now = time.monotonic()
+    with _LIST_CACHE_LOCK:
+        item = _LIST_VERDICTS.get(key)
+        if not item:
+            return None
+        if now - item[0] > _LIST_VERDICT_TTL:
+            _LIST_VERDICTS.pop(key, None)
+            return None
+        return item[1]
+
+def _verdict_put(key, total):
+    if not key:
+        return
+    with _LIST_CACHE_LOCK:
+        _LIST_VERDICTS[key] = (time.monotonic(), total)
+        while len(_LIST_VERDICTS) > _LIST_VERDICT_MAX:
+            oldest = min(_LIST_VERDICTS, key=lambda k: _LIST_VERDICTS[k][0])
+            _LIST_VERDICTS.pop(oldest, None)
+
+
 def _tar_list_pipeline(job, path):
     """把外层流展开成 tar 后交给 7z 列目录；返回 -slt 原始输出。"""
     p1 = subprocess.Popen([SEVENZ, "x", "-y", "-so", path], stdin=subprocess.DEVNULL,
@@ -1853,6 +2002,9 @@ def _tar_list_pipeline(job, path):
     out = _pump_pipeline(job, [p1, p2], stream=p2.stdout, collect=True)
     if job.get("cancelled"):
         raise RuntimeError("任务已取消")
+    if p1.returncode not in (0, 1, None):
+        raise RuntimeError("无法读取压缩包：数据流校验未通过（退出码 %d），文件可能已损坏或被截断"
+                           % p1.returncode)
     return out
 
 def _normalize_member_path(name):
@@ -1960,19 +2112,24 @@ def _archive_size_guard(zpath, job=None, password=None, forced_type=None,
     if password:
         args.append("-p%s" % password)
     args += ["--", zpath]
-    _rc, out = run7z(args, job=job, capture_log=False)
-    entries = parse_7z_listing(out)
-    if not entries and is_zip(zpath):
-        # 第三方 ZIP 分卷的中央目录常在末卷，7-Zip 读首卷列不出成员；
-        # 改由 SplitReader 直读，成员路径校验与体积统计才不会漏掉。
-        try:
-            with zip_open(zpath) as zf:
-                entries = [{"Path": zi.filename, "Size": str(zi.file_size),
-                            "Folder": zi.is_dir(),
-                            "Attributes": "D" if zi.is_dir() else ""}
-                           for zi in zf.infolist()]
-        except Exception:
-            entries = []
+    key = _list_cache_key(zpath, password, forced_type)
+    entries = _list_cache_get(key)
+    if entries is None:
+        _rc, out = run7z(args, job=job, capture_log=False)
+        entries = parse_7z_listing(out)
+        if not entries and is_zip(zpath):
+            # 第三方 ZIP 分卷的中央目录常在末卷，7-Zip 读首卷列不出成员；
+            # 改由 SplitReader 直读，成员路径校验与体积统计才不会漏掉。
+            try:
+                with zip_open(zpath) as zf:
+                    entries = [{"Path": zi.filename, "Size": str(zi.file_size),
+                                "Folder": zi.is_dir(),
+                                "Attributes": "D" if zi.is_dir() else ""}
+                               for zi in zf.infolist()]
+            except Exception:
+                entries = []
+        if entries:
+            _list_cache_put(key, entries)
     # 列不出成员时不阻断，交给后续解压命令报错；用归档磁盘大小作保守体积兜底。
     try:
         fallback = os.path.getsize(zpath)
@@ -2002,18 +2159,23 @@ def _premerge_size_check(path, job, password=None):
     if password:
         args.append("-p%s" % password)
     args += ["--", path]
-    try:
-        _rc, out = run7z(args, job=job, capture_log=False)
-    except Exception:
-        return  # 早期检查失败不阻断，交给合并后的既有守卫
-    entries = parse_7z_listing(out)
-    if not entries and is_zip(path):
+    key = _list_cache_key(path, password)
+    entries = _list_cache_get(key)
+    if entries is None:
         try:
-            with zip_open(path) as zf:
-                entries = [{"Folder": zi.is_dir(), "Size": str(zi.file_size)}
-                           for zi in zf.infolist()]
+            _rc, out = run7z(args, job=job, capture_log=False)
         except Exception:
-            entries = []
+            return  # 早期检查失败不阻断，交给合并后的既有守卫
+        entries = parse_7z_listing(out)
+        if not entries and is_zip(path):
+            try:
+                with zip_open(path) as zf:
+                    entries = [{"Path": zi.filename, "Folder": zi.is_dir(),
+                                "Size": str(zi.file_size)} for zi in zf.infolist()]
+            except Exception:
+                entries = []
+        if entries:
+            _list_cache_put(key, entries)
     if not entries:
         return  # 列不出成员就跳过，避免误报/漏报
     total = 0
@@ -2043,7 +2205,12 @@ def _split_direct_ok(path, job, password=None):
         # 用 SplitReader 顺序读多卷总能定位。任一方式能列出成员即可直读。
         try:
             with zip_open(path) as zf:
-                if zf.infolist():
+                listed = [{"Path": zi.filename, "Size": str(zi.file_size),
+                           "Folder": zi.is_dir(),
+                           "Attributes": "D" if zi.is_dir() else ""}
+                          for zi in zf.infolist()]
+                if listed:
+                    _list_cache_put(_list_cache_key(path, password), listed)
                     return True
         except Exception:
             pass
@@ -2057,7 +2224,10 @@ def _split_direct_ok(path, job, password=None):
         return False
     if rc != 0:
         return False
-    return bool(parse_7z_listing(out))
+    entries = parse_7z_listing(out)
+    if entries:
+        _list_cache_put(_list_cache_key(path, password), entries)
+    return bool(entries)
 
 def _tar_stream_size_guard(path, job=None, size_confirmed=False, members=None, split=False):
     """tar.gz/tar.bz2/tar.xz 等单流归档解压前的体积与链接防护。
@@ -2089,8 +2259,23 @@ def _tar_stream_size_guard(path, job=None, size_confirmed=False, members=None, s
         except OSError:
             pass
 
-    out = _tar_list_pipeline(job, path)
-    entries = parse_7z_listing(out)
+    out = ""
+    key = _list_cache_key(path)
+    entries = _list_cache_get(key)
+    # 整包解压只需要“成员安全 + 总体积”：成员列表缓存不下（超大归档）时，
+    # 若已有判定缓存就直接复用，不再整包解一遍；小包仍走列表缓存以保留条目数，
+    # 供上层统计被跳过的同名文件数。
+    if entries is None and not members:
+        cached_total = _verdict_get(key)
+        if cached_total is not None:
+            if not size_confirmed and cached_total > EXTRACT_MAX_BYTES:
+                raise SizeConfirmRequired(cached_total)
+            return cached_total, None
+    if entries is None:
+        out = _tar_list_pipeline(job, path)
+        entries = parse_7z_listing(out)
+        if entries:
+            _list_cache_put(key, entries)
     # tar 的链接以 Symbolic Link/Hard Link 字段标记，故沿用各自的链接判定。
     # 返回条目数供上层统计归档文件数、识别被跳过的同名冲突。
     try:
@@ -2108,10 +2293,19 @@ def _tar_stream_size_guard(path, job=None, size_confirmed=False, members=None, s
             packed = fallback
     _ratio_guard(sum(int(float(e.get("Size", 0) or 0)) for e in entries
                       if not e.get("Folder")), packed)
-    total = _check_archive_members(entries, 0, lambda e: bool(
-        e.get("Symbolic Link") or e.get("Hard Link")
-        or "L" in (e.get("Attributes", "") or "").split()),
-        size_confirmed=size_confirmed, members=members, fallback_size=fallback)
+    try:
+        total = _check_archive_members(entries, 0, lambda e: bool(
+            e.get("Symbolic Link") or e.get("Hard Link")
+            or "L" in (e.get("Attributes", "") or "").split()),
+            size_confirmed=size_confirmed, members=members, fallback_size=fallback)
+    except SizeConfirmRequired as exc:
+        # 体积已知且安全，先记下判定；用户确认后重跑不必再解一遍。
+        # 仅在条目没能进列表缓存时留判定，供超大归档免重复解包。
+        if not members and entries and len(entries) > 80000:
+            _verdict_put(key, exc.size_bytes)
+        raise
+    if not members and entries and len(entries) > 80000:
+        _verdict_put(key, total)
     return total, entries
 
 # 任务管理
@@ -2129,6 +2323,31 @@ def sweep_jobs():
             for _, jid in finished[:len(JOBS) - JOB_MAX]:
                 JOBS.pop(jid, None)
 
+def _seal_job_params(params):
+    """把提交参数里明文密码换成密文再存入 job，避免明文在 job 内存驻留 1 小时。
+
+    体积超限确认后需要原密码重新提交，故不能简单丢弃；用密码库同一把密钥加密，
+    仅服务端可读，且绝不进入 job_view（响应里从不含 params）。
+    """
+    if not params:
+        return None
+    sealed = dict(params)
+    pwd = sealed.get("password")
+    if isinstance(pwd, str) and pwd:
+        sealed["password"] = _vault_enc(pwd)
+        # 标记过 Vault 条目 id：确认重提时据此还原，避免误把用户明文密码当密文。
+        sealed["_sealedPassword"] = True
+    return sealed
+
+def _unseal_job_params(params):
+    """取回 job 提交参数：若密码被封存则解密还原，供确认重提使用。"""
+    if not params:
+        return None
+    out = dict(params)
+    if out.pop("_sealedPassword", False):
+        out["password"] = _vault_dec(out.get("password"))
+    return out
+
 def new_job(kind, title="", uid=None, params=None):
     jid = uuid.uuid4().hex[:12]
     with JOBS_LOCK:
@@ -2140,7 +2359,8 @@ def new_job(kind, title="", uid=None, params=None):
             "uid": str(uid) if uid is not None else None,
             # 保留提交参数：体积超限确认后可据此重新提交。参数存在服务端，
             # 前端重开（仅刷新 Web、后端仍在）后依然能处理，不依赖前端内存里的 jobParams。
-            "params": dict(params) if params else None,
+            # 密码封存为密文，避免明文长期驻留内存。
+            "params": _seal_job_params(params),
         }
     sweep_jobs()
     return jid
@@ -2209,12 +2429,14 @@ def worker(jid, fn, params):
         job["result"] = {"sizeBytes": exc.size_bytes}
         log("job %s needs size confirm" % jid)
     except Exception as exc:
+        _run_partial_cleanup(job)
         if job.get("cancelled"):
             job["error"] = "任务已取消"
         else:
             job["error"] = "%s: %s" % (type(exc).__name__, exc)
         log("job %s failed: %s" % (jid, job["error"]))
     finally:
+        job.pop("_partial_cleanup", None)
         job["done"] = True
         job["finished"] = time.time()
         job["proc"] = None
@@ -2293,21 +2515,18 @@ def zip_prefix_offset(path):
         st = os.stat(path)
         key = (st.st_size, st.st_mtime_ns)
         with _CACHE_LOCK:
-            hit = _ZIP_PREFIX_CACHE.get(path)
-            if hit and hit[0] == key:
+            found, hit = _lru_get(_ZIP_PREFIX_CACHE, path)
+            if found and hit[0] == key:
                 return hit[1]
     except OSError:
         key = None
     offset = _zip_prefix_offset_uncached(path)
     if key is not None:
         with _CACHE_LOCK:
-            hit = _ZIP_PREFIX_CACHE.get(path)
-            if hit and hit[0] == key:
+            found, hit = _lru_get(_ZIP_PREFIX_CACHE, path)
+            if found and hit[0] == key:
                 return hit[1]
-            if len(_ZIP_PREFIX_CACHE) >= _ZIP_PREFIX_CACHE_MAX:
-                for old in list(_ZIP_PREFIX_CACHE)[:_ZIP_PREFIX_CACHE_MAX // 2]:
-                    _ZIP_PREFIX_CACHE.pop(old, None)
-            _ZIP_PREFIX_CACHE[path] = (key, offset)
+            _lru_put(_ZIP_PREFIX_CACHE, path, (key, offset), _ZIP_PREFIX_CACHE_MAX)
     return offset
 
 def _zip_prefix_offset_uncached(path):
@@ -2631,8 +2850,8 @@ def rar_prefix_offset(path):
         st = os.stat(path)
         key = (st.st_size, st.st_mtime_ns)
         with _CACHE_LOCK:
-            hit = _RAR_PREFIX_CACHE.get(path)
-            if hit and hit[0] == key:
+            found, hit = _lru_get(_RAR_PREFIX_CACHE, path)
+            if found and hit[0] == key:
                 return hit[1]
     except OSError:
         key = None
@@ -2640,13 +2859,10 @@ def rar_prefix_offset(path):
     if key is not None:
         with _CACHE_LOCK:
             # 双重检查：并发探测同一路径时只写一次，避免淘汰互相覆盖。
-            hit = _RAR_PREFIX_CACHE.get(path)
-            if hit and hit[0] == key:
+            found, hit = _lru_get(_RAR_PREFIX_CACHE, path)
+            if found and hit[0] == key:
                 return hit[1]
-            if len(_RAR_PREFIX_CACHE) >= _RAR_PREFIX_CACHE_MAX:
-                for old in list(_RAR_PREFIX_CACHE)[:_RAR_PREFIX_CACHE_MAX // 2]:
-                    _RAR_PREFIX_CACHE.pop(old, None)
-            _RAR_PREFIX_CACHE[path] = (key, offset)
+            _lru_put(_RAR_PREFIX_CACHE, path, (key, offset), _RAR_PREFIX_CACHE_MAX)
     return offset
 
 def _rar_prefix_offset_uncached(path):
@@ -2812,8 +3028,15 @@ def do_list(job, params):
     wrapper = tar_wrapper(path)
     if wrapper:
         _mark("probe")
-        out = list_tar_stream(job, path)
-        rc = 0
+        # tar 流列目录要把整包解压一遍，重复打开同一归档（列表→解压前守卫）代价高，
+        # 命中缓存时直接复用成员列表。
+        _cached = _list_cache_get(_list_cache_key(path, lpassword))
+        if _cached is not None:
+            out, rc = "", 0
+            aes_entries = _cached
+        else:
+            out = list_tar_stream(job, path)
+            rc = 0
         _mark("run7z")
     else:
         zpath, forced_type = sfx_archive_path(path, job)
@@ -2826,8 +3049,13 @@ def do_list(job, params):
                 largs.insert(1, "-t%s" % forced_type)
         largs += ["--", zpath]
         _mark("probe")
-        # 某些构建从首卷定位后续分卷会失败，拼成完整归档再试。
-        rc, out = run7z(largs, job=job, capture_log=False)
+        _cached = _list_cache_get(_list_cache_key(zpath, lpassword, forced_type))
+        if _cached is not None:
+            rc, out = 0, ""
+            aes_entries = _cached
+        else:
+            # 某些构建从首卷定位后续分卷会失败，拼成完整归档再试。
+            rc, out = run7z(largs, job=job, capture_log=False)
         _mark("run7z")
         if rc != 0 and _looks_like_split_failure(path, out):
             # ZIP 分卷先试内存直读：SplitReader 顺序读各卷，中央目录在末卷也能定位，
@@ -2871,19 +3099,26 @@ def do_list(job, params):
                 raise ValueError("无法识别该文件为压缩包（按文件头和扩展名尝试均未能打开），已中止操作")
             raise RuntimeError("7-Zip 无法读取压缩包（可能需要密码或分卷不完整）")
     entries = parsed
+    # 前端「先列表、后解压」会让同一归档在守卫/探测/列表里被列多次；此处回填缓存。
+    cache_path, cache_type = path, ""
+    if not wrapper:
+        cache_path, cache_type = zpath, forced_type
+    _list_cache_put(_list_cache_key(cache_path, lpassword, cache_type), parsed)
     # 无法解码的名称按所选代码页以文本回传。
     guessed = ""
     _mark("parse")
-    if not codec and any(looks_garbled(e.get("Path", "")) for e in entries):
+    # 每条目的乱码判定原本算三遍（any 一遍、循环里两遍）；先算一次复用。
+    garbled_flags = [looks_garbled(e.get("Path", "")) for e in entries]
+    if not codec and any(garbled_flags):
         guessed = guess_codepage(entries)
     effective = codec or guessed
-    for e in entries:
+    for e, garbled in zip(entries, garbled_flags):
         original = e.get("Path", "")
-        if effective and looks_garbled(original):
+        if effective and garbled:
             e["FixedPath"] = fix_name(original, effective, from_bytes=True)
         else:
             e["FixedPath"] = original
-        e["Garbled"] = looks_garbled(original)
+        e["Garbled"] = garbled
     _mark("names")
     # 耗时明细写服务端日志（毫秒），并随响应返回给前端便于现场定位。
     _tm_ms = {k: round(v * 1000, 1) for k, v in _tm.items()}
@@ -2906,12 +3141,21 @@ class ExtractLimitExceeded(RuntimeError):
     """解压后体积或压缩比超过上限。"""
 
 def _human_bytes(n):
-    """把字节数转成易读的体积文本，用于体积超限提醒。"""
+    """把字节数转成易读的体积文本，单位与界面保持一致（KB/MB/GB/TB）。"""
     v = float(n)
-    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if v < 1024 or unit == "TiB":
-            return "%.1f %s" % (v, unit) if unit != "B" else "%d B" % int(v)
+    units = ("B", "KB", "MB", "GB", "TB")
+    i = 0
+    while v >= 1024 and i < len(units) - 1:
         v /= 1024
+        i += 1
+    if i == 0:
+        return "%d B" % int(v)
+    text = ("%.0f" % v) if v >= 10 else ("%.1f" % v)
+    # 四舍五入后可能正好进位到 1024（如 1048575 B 会显示成 1024 KB），再升一级。
+    if float(text) >= 1024 and i < len(units) - 1:
+        i += 1
+        text = "%.1f" % (float(text) / 1024)
+    return "%s %s" % (text, units[i])
 
 class SizeConfirmRequired(RuntimeError):
     """解压体积超过上限，等待用户确认是否继续；携带估算体积供界面展示。"""
@@ -2934,30 +3178,83 @@ def _extract_guard(state, plain_bytes, packed_bytes):
     if state["packed"] > 0 and state["plain"] > state["packed"] * EXTRACT_MAX_RATIO:
         raise ExtractLimitExceeded("压缩比异常（疑似压缩炸弹），已中止")
 
-def extract_zip_with_codec(job, path, dest, codec, members=None, overwrite=True,
-                            auto_rename=False, size_confirmed=False):
-    """用 Python 解压旧式编码的 ZIP，并修复成员名称。"""
+def _zip_extract_plan(path, dest, members, name_codec, job, size_confirmed):
+    """两条 Python ZIP 解压路径共用的前置：列中央目录、估算体积、体积/空间守卫。
+
+    返回 (zinfos, need, wanted)；wanted 为 None 表示未指定成员（解压全部）。
+    """
     os.makedirs(dest, exist_ok=True)
     with zip_open(path) as _zf:
         zinfos = _zf.infolist()
-    _need = sum(i.file_size for i in zinfos if not i.is_dir())
+    need = sum(i.file_size for i in zinfos if not i.is_dir())
     wanted = None
     if members:
         # 原始 7-Zip 名称与修复后名称都接受。
         wanted = set()
         for m in members:
             wanted.add(m)
-            wanted.add(fix_name(m, codec, from_bytes=True))
+            wanted.add(fix_name(m, name_codec, from_bytes=True))
         # 按选中成员估算体积：只算真正会被写出的文件，避免整包超限误报。
         wanted_norm = {_normalize_member_path(w) for w in wanted}
-        items = [((i.filename, fix_name(i.filename, codec)), i.file_size, i.is_dir())
+        items = [((i.filename, fix_name(i.filename, name_codec)), i.file_size, i.is_dir())
                  for i in zinfos]
         selected = _selected_member_size(items, wanted_norm)
         if selected is not None:
-            _need = selected
-    if not size_confirmed and _need > EXTRACT_MAX_BYTES:
-        raise SizeConfirmRequired(_need)
-    _check_free_space(dest, _need, job=job)
+            need = selected
+    if not size_confirmed and need > EXTRACT_MAX_BYTES:
+        raise SizeConfirmRequired(need)
+    _check_free_space(dest, need, job=job)
+    return zinfos, need, wanted
+
+def _write_plain_zip_member(zf, zi, target, overwrite, limit_state, name,
+                            chunk=1024 * 1024, zlib_corrupt_msg=None):
+    """ZIP 普通（非 AES）成员写出：覆盖走临时名、CRC 通过再原子替换，失败清残留。
+
+    zlib_corrupt_msg 非空时用它格式化 zlib.error 提示（代码页路径专用）；否则按
+    通用「解压失败」处理（AES 路径）。
+    """
+    tmp_target, wrote_ok = None, False
+    try:
+        if overwrite and os.path.exists(target):
+            fd, tmp_target = tempfile.mkstemp(
+                prefix=".YuZip-over-", dir=os.path.dirname(target) or ".")
+            os.close(fd)
+            out = open(tmp_target, "wb")
+        else:
+            out = open(target, "wb")
+        with zf.open(zi) as src, out as dst:
+            while True:
+                block = src.read(chunk)
+                if not block:
+                    break
+                _extract_guard(limit_state, len(block),
+                               zi.compress_size if dst.tell() == 0 else 0)
+                dst.write(block)
+        # 走到这里 CRC 已由 zipfile 在流末校验通过。
+        if tmp_target:
+            os.replace(tmp_target, target)
+            tmp_target = None
+        wrote_ok = True
+    except zlib.error as exc:
+        if zlib_corrupt_msg:
+            raise RuntimeError(zlib_corrupt_msg % name) from None
+        raise RuntimeError("解压失败：%s（%s）" % (name, exc)) from None
+    except zipfile.BadZipFile as exc:
+        raise RuntimeError("解压失败：%s（%s）" % (name, exc)) from None
+    finally:
+        if not wrote_ok:
+            # 直写路径尚未替换成功时删半成品，避免留下截断文件。
+            _unlink_quiet(tmp_target or target)
+
+def _raise_no_zip_member_match():
+    raise RuntimeError(
+        "没有匹配到选中的文件（文件名编码可能不对）。请在「文件名编码」里选择正确的编码后重新打开，再勾选解压。")
+
+def extract_zip_with_codec(job, path, dest, codec, members=None, overwrite=True,
+                            auto_rename=False, size_confirmed=False):
+    """用 Python 解压旧式编码的 ZIP，并修复成员名称。"""
+    zinfos, _need, wanted = _zip_extract_plan(
+        path, dest, members, codec, job, size_confirmed)
     count = 0
     skipped = 0
     limit_state = {"plain": 0, "packed": 0, "size_confirmed": size_confirmed}
@@ -2984,22 +3281,15 @@ def extract_zip_with_codec(job, path, dest, codec, members=None, overwrite=True,
                     skipped += 1
                     job["log"].append("跳过已存在 %s" % name)
                     continue
-                with zf.open(zi) as src, open(target, "wb") as dst:
-                    while True:
-                        block = src.read(1024 * 1024)
-                        if not block:
-                            break
-                        _extract_guard(limit_state, len(block),
-                                       zi.compress_size if dst.tell() == 0 else 0)
-                        dst.write(block)
+                _write_plain_zip_member(
+                    zf, zi, target, overwrite, limit_state, name,
+                    zlib_corrupt_msg="解压失败：ZIP 数据已损坏或与目录记录不一致（%s）")
                 # 只把真实文件计入数量，目录条目不算解压出来的文件。
                 count += 1
             job["progress"] = min(99, int(idx * 100 / total))
             job["log"].append("解出 %s" % name)
     if members and not count and not skipped:
-        # 选中的名字一个都没对上：报错而不是悄悄返回 0 个文件。
-        raise RuntimeError(
-            "没有匹配到选中的文件（文件名编码可能不对）。请在「文件名编码」里选择正确的编码后重新打开，再勾选解压。")
+        _raise_no_zip_member_match()
     return count, skipped
 
 # WinZip AES 解压（按指定编码派生密码，7-Zip 无法处理）
@@ -3248,24 +3538,8 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
     except (UnicodeEncodeError, LookupError):
         raise ValueError("密码编码 %s 无效或无法表示输入的密码" % encoding)
     name_codec = codec or encoding
-    os.makedirs(dest, exist_ok=True)
-    with zip_open(path) as _zf:
-        zinfos = _zf.infolist()
-    _need = sum(i.file_size for i in zinfos if not i.is_dir())
-    wanted = set()
-    if members:
-        for m in members:
-            wanted.add(m)
-            wanted.add(fix_name(m, name_codec, from_bytes=True))
-        wanted_norm = {_normalize_member_path(w) for w in wanted}
-        items = [((i.filename, fix_name(i.filename, name_codec)), i.file_size, i.is_dir())
-                 for i in zinfos]
-        selected = _selected_member_size(items, wanted_norm)
-        if selected is not None:
-            _need = selected
-    if not size_confirmed and _need > EXTRACT_MAX_BYTES:
-        raise SizeConfirmRequired(_need)
-    _check_free_space(dest, _need, job=job)
+    zinfos, _need, wanted = _zip_extract_plan(
+        path, dest, members, name_codec, job, size_confirmed)
     count, skipped = 0, 0
     chunk = 1024 * 1024
     limit_state = {"plain": 0, "packed": 0, "size_confirmed": size_confirmed}
@@ -3316,14 +3590,9 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
                 if flag & 1:
                     raise RuntimeError(
                         "成员 %s 使用非 AES 加密，请改用默认编码解密" % name)
-                with zf.open(zi) as src, open(target, "wb") as dst:
-                    while True:
-                        block = src.read(chunk)
-                        if not block:
-                            break
-                        _extract_guard(limit_state, len(block),
-                                       zi.compress_size if dst.tell() == 0 else 0)
-                        dst.write(block)
+                # 与代码页路径共用写出逻辑：覆盖走临时名、CRC 通过再原子替换。
+                _write_plain_zip_member(zf, zi, target, overwrite, limit_state,
+                                        name, chunk=chunk)
                 count += 1
             else:
                 vendor, strength, actual_method = aes
@@ -3391,8 +3660,13 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
                         auth = f.read(10)
                         if len(auth) != 10 or not hmac.compare_digest(hm.digest()[:10], auth):
                             raise RuntimeError("成员 %s 的 HMAC 校验失败（数据可能损坏）" % name)
-                        # AE-2 的头部 CRC 字段固定为 0，完整性由 HMAC 保证，不比对真实 CRC。
-                        crc_ok = (crc == 0) if vendor >= 2 else ((crc_calc & 0xffffffff) == crc)
+                        # AE-2 规范说头部 CRC 固定为 0，但 WinZip/部分国产工具实际会写真实
+                        # CRC，只认规范会让这类包一律报「CRC 校验失败」。因此 AE-2 只在
+                        # 头部 CRC 非 0 时才比对；完整性仍以 HMAC 为准，不放松校验强度。
+                        if vendor >= 2:
+                            crc_ok = (crc == 0) or ((crc_calc & 0xffffffff) == crc)
+                        else:
+                            crc_ok = (crc_calc & 0xffffffff) == crc
                         if written != usize or not crc_ok:
                             raise RuntimeError("成员 %s 的大小或 CRC 校验失败" % name)
                         if in_memory:
@@ -3412,14 +3686,34 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
             job["progress"] = min(99, int((idx + 1) * 100 / total))
             job["log"].append("解出 %s" % name)
     if members and not count and not skipped:
-        raise RuntimeError(
-            "没有匹配到选中的文件（文件名编码可能不对）。请在「文件名编码」里选择正确的编码后重新打开，再勾选解压。")
+        _raise_no_zip_member_match()
     return count, skipped
 
 def zip_needs_codepage(path, password=""):
-    """ZIP 里有未置 UTF-8 标志、按 UTF-8 解不开的名称时为 True。"""
+    """ZIP 里有未置 UTF-8 标志、按 UTF-8 解不开的名称时为 True。
+
+    判定按 (realpath, 大小, mtime_ns) 短时缓存：同一次解压的多处探测共用一次
+    中央目录扫描，大 ZIP 不必反复全量列出。
+    """
     if password or not is_zip(path):
         return False
+    try:
+        st = os.stat(path)
+        key = (os.path.realpath(path), st.st_size, st.st_mtime_ns)
+    except OSError:
+        key = None
+    if key:
+        with _CACHE_LOCK:
+            found, hit = _lru_get(_CODEPAGE_CACHE, key)
+            if found:
+                return hit
+    verdict = _zip_needs_codepage_uncached(path)
+    if key:
+        with _CACHE_LOCK:
+            _lru_put(_CODEPAGE_CACHE, key, verdict, _CODEPAGE_CACHE_MAX)
+    return verdict
+
+def _zip_needs_codepage_uncached(path):
     try:
         with zip_open(path) as zf:
             for zi in zf.infolist():
@@ -3446,6 +3740,9 @@ def list_tar_stream(job, path):
     out = _pump_pipeline(job, [p1, p2], stream=p2.stdout, collect=True)
     if job.get("cancelled"):
         raise RuntimeError("任务已取消")
+    if p1.returncode not in (0, 1, None):
+        raise RuntimeError("无法读取压缩包：数据流校验未通过（退出码 %d），文件可能已损坏或被截断"
+                           % p1.returncode)
     return out
 
 def extract_tar_stream(job, path, dest, members, overwrite, threads, password, codec="",
@@ -3503,6 +3800,11 @@ def extract_tar_stream(job, path, dest, members, overwrite, threads, password, c
         if "wrong password" in lowered or "enter password" in lowered:
             raise PasswordRequired("密码错误或压缩包已损坏，请检查密码后重试")
         raise RuntimeError("解压失败（退出码 %d）" % p2.returncode)
+    # 外层 7z 的退出码必须单独检查：gzip/bz2/xz 的尾部 CRC/长度损坏时，第二段往往
+    # 已收完所有 tar 块并成功退出，只看 p2 会把「截断/校验和错误」当成解压成功。
+    if p1.returncode not in (0, 1, None):
+        raise RuntimeError(
+            "解压失败：外层数据流校验未通过（退出码 %d），压缩包可能已损坏或被截断" % p1.returncode)
 
     if members:
         # 选中的名字是否匹配到归档成员：用与前端同源的 Path/FixedPath 列表判断，
@@ -3568,6 +3870,35 @@ def extract_tar_stream(job, path, dest, members, overwrite, threads, password, c
         result["note"] = "；".join(notes)
     return result
 
+def _extract_result_notes(result, *, note=None, before=None, dest=None,
+                          auto_rename=False, skipped=0, count=0,
+                          auto_cp=False, renamed=0, used=None):
+    """统一装配解压结果的 note 字段，消除三处结果分支的重复拼装。
+
+    notes 之间用「；」连接；顺序固定：前置 note → 自动编码提示 → 自动改名 →
+    跳过提示 → 名称修复。各调用方只传自己有的素材。
+    """
+    notes = []
+    if note:
+        notes.append(note)
+    if auto_cp:
+        notes.append("文件名非 UTF-8，已自动按 GBK 还原；若不是中文乱码，请手动选择正确编码后重试")
+    if auto_rename and before is not None and dest is not None:
+        auto_note = _auto_rename_note(before, dest)
+        if auto_note:
+            notes.append(auto_note)
+    if skipped:
+        notes.append(("有 %d 个同名文件被跳过、原有文件保持不变；如需替换请勾选「覆盖已存在文件」" % skipped
+                      if count else
+                      "目标目录里已存在同名文件，已全部跳过；如需替换请勾选「覆盖已存在文件」"))
+    if renamed:
+        result["renamed"] = renamed
+        result["filenameEncoding"] = used
+        notes.append("文件名非 UTF-8，已按 %s 还原 %d 个名称" % ((used or "").upper(), renamed))
+    if notes:
+        result["note"] = "；".join(notes)
+    return result
+
 def _auto_rename_note(before, dest):
     """统计因同名冲突被自动改名的文件数。
 
@@ -3610,6 +3941,58 @@ def _snapshot_entries(root):
             files[full] = (info.st_size, info.st_mtime_ns)
     return files, dirs
 
+def _drop_new_outputs(dest, before_files, before_dirs, dest_existed, job=None):
+    """失败/取消时只删除本次新增的文件与空目录，解压前已有的一切原样保留。
+
+    覆盖模式下被写坏的原文件无法还原（解压前没有备份），这里只负责清走残留；
+    仅失败路径调用，正常成功不会触发，避免误删用户文件。
+    """
+    if not os.path.isdir(dest):
+        return 0
+    root = os.fsencode(dest)
+    removed = 0
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+        for name in filenames:
+            p = os.path.join(dirpath, name)
+            if p in before_files:
+                continue
+            try:
+                os.unlink(p)
+                removed += 1
+            except OSError:
+                pass
+        for name in dirnames:
+            p = os.path.join(dirpath, name)
+            if p in before_dirs:
+                continue
+            try:
+                os.rmdir(p)
+            except OSError:
+                pass
+    if not dest_existed:
+        try:
+            os.rmdir(root)
+        except OSError:
+            pass
+    if removed and job is not None:
+        try:
+            job["log"].append("解压失败，已清理本次新增的 %d 个未完成文件" % removed)
+        except Exception:
+            pass
+    return removed
+
+
+def _run_partial_cleanup(job):
+    """任务失败时按登记的快照清理未完成产物；成功后登记会被丢弃。"""
+    item = job.pop("_partial_cleanup", None)
+    if not item:
+        return
+    try:
+        _drop_new_outputs(*item, job=job)
+    except Exception:
+        pass
+
+
 def _reported_files(out):
     """取 7-Zip 自己统计的「Files: N」，没有该行时返回 None。"""
     found = re.findall(r"^\s*Files:\s*(\d+)\s*$", out or "", re.M)
@@ -3622,12 +4005,17 @@ def _already_present(dest, members, codec=""):
     成员名可能是修复名或原始字节，几种写法都试。
     """
     hit = 0
+    base_real = os.path.realpath(dest)  # 所有成员共用，避免逐候选重复 realpath(dest)
     for name in members or []:
         candidates = [name, pua_escape(name), fix_name(name, codec)]
         found = False
+        seen = set()
         for cand in candidates:
+            if cand in seen:
+                continue
+            seen.add(cand)
             try:
-                target = safe_join(dest, cand)
+                target = safe_join(dest, cand, base_real)
             except (ValueError, OSError):
                 continue
             if os.path.exists(target):
@@ -3700,16 +4088,7 @@ def repair_extracted_names(dest, codec="", existing=None):
         return 0, ""
 
     if not codec or codec.lower() in ("utf-8", "utf8", "auto"):
-        best, best_score = "", 0
-        for cand in CODEPAGES:
-            score = CODEPAGE_PRIOR.get(cand, 0)
-            for _d, _disk, name in found:
-                try:
-                    score += score_decoded(name.decode(cand))
-                except UnicodeDecodeError:
-                    continue
-            if score > best_score:
-                best, best_score = cand, score
+        best, _ = score_codepages([name for _d, _disk, name in found])
         if not best:
             return 0, ""
         codec = best
@@ -3781,7 +4160,216 @@ def _retry_aou_if_skipped(args, job, path, before_state, dest, archive_files,
     return out2, True
 
 
+def _archive_stem(path):
+    """压缩包去掉复合后缀后的名字，用作「包名文件夹」的默认名。"""
+    base = os.path.basename(path)
+    # 分卷首卷（x.7z.001）按逻辑包名取，不把 .001 当扩展名。
+    if re.match(r"^.+\.\d{1,3}$", base):
+        base = base.rsplit(".", 1)[0]
+    lowered = base.lower()
+    for suffix in (".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst",
+                   ".tgz", ".tbz2", ".txz"):
+        if lowered.endswith(suffix):
+            return base[: -len(suffix)] or "extracted"
+    stem = os.path.splitext(base)[0]
+    return stem or "extracted"
+
+
+def _unique_folder(path):
+    """同名时生成 X_N。
+
+    与 unique_target 不同：这里只给最后一段加序号，不按扩展名插位置，
+    因为目标是文件夹（名字里的点不是扩展名）。
+    """
+    if not os.path.exists(path):
+        return path
+    parent, name = os.path.split(path)
+    number = 1
+    while True:
+        candidate = os.path.join(parent, "%s_%d" % (name, number))
+        if not os.path.exists(candidate):
+            return candidate
+        number += 1
+
+
+def _entry_is_folder(entry):
+    value = entry.get("Folder")
+    if isinstance(value, str):
+        return value.strip().lower() in ("+", "true", "yes", "1")
+    return bool(value)
+
+
+def _top_folders(entries):
+    """判断归档顶层布局。返回 (root, True) 表示只有一个顶层文件夹。"""
+    roots = {}
+    for entry in entries or []:
+        norm = _normalize_member_path(entry.get("Path") or "")
+        norm = norm.replace(os.sep, "/").strip("/")
+        if not norm:
+            continue
+        segment = norm.split("/")[0]
+        if segment in (".", ".."):
+            return "", False
+        slot = roots.setdefault(segment, {"dir_entry": False, "loose_file": False})
+        if norm == segment:
+            if _entry_is_folder(entry):
+                slot["dir_entry"] = True
+            else:
+                slot["loose_file"] = True
+        else:
+            slot["dir_entry"] = True
+    if len(roots) != 1:
+        return "", False
+    name, slot = next(iter(roots.items()))
+    # 顶层出现松散文件即视为松散布局，改用包名文件夹包起来。
+    if slot["loose_file"] or not slot["dir_entry"]:
+        return "", False
+    return name, True
+
+
+def _occupied_target_plan(target):
+    """目标名被文件占着时：找已存在的 X_N 文件夹复用，否则用 X_1 暂存落位。
+
+    返回 (目录, 是否需要暂存)：暂存=True 时目标目录还不存在，不能直接往里写。
+    """
+    parent, name = os.path.split(target)
+    number = 1
+    while True:
+        candidate = os.path.join(parent, "%s_%d" % (name, number))
+        if os.path.isdir(candidate):
+            return candidate, False
+        if not os.path.exists(candidate):
+            return candidate, True
+        number += 1
+
+
+def _smart_layout(path, params, container, entries):
+    """算解压布局：写入目录、最终结果目录、是否需要暂存后整文件夹改名。
+
+    单顶层文件夹：直接用归档里的文件夹名，不再套一层包名。
+    松散/多根：放进包名去复合后缀的文件夹。
+    自动重命名只针对文件夹（整套换名 X_N），不再逐个文件改名。
+    """
+    stem = _archive_stem(path)
+    auto_rename = bool(params.get("autoRename"))
+    root, single = _top_folders(entries)
+    # 原始字节名无法可靠地在磁盘上比对存在性，退回包名文件夹更稳妥。
+    single = single and not has_raw_bytes(root)
+    note = ""
+    staging = False
+    if single:
+        target = os.path.join(container, root)
+        if os.path.isdir(target):
+            if auto_rename:
+                final = _unique_folder(target)
+                note = "目标文件夹已存在，整套内容已另存为「%s」" % os.path.basename(final)
+                staging = True
+                write_dir = ""
+            else:
+                final = target
+                write_dir = container
+        elif os.path.exists(target):
+            final, staging = _occupied_target_plan(target)
+            note = "目标位置被同名文件占用，整套内容已另存为「%s」" % os.path.basename(final)
+            write_dir = "" if staging else final
+        else:
+            final = target
+            write_dir = container
+    else:
+        final = os.path.join(container, stem)
+        if os.path.isdir(final) and auto_rename:
+            final = _unique_folder(final)
+            note = "目标文件夹已存在，整套内容已另存为「%s」" % os.path.basename(final)
+        elif os.path.exists(final) and not os.path.isdir(final):
+            final, _ = _occupied_target_plan(final)
+            note = "目标位置被同名文件占用，整套内容已另存为「%s」" % os.path.basename(final)
+        write_dir = final
+    return {
+        "container": container,
+        "root": root if single else stem,
+        "single": single,
+        "final": final,
+        "staging": staging,
+        "staging_dir": "",
+        "write_dir": write_dir,
+        "note": note,
+    }
+
+
+def _smart_entries(path, params, job):
+    """取顶层布局需要的成员表；分卷先确定能否直读，必要时提前合并并复用。
+
+    返回 (entries, zpath)：zpath 可能与 path 不同（提前合并的临时归档），
+    调用方沿用它解压，避免二次合并几 GB 的分卷。
+    """
+    zpath = path
+    if split_volume_parts(path) and not is_zip(path):
+        if _split_direct_ok(path, job, params.get("password") or ""):
+            zpath = path
+        else:
+            job["stage"] = "正在合并分卷"
+            zpath = materialize_split_archive(path, job, preferred_dir=None)
+            job["_smart_merged_path"] = zpath
+    try:
+        listing = do_list(job, {
+            "path": zpath,
+            "password": params.get("password") or "",
+            "codepage": params.get("codepage") or "",
+            "uid": params.get("uid"),
+        })
+    except PasswordRequired:
+        # 密码不对/缺密码时布局未知：交给后面的解压阶段报出准确错误，避免
+        # 把「列目录失败」的错误文案泄漏给用户。
+        return None, zpath
+    except SizeConfirmRequired:
+        raise
+    except Exception:
+        # 列不出（损坏/暂时不支持等）时不阻断：按旧布局走，真正解压时再报错。
+        return None, zpath
+    return listing.get("entries") or [], zpath
+
+
+def _smart_finish(layout, job=None):
+    """单顶层文件夹需要整套换名时，把暂存目录里的顶层文件夹搬到最终名字。"""
+    staging = layout.get("staging_dir")
+    if not staging:
+        return
+    final = layout["final"]
+    source = os.path.join(staging, layout["root"])
+    try:
+        if os.path.isdir(source):
+            if os.path.exists(final):
+                raise ValueError("目标位置已被占用：%s" % final)
+            os.rename(source, final)
+        else:
+            # 空包等没解出顶层目录的情况：暂存目录本身作为结果。
+            os.rename(staging, final)
+    finally:
+        if os.path.isdir(staging):
+            shutil.rmtree(staging, ignore_errors=True)
+    if job is not None and layout.get("note"):
+        job["_smart_note"] = layout["note"]
+
+
 def do_extract(job, params):
+    """解压入口：失败时按登记的快照清走本次新增的残留文件。"""
+    try:
+        result = _do_extract_impl(job, params)
+    except (PasswordRequired, SizeConfirmRequired):
+        # 还没写盘就需要用户补密码/确认，目录无需扫描。
+        job.pop("_partial_cleanup", None)
+        raise
+    except BaseException:
+        _run_partial_cleanup(job)
+        raise
+    # 智能布局的说明（如「整套另存为 X_1」）并入结果说明。
+    note = job.pop("_smart_note", "")
+    if note:
+        result["note"] = note if not result.get("note") else note + "；" + result["note"]
+    return result
+
+
+def _do_extract_impl(job, params):
     path = safe_path(params.get("path"), must_exist=True)
     uid = params.get("uid")
     if acl_denied(path, uid):
@@ -3798,72 +4386,76 @@ def do_extract(job, params):
 
     dest_arg = (params.get("dest") or "").strip()
     if dest_arg:
-        dest = safe_path(dest_arg)
+        container = safe_path(dest_arg)
     else:
-        # 建同名文件夹；去掉整个复合后缀（foo.tar.gz → foo）。
-        base = os.path.basename(path)
-        for suffix in (".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz"):
-            if base.lower().endswith(suffix):
-                base = base[: -len(suffix)]
-                break
-        else:
-            base = os.path.splitext(base)[0]
-        stem = base or "extracted"
-        dest = safe_path(os.path.join(os.path.dirname(path), stem))
-    # dest 即用户选定的输出目录（文件直接写入其中）；acl_denied 的 write
-    # 模式内部会用 nearest_existing 上溯到最近存在的目录，故传 dest 同时
-    # 覆盖「目录已存在」与「待新建」两种情况，不能错查它的父目录。
-    if acl_denied(dest, uid, "write"):
+        container = safe_path(os.path.dirname(path) or ".")
+    # 容器被同名文件占用：明确报错。智能解压只重命名文件夹，不再悄悄改输出位置。
+    if os.path.exists(container) and not os.path.isdir(container):
+        raise ValueError("输出位置被同名文件占用：%s" % container)
+    # acl_denied 的 write 模式内部会上溯到最近存在的目录，容器可能尚未创建。
+    if acl_denied(container, uid, "write"):
         raise ValueError("当前用户没有写入目标目录的权限")
 
-    # 目标被同名文件占着时 makedirs 会抛错，7-Zip 无从处理；
-    # 换不冲突的目录名，不动用户已有的文件（覆盖模式也不能删）。
-    if os.path.exists(dest) and not os.path.isdir(dest):
-        # 候选名是目录时直接用，解进已有目录属正常。
-        folder, name = os.path.split(dest)
-        stem, ext = os.path.splitext(name)
-        number = 1
-        new_dest = dest
-        while True:
-            candidate = os.path.join(folder, "%s_%d%s" % (stem, number, ext))
-            if not os.path.exists(candidate) or os.path.isdir(candidate):
-                new_dest = candidate
-                break
-            number += 1
-        if new_dest != dest:
-            job["log"].append("目标位置已被同名文件占用，改存到 %s" % new_dest)
-            dest = new_dest
-            if acl_denied(dest, uid, "write"):
-                raise ValueError("当前用户没有写入目标目录的权限")
+    # 智能解压：容器只代表「解压到哪一层」，最终文件夹由归档顶层布局决定。
+    # 分卷大包：合并前先用首卷列目录做一次体积检查，超限立刻弹确认，
+    # 避免把十几 GB 分卷拼完（耗时很久）才提示超限。
+    # 已确认的任务跳过（用户点继续后的重跑），避免重复弹框。
+    if not bool(params.get("sizeConfirmed")):
+        job["stage"] = "正在检查压缩包"
+        _premerge_size_check(path, job, password=params.get("password") or "")
+    layout_entries, zpath = _smart_entries(path, params, job)
+    layout = _smart_layout(path, params, container, layout_entries)
+    final_dest = layout["final"]
+    if layout.get("note"):
+        # 说明先记在任务上：暂存/整文件夹改名只在部分分支发生，
+        # 但「另存为 X_1」对用户是结果的一部分，任何分支都要带出去。
+        job["_smart_note"] = layout["note"]
+    # 真正写入的文件夹若已存在，必须它本身也可写：只校验容器会放过
+    # 「容器有权限、目标子文件夹没有单独授权」的解压（文件会绕过网关 ACL
+    # 被进程权限写进去）。新建文件夹只需容器可写即可。
+    if os.path.isdir(final_dest) and acl_denied(final_dest, uid, "write"):
+        raise ValueError("当前用户没有写入目标文件夹的权限：%s" % final_dest)
+    if layout["staging"]:
+        os.makedirs(container, exist_ok=True)
+        dest = tempfile.mkdtemp(prefix=".yuzip-smart-", dir=container)
+        layout["staging_dir"] = dest
+    else:
+        dest = layout["write_dir"]
 
     codec = params.get("codepage") or ""
     password = params.get("password") or ""
     pwd_encoding = params.get("passwordEncoding") or ""
     size_confirmed = bool(params.get("sizeConfirmed"))
     overwrite = bool(params.get("overwrite"))
-    auto_rename = bool(params.get("autoRename"))
-    threads = params.get("threads")
-    try:
-        threads = int(threads) if threads not in (None, "", 0, "0") else 0
-    except (TypeError, ValueError):
-        threads = 0
+    # 自动重命名已改为「整套文件夹换名」，由 _smart_layout 决定；
+    # 解压器不再逐文件生成「名字_1」，避免重名文件混在一起。
+    auto_rename = False
+    threads = parse_threads(params.get("threads"))
     members = params.get("members") or None
     if members and not isinstance(members, list):
         raise ValueError("members 必须是数组")
+    # 最终结果目录的基线：产出统计与乱码改名都以它为准
+    # （单顶层文件夹时可能位于容器之下，不能拿容器当基线）。
+    target_before = _snapshot_entries(final_dest)
     # 记录目录原有文件：乱码修复只看新增，产出核对也以此为基线。
-    before_state = _snapshot_entries(dest)
+    # 单顶层文件夹会直接写入容器（容器可能是很大的共享目录），此时只快照最终
+    # 文件夹，别为了解压一个包去遍历整个父目录。
+    if os.path.realpath(dest) == os.path.realpath(final_dest):
+        before_state = _snapshot_entries(dest)
+    else:
+        before_state = target_before
+    if layout["staging"]:
+        # 暂存目录是本任务新建的，失败时整棵删除。
+        job["_partial_cleanup"] = (dest, {}, set(), False)
+    else:
+        job["_partial_cleanup"] = (final_dest, target_before[0], target_before[1],
+                                   os.path.isdir(final_dest))
     existing_before = set(before_state[0]) | before_state[1]
+    existing_target = set(target_before[0]) | target_before[1]
     # 记录哪些目标文件已存在，区分跳过与名称对不上。
     already = _already_present(dest, members, codec) if members else 0
     recheck_path(dest)
     os.makedirs(dest, exist_ok=True)
-
-    # 分卷大包：合并前先用首卷列目录做一次体积检查，超限立刻弹确认，
-    # 避免把十几 GB 分卷拼完（耗时很久）才提示超限——用户反馈「处理很久才提示」。
-    # 已确认的任务跳过（本次是用户点了继续后的重跑），避免重复弹框。
-    if not size_confirmed:
-        job["stage"] = "正在检查压缩包"
-        _premerge_size_check(path, job, password=password)
 
     # 分卷直读：7-Zip 能从首卷定位后续卷时，直接用首卷解压，不再拼 GB 级临时包
     # （提速、省目标盘空间，用户诉求「分包解压不生成临时包」）。
@@ -3876,19 +4468,24 @@ def do_extract(job, params):
     # 的文件，避免把几 GiB 的临时归档误报成解出的文件或尝试给它改名。
     merged_for_progress = False
     if split_volume_parts(path):
-        if not _split_direct_ok(path, job, password):
+        early_merged = job.get("_smart_merged_path")
+        if early_merged:
+            # _smart_entries 为判断布局已经提前合并，直接复用，避免二次拷贝。
+            zpath = early_merged
+            merged_for_progress = True
+        elif not _split_direct_ok(path, job, password):
             job["stage"] = "正在合并分卷"
             merged_for_progress = True
             zpath = materialize_split_archive(path, job, preferred_dir=dest)
-            if zpath != path:
-                try:
-                    st = os.stat(os.fsencode(zpath))
-                    before_state[0][os.fsencode(zpath)] = (st.st_size, st.st_mtime_ns)
-                    existing_before.add(os.fsencode(zpath))
-                except OSError:
-                    pass
         else:
             zpath = path
+        if zpath != path:
+            try:
+                st = os.stat(os.fsencode(zpath))
+                before_state[0][os.fsencode(zpath)] = (st.st_size, st.st_mtime_ns)
+                existing_before.add(os.fsencode(zpath))
+            except OSError:
+                pass
 
     # 非 UTF-8 密码编码自行派生密钥，须在代码页探测前。
     if (password and pwd_encoding
@@ -3897,22 +4494,13 @@ def do_extract(job, params):
         count, skipped = extract_zip_aes(
             job, zpath, dest, password, pwd_encoding, members, overwrite, codec,
             auto_rename, size_confirmed)
-        result = {"dest": dest, "files": count, "skipped": skipped,
+        _smart_finish(layout, job)
+        result = {"dest": final_dest, "files": count, "skipped": skipped,
                   "method": "zipfile-aes", "passwordEncoding": pwd_encoding}
         if codec and codec.lower() not in ("utf-8", "utf8", "auto"):
             result["filenameEncoding"] = codec
-        notes = []
-        if auto_rename:
-            auto_note = _auto_rename_note(before_state, dest)
-            if auto_note:
-                notes.append(auto_note)
-        if skipped:
-            notes.append(("有 %d 个同名文件被跳过、原有文件保持不变；如需替换请勾选「覆盖已存在文件」" % skipped
-                          if count else
-                          "目标目录里已存在同名文件，已全部跳过；如需替换请勾选「覆盖已存在文件」"))
-        if notes:
-            result["note"] = "；".join(notes)
-        return result
+        return _extract_result_notes(result, before=before_state, dest=dest,
+                                     auto_rename=auto_rename, skipped=skipped, count=count)
 
     # 旧式代码页修复路径：仅限 ZIP，且无密码（zipfile 无法解密）。
     auto_cp = False
@@ -3922,31 +4510,26 @@ def do_extract(job, params):
     if codec and is_zip(zpath) and not password and codec.lower() not in ("utf-8", "utf8", "auto"):
         count, skipped = extract_zip_with_codec(job, zpath, dest, codec, members, overwrite,
                                                 auto_rename, size_confirmed)
-        result = {"dest": dest, "files": count, "skipped": skipped, "method": "zipfile-codepage",
+        _smart_finish(layout, job)
+        result = {"dest": final_dest, "files": count, "skipped": skipped,
+                  "method": "zipfile-codepage",
                   "filenameEncoding": codec}
-        notes = []
-        if auto_cp:
-            notes.append("文件名非 UTF-8，已自动按 GBK 还原；若不是中文乱码，请手动选择正确编码后重试")
-        if auto_rename:
-            auto_note = _auto_rename_note(before_state, dest)
-            if auto_note:
-                notes.append(auto_note)
-        if skipped:
-            notes.append(("有 %d 个同名文件被跳过、原有文件保持不变；如需替换请勾选「覆盖已存在文件」" % skipped
-                          if count else
-                          "目标目录里已存在同名文件，已全部跳过；如需替换请勾选「覆盖已存在文件」"))
-        if notes:
-            result["note"] = "；".join(notes)
-        return result
+        return _extract_result_notes(result, before=before_state, dest=dest,
+                                     auto_rename=auto_rename, skipped=skipped,
+                                     count=count, auto_cp=auto_cp)
 
     # 分卷合并后须对完整归档判断/解压 tar 流，不能用首卷 .001（只是原始字节分片）。
     wrapper = tar_wrapper(zpath)
     if wrapper:
         # 直读分卷首卷时 zpath 就是 .001，其尾部是分片字节、ISIZE 无意义，
         # 传 split=True 让体积守卫跳过 gzip 尾快速否决，改用管道精确估值。
-        return extract_tar_stream(job, zpath, dest, members, overwrite, threads, password, codec,
-                                  existing_before, auto_rename, size_confirmed,
-                                  split=bool(split_volume_parts(zpath)))
+        tar_result = extract_tar_stream(job, zpath, dest, members, overwrite, threads,
+                                        password, codec, existing_before, auto_rename,
+                                        size_confirmed,
+                                        split=bool(split_volume_parts(zpath)))
+        _smart_finish(layout, job)
+        tar_result["dest"] = final_dest
+        return tar_result
 
     # -snl/-snh：链接成员原样记录而非解成真实文件，配合列表扫描拒绝链接。
     # -bsp1：向管道输出百分比进度（7-Zip 默认管道不输出），run7z 字节流解析后写 job["progress"]。
@@ -3984,8 +4567,12 @@ def do_extract(job, params):
         lowered = (out or "").lower()
         if from_suffix and "is not archive" in lowered:
             raise ValueError("无法识别该文件为压缩包（按文件头和扩展名尝试均未能打开），已中止操作")
-        if "wrong password" in lowered or "enter password" in lowered or "data error" in lowered:
+        if "wrong password" in lowered or "enter password" in lowered:
             raise PasswordRequired("密码错误或压缩包已损坏，请检查密码后重试")
+        # 数据校验失败（CRC/解压出错）不是密码问题，别弹密码框误导用户。
+        if "data error" in lowered or "crc failed" in lowered:
+            raise RuntimeError("解压失败：数据校验未通过，压缩包可能已损坏或被截断（%s）"
+                               % os.path.basename(path))
         # 7-Zip 写盘失败：目标盘/临时盘写满时给出明确的空间提示，而不是笼统的退出码错误。
         if ("no space left" in lowered or "not enough space" in lowered
                 or "there is not enough space" in lowered):
@@ -3997,27 +4584,18 @@ def do_extract(job, params):
     # 误判为已存在而一个都不解出（Files: 0），改勾「自动重命名」(-aou) 则正常。
     # 归档列表确认有文件、磁盘却没解出时自动用 -aou 重试一次，免去用户手动勾选。
     out, auto_rename = _retry_aou_if_skipped(
-        args, job, zpath, before_state, dest, archive_files, overwrite, auto_rename, members, out)
-    # 没写出文件时也返回 0，须按目录实际变化核对，
+        args, job, zpath, before_state, dest if layout["staging"] else final_dest,
+        archive_files, overwrite, auto_rename, members, out)
+    # 单顶层文件夹需要整套换名时，把暂存目录里的文件夹搬到最终名字。
+    _smart_finish(layout, job)
+    # 没写出文件时也返回 0，须按最终结果目录的实际变化核对，
     # 否则会把没解出任何东西的任务报成成功。
-    files_written, note = _written_stats(out, dest, before_state, overwrite, members, already,
-                                         archive_files)
-    renamed, used = repair_extracted_names(dest, codec, existing_before)
-    result = {"dest": dest, "files": files_written, "method": "7zzs", "output": out[-4000:]}
-    notes = []
-    if note:
-        notes.append(note)
-    if auto_rename:
-        auto_note = _auto_rename_note(before_state, dest)
-        if auto_note:
-            notes.append(auto_note)
-    if renamed:
-        result["renamed"] = renamed
-        result["filenameEncoding"] = used
-        notes.append("文件名非 UTF-8，已按 %s 还原 %d 个名称" % (used.upper(), renamed))
-    if notes:
-        result["note"] = "；".join(notes)
-    return result
+    files_written, note = _written_stats(out, final_dest, target_before, overwrite, members,
+                                         already, archive_files)
+    renamed, used = repair_extracted_names(final_dest, codec, existing_target)
+    result = {"dest": final_dest, "files": files_written, "method": "7zzs", "output": out[-4000:]}
+    return _extract_result_notes(result, note=note, before=before_state, dest=dest,
+                                 auto_rename=auto_rename, renamed=renamed, used=used)
 
 def _drop_partial(out, created=None):
     """删掉本任务写了一半的归档与分卷；created 中的用户既有文件绝不删除。"""
@@ -4289,11 +4867,7 @@ def _do_archive_impl(job, params):
     except (TypeError, ValueError):
         level = 6
     level = max(1, min(9, level))
-    threads = params.get("threads")
-    try:
-        threads = int(threads) if threads not in (None, "", 0, "0") else 0
-    except (TypeError, ValueError):
-        threads = 0
+    threads = parse_threads(params.get("threads"))
     volume = (params.get("volume") or "").strip()
     password = params.get("password") or ""
     # 密码编码仅自研 AES ZIP 写入器支持，-p 固定按 UTF-8。
@@ -4357,65 +4931,22 @@ def _do_archive_impl(job, params):
     # 界面上的报错读不出原因，这里提前给出可操作的提示。
     if base_fmt in ("xz", "bz2", "gz") and (len(sources) > 1 or os.path.isdir(sources[0])):
         raise ValueError("%s 只能压缩单个文件；目录或多个文件请改用 tar.%s" % (fmt, base_fmt))
-    # 7-Zip CLI 无法创建 .zst（E_NOTIMPL），改走系统 zstd 编码器。
-    if base_fmt in ("zst", "zstd", "tar.zst", "tzst"):
-        zstd_bin = shutil.which("zstd")
-        if not zstd_bin:
-            raise ValueError("当前系统没有 zstd 编码器，无法创建 %s；请改用 7z/zip/tar.gz" % fmt)
+
+    def _tar_stream_pipeline(srcs, p2cmd, out_path, fmt_name, method, label):
+        """把 7-Zip 的 tar 流（-so）经管道送进压缩器写出 out_path。
+
+        两段进程都登记在 job["procs"] 上，取消/超时会一起停掉；
+        占位符在 finally 里清理，/dev/null 是设备节点、绝不能删。
+        """
         stream_dir = tempfile.gettempdir()
         # -so 下首个非开关参数只是「归档名」，内容全部走 stdout，不会落盘；
         # 用 /dev/null 当占位，连一个空文件都不在临时目录里出现。
         dummy = stream_dummy()
         try:
-            p1 = subprocess.Popen([SEVENZ, "a", "-ttar", "-so", "-y", "-bb0", dummy] + sources,
+            p1 = subprocess.Popen([SEVENZ, "a", "-ttar", "-so", "-y", "-bb0", dummy] + srcs,
                                   cwd=stream_dir, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            zlevel = "-%d" % max(1, min(19, level))
-            # zstd 用 -T 控制线程：自动跟随或固定 N；-f 允许覆盖。
-            zthreads = "-T%d" % threads if threads else "-T0"
-            p2 = subprocess.Popen([zstd_bin, "-q", "-f", zlevel, zthreads, "-o", out],
-                                  stdin=p1.stdout, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, text=True,
-                                  errors="surrogateescape", bufsize=1)
-            p1.stdout.close()
-            job["proc"] = p2
-            job["procs"] = [p1, p2]
-            try:
-                # parse_percent：压缩阶段也把 -bsp1 百分比写进 job["progress"]，
-                # 同时让停滞超时随输出持续续期。
-                all_log = _pump_pipeline(job, [p1, p2], stream=p2.stdout,
-                                         log=job["log"], collect=True, parse_percent=True)
-            except RuntimeError:
-                _drop_partial(out, job.get("_preexisting"))
-                raise
-            if job.get("cancelled"):
-                _drop_partial(out, job.get("_preexisting"))
-                raise RuntimeError("任务已取消")
-            if p2.returncode != 0 or p1.returncode != 0:
-                _drop_partial(out, job.get("_preexisting"))
-                raise RuntimeError("压缩失败（tar.zst 管道退出码 %d/%d）" % (p1.returncode, p2.returncode))
-            return _finish({"output": out, "format": fmt, "method": "tar-zstd-pipe",
-                            "volumes": count_volumes(out),
-                            "outputLog": "\n".join([l for l in all_log.split("\n")
-                                                    if l.strip()][-100:])})
-        finally:
-            # -so 下某些版本仍落下空占位符，任务结束时清掉；/dev/null 不碰。
-            discard_stream_dummy(dummy)
-    if base_fmt in tar_map:
-        # tar 流式送进压缩器：-so 下首个非开关参数是归档名，用不落盘的占位符
-        stream_dir = tempfile.gettempdir()
-        dummy = stream_dummy()
-        try:
-            p1 = subprocess.Popen([SEVENZ, "a", "-ttar", "-so", "-y", "-bb0", dummy] + sources,
-                                  cwd=stream_dir,
-                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL)
-            # -mx 属压缩器阶段，放错位置会被静默忽略。
-            # -bsp1：-si 流式压缩默认无进度，长任务静默会被停滞超时误杀。
-            cmd2 = ([SEVENZ, "a", "-t%s" % tar_map[base_fmt], "-si", "-y", "-bsp1",
-                     "-mx=%d" % level] + (["-mmt=%d" % threads] if threads else ["-mmt=on"])
-                    + vol_args + ["--", out])
-            p2 = subprocess.Popen(cmd2, stdin=p1.stdout, stdout=subprocess.PIPE,
+            p2 = subprocess.Popen(p2cmd, stdin=p1.stdout, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, text=True,
                                   errors="surrogateescape", bufsize=1)
             p1.stdout.close()
@@ -4423,24 +4954,45 @@ def _do_archive_impl(job, params):
             # 保留两端，这样取消操作也会停止 tar 生产者。
             job["procs"] = [p1, p2]
             try:
+                # parse_percent：压缩阶段也把 -bsp1 百分比写进 job["progress"]，
+                # 同时让停滞超时随输出持续续期。
                 all_log = _pump_pipeline(job, [p1, p2], stream=p2.stdout,
                                          log=job["log"], collect=True, parse_percent=True)
             except RuntimeError:
-                _drop_partial(out, job.get("_preexisting"))
+                _drop_partial(out_path, job.get("_preexisting"))
                 raise
             if job.get("cancelled"):
-                _drop_partial(out, job.get("_preexisting"))
+                _drop_partial(out_path, job.get("_preexisting"))
                 raise RuntimeError("任务已取消")
             if p2.returncode != 0 or p1.returncode != 0:
-                _drop_partial(out, job.get("_preexisting"))
-                raise RuntimeError("压缩失败（tar 管道退出码 %d/%d）" % (p1.returncode, p2.returncode))
-            return _finish({"output": out, "format": fmt, "method": "7zzs-tar-pipe",
-                            "volumes": count_volumes(out),
+                _drop_partial(out_path, job.get("_preexisting"))
+                raise RuntimeError("压缩失败（%s 管道退出码 %d/%d）"
+                                   % (label, p1.returncode, p2.returncode))
+            return _finish({"output": out_path, "format": fmt_name, "method": method,
+                            "volumes": count_volumes(out_path),
                             "outputLog": "\n".join([l for l in all_log.split("\n")
                                                     if l.strip()][-100:])})
         finally:
-            # 任务结束都清一次占位符，避免累积；/dev/null 是设备节点，绝不能删。
             discard_stream_dummy(dummy)
+
+    # 7-Zip CLI 无法创建 .zst（E_NOTIMPL），改走系统 zstd 编码器。
+    if base_fmt in ("zst", "zstd", "tar.zst", "tzst"):
+        zstd_bin = shutil.which("zstd")
+        if not zstd_bin:
+            raise ValueError("当前系统没有 zstd 编码器，无法创建 %s；请改用 7z/zip/tar.gz" % fmt)
+        zlevel = "-%d" % max(1, min(19, level))
+        # zstd 用 -T 控制线程：自动跟随或固定 N；-f 允许覆盖。
+        zthreads = "-T%d" % threads if threads else "-T0"
+        return _tar_stream_pipeline(
+            sources, [zstd_bin, "-q", "-f", zlevel, zthreads, "-o", out],
+            out, fmt, "tar-zstd-pipe", "tar.zst")
+    if base_fmt in tar_map:
+        # -mx 属压缩器阶段，放错位置会被静默忽略。
+        # -bsp1：-si 流式压缩默认无进度，长任务静默会被停滞超时误杀。
+        cmd2 = ([SEVENZ, "a", "-t%s" % tar_map[base_fmt], "-si", "-y", "-bsp1",
+                 "-mx=%d" % level] + (["-mmt=%d" % threads] if threads else ["-mmt=on"])
+                + vol_args + ["--", out])
+        return _tar_stream_pipeline(sources, cmd2, out, fmt, "7zzs-tar-pipe", "tar")
 
     type_map = {"gz": "gzip", "bz2": "bzip2", "xz": "xz", "7z": "7z", "zip": "zip", "tar": "tar"}
     ztype = type_map.get(base_fmt, base_fmt)
@@ -4669,7 +5221,7 @@ class Handler(BaseHTTPRequestHandler):
                 job = JOBS.get(jid)
                 if job and job.get("uid") is not None and str(job["uid"]) != str(uid):
                     job = None
-                params = dict(job.get("params") or {}) if job else None
+                params = _unseal_job_params(job.get("params")) if job else None
                 is_pending = bool(job and job.get("needConfirm") and not job.get("confirmResolved"))
             if not job or not is_pending or params is None:
                 error(self, 400, "该任务当前不接受确认处理")

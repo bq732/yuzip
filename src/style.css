@@ -171,7 +171,8 @@ label.check{
   color:var(--ink-2);font-size:13px;cursor:pointer;
 }
 label.inline{align-self:end}
-label.grow{flex:1}
+/* “输出文件”这类整行字段在 HTML 里是 div.grow，不能只写 label.grow。 */
+.grow{flex:1}
 /* 工具条紧凑标签。 */
 label.inline-field{
   flex-direction:row;align-items:center;gap:7px;
@@ -224,7 +225,7 @@ button.icon{padding:7px 10px;line-height:1}
   margin-top:12px;padding-top:12px;border-top:1px solid var(--line);
 }
 /* 输出文件独占整行。 */
-.open-actions label.grow{flex:1 1 100%;min-width:0}
+.open-actions .grow{flex:1 1 100%;min-width:0}
 .muted,.hint{color:var(--muted);font-size:12px}
 
 /* 解压操作区。 */
@@ -236,8 +237,6 @@ button.icon{padding:7px 10px;line-height:1}
 /* 压缩页覆盖/改名自成一排。 */
 .ar-options{margin-top:14px}
 .action-bar .wide{margin-top:14px}
-.card > .grid + .grid{margin-top:16px;padding-top:16px;border-top:1px solid var(--line)}
-
 /* ---------- 设置项网格 ---------- */
 .grid{
   display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));
@@ -245,7 +244,7 @@ button.icon{padding:7px 10px;line-height:1}
 }
 .grid:first-of-type{margin-top:0}
 /* 带浏览按钮的输入行独占整行，否则按钮换行。 */
-.grid label.grow{grid-column:1/-1}
+.grid .grow{grid-column:1/-1}
 .grid label.check.inline{align-self:center;padding-top:14px}
 
 /* ---------- 源文件标签 ---------- */
@@ -269,6 +268,8 @@ button.icon{padding:7px 10px;line-height:1}
 .chip-x:hover{color:var(--danger)}
 .chip.cant-volume{opacity:.55;border-style:dashed}
 .grid label.is-muted,.pw-picker.is-muted,.field.is-muted{opacity:.55}
+/* 按钮/提示自身带 is-muted 时也要真的置灰（pw-picker 的类写在子元素上）。 */
+.pw-picker button.is-muted,.pw-picker .hint.is-muted{opacity:.55;cursor:not-allowed}
 .field.is-muted select{cursor:not-allowed}
 .grid label.is-muted select,.pw-picker.is-muted button{cursor:not-allowed}
 

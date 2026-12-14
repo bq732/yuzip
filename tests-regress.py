@@ -64,8 +64,12 @@ def reassign(obj, **attrs):
 
 @contextmanager
 def acl_mocks(acl=None, own=None, probe=None, token='__keep__', dev_acl='__keep__'):
-    """临时替换 ACL 相关函数/环境变量，退出时统一恢复。"""
-    names = [('check_acl', acl), ('_own_storage', own), ('_probe_dir_writable', probe)]
+    """临时替换网关 ACL 实现/环境变量，退出时统一恢复。
+
+    own/probe 参数保留只为不打断既有调用点：acl_denied 已不再按属主或
+    进程可写兜底，仅以网关授予的路径权限为准。
+    """
+    names = [('check_acl', acl)]
     saved = [(n, getattr(server, n)) for n, v in names if v is not None]
     envs = [('TRIM_API_TOKEN', token), ('YUZIP_DEV_NO_ACL', dev_acl)]
     saved_env = [(k, os.environ.get(k)) for k, v in envs if v != '__keep__']
@@ -138,6 +142,12 @@ def positive(value, what='数量'):
     """断言数值为正并原样返回，避免 0 被当成通过。"""
     assert isinstance(value, int) and value > 0, '%s 应为正数，实际 %r' % (what, value)
     return value
+
+def nonempty_dir(path):
+    """解压目标必须真的产出内容：空目录不能算通过（listdir 空列表也是真值）。"""
+    got = os.listdir(path)
+    assert got, '%s 解压后目录为空' % path
+    return got
 
 
 ok, fail = [], []
@@ -223,7 +233,7 @@ def _folder_list():
     return [(e["Path"], e["Folder"], e["Size"]) for e in es][:3]
 check("list folders first with sizes", _folder_list)
 expect_error("list encrypted", lambda: server.do_list(job(), {"path": ROOT+'/p.7z'}), "已加密")
-check("list encrypted+pw", lambda: server.do_list(job(), {"path": ROOT+'/p.7z', "password": "s3cret"})["count"])
+check("list encrypted+pw", lambda: positive(server.do_list(job(), {"path": ROOT+'/p.7z', "password": "s3cret"})["count"], '条目数'))
 
 # 解压：目标目录必须真的产出内容（m.7z 是双源包，顶层不含 src）。
 def _extract_into(n, dd):
@@ -237,17 +247,24 @@ def _extract_into(n, dd):
 for name in ("a.7z","a.zip","a.tar.gz","a.tar.bz2","a.tar.xz","b.tgz","s.7z.001","s.zip.001","nov.7z","m.7z"):
     d = ROOT+'/out_'+name.replace('.','_')
     check("extract "+name, lambda n=name, dd=d: _extract_into(n, dd))
-check("extract encrypted", lambda: os.listdir(server.do_extract(job(), {"path": ROOT+'/p.7z', "dest": ROOT+'/out_p7z', "password": "s3cret"})["dest"]))
+check("extract encrypted", lambda: nonempty_dir(server.do_extract(job(), {"path": ROOT+'/p.7z', "dest": ROOT+'/out_p7z', "password": "s3cret"})["dest"]))
 expect_error("extract wrong pw", lambda: server.do_extract(job(), {"path": ROOT+'/p.7z', "dest": ROOT+'/out_bad', "password": "nope"}), "密码错误")
-check("extract gbk auto", lambda: os.listdir(server.do_extract(job(), {"path": ROOT+'/gbk.zip', "dest": ROOT+'/out_gbk'})["dest"]))
+check("extract gbk auto", lambda: nonempty_dir(server.do_extract(job(), {"path": ROOT+'/gbk.zip', "dest": ROOT+'/out_gbk'})["dest"]))
 def _mem7z():
     server.do_extract(job(), {"path": ROOT+'/a.7z', "dest": ROOT+'/out_mem', "members": ["src/a.txt"]})
     files = [os.path.relpath(os.path.join(r,f), ROOT+'/out_mem') for r,_,fs in os.walk(ROOT+'/out_mem') for f in fs]
     assert files == ['src/a.txt'], files
     return files
 check("extract member 7z", _mem7z)
-check("extract member targz", lambda: (server.do_extract(job(), {"path": ROOT+'/a.tar.gz', "dest": ROOT+'/out_mem2', "members": ["src/a.txt"]}), os.path.exists(ROOT+'/out_mem2/src/a.txt')))
-check("extract member gbk", lambda: (server.do_extract(job(), {"path": ROOT+'/gbk.zip', "dest": ROOT+'/out_mem3', "codepage":"gbk", "members": ["src/中文 名称.txt"]}), os.path.exists(ROOT+'/out_mem3/src/中文 名称.txt')))
+def _mem_file(arc, dest, member, **kw):
+    """成员解压：文件必须真的存在且非空，元组返回会把断言结果丢掉。"""
+    fresh_dir(dest)
+    server.do_extract(job(), dict({"path": ROOT+'/'+arc, "dest": dest, "members": [member]}, **kw))
+    p = dest + '/' + member
+    assert os.path.exists(p) and os.path.getsize(p) > 0, '未解出成员或为空: %r' % p
+    return member
+check("extract member targz", lambda: _mem_file('a.tar.gz', ROOT+'/out_mem2', 'src/a.txt'))
+check("extract member gbk", lambda: _mem_file('gbk.zip', ROOT+'/out_mem3', 'src/中文 名称.txt', codepage='gbk'))
 def _evil_member():
     # 越界成员不能落盘，也不能因返回 0 就当成功。
     # 用 raises 上下文：没抛异常直接算失败，避免「静默放行」被判通过。
@@ -259,7 +276,15 @@ def _evil_member():
         assert not os.path.exists(leaked), '越界成员落盘: %s' % leaked
     return '越界成员被拒绝且未落盘'
 check("extract traversal member no escape", _evil_member)
-check("dest defaults to new folder named after archive", lambda: server.do_extract(job(), {"path": ROOT+'/a.7z'})["dest"] == os.path.realpath(ROOT+'/a'))
+def _default_smart_folder():
+    """智能解压：单顶层文件夹直接用它的名字，不再套一层包名文件夹。"""
+    d = new_dir(ROOT + '/out_default')
+    shutil.copyfile(ROOT + '/a.7z', d + '/pkg.7z')
+    r = server.do_extract(job(), {"path": d + '/pkg.7z'})
+    assert r["dest"] == os.path.realpath(d + '/src'), '应直接用顶层文件夹 src: %r' % r["dest"]
+    assert os.path.exists(r["dest"] + '/a.txt'), '解出的文件不在顶层文件夹里'
+    return '默认解压复用顶层文件夹 src，未再套包名'
+check("default extract uses top folder when archive has single root", _default_smart_folder)
 
 # 解压目标权限检查的是 dest 本身，不是它的父目录
 def _test_extract_acl_checks_dest():
@@ -281,6 +306,28 @@ def _test_extract_acl_checks_dest():
     return '仅检查 dest 写权限（%d 次 ACL 调用），父目录无权限不误拦' % len(checked)
 check("extract acl checks dest not parent", _test_extract_acl_checks_dest)
 
+# 目标子文件夹没有单独授权时不能借容器的权限解压进去
+def _test_extract_acl_checks_final_folder():
+    """容器可写、但目标文件夹 src 被网关拒绝写入时必须中止。"""
+    base = ROOT + '/acl_final_root'
+    shutil.rmtree(base, ignore_errors=True)
+    os.makedirs(base + '/src', exist_ok=True)
+    target = os.path.realpath(base + '/src')
+    def acl(path, uid, mode='read'):
+        if mode == 'write':
+            return os.path.realpath(path) != target
+        return True
+    with acl_mocks(acl=acl, own=lambda path, uid: False,
+                   probe=lambda directory: False, token='test'):
+        try:
+            server.do_extract(job(), {"path": ROOT+'/a.7z', "dest": base, "uid": 1000})
+        except ValueError as exc:
+            assert '目标文件夹' in str(exc), exc
+        else:
+            raise AssertionError('目标子文件夹无写权限却解压成功')
+    return '目标文件夹无单独授权时拒绝解压'
+check("extract acl checks final target folder", _test_extract_acl_checks_final_folder)
+
 
 # 真实格式检测 / 无后缀文件
 # 无后缀文件靠魔数嗅探真实格式，列出/解压仍可用。
@@ -300,7 +347,8 @@ check("bare tar.gz expands to members", _bare_targz)
 def _bare_extract():
     d = fresh_dir(ROOT + '/out_bare')
     r = server.do_extract(job(), {"path": ROOT + '/BAREZIP', "dest": d})
-    return os.path.exists(r["dest"] + '/src/a.txt')
+    assert r["dest"] == os.path.realpath(d + '/src'), '应直接用顶层文件夹 src: %r' % r["dest"]
+    return os.path.exists(r["dest"] + '/a.txt')
 check("bare zip extracts", _bare_extract)
 
 
@@ -320,7 +368,8 @@ check("sfx zip lists", lambda: sorted(e["Path"] for e in server.do_list(job(), {
 def _sfx_extract():
     d = fresh_dir(ROOT + "/out_sfx")
     r = server.do_extract(job(), {"path": SFX_PATH, "dest": d})
-    return sorted(os.listdir(r["dest"])) == ["src"]
+    assert r["dest"] == os.path.realpath(d + "/src"), '应直接用顶层文件夹 src: %r' % r["dest"]
+    return sorted(os.listdir(r["dest"])) == ["a.txt", "sub", "中文 名称.txt"]
 check("sfx zip extracts", _sfx_extract)
 
 
@@ -350,7 +399,8 @@ check("mp4-disguised zip lists", lambda: sorted(e["Path"] for e in server.do_lis
 def _disguised_extract():
     d = fresh_dir(ROOT + "/out_disguised")
     r = server.do_extract(job(), {"path": DISGUISED_PATH, "dest": d})
-    return sorted(os.listdir(r["dest"])) == ["src"]
+    assert r["dest"] == os.path.realpath(d + "/src"), '应直接用顶层文件夹 src: %r' % r["dest"]
+    return sorted(os.listdir(r["dest"])) == ["a.txt", "sub", "中文 名称.txt"]
 check("mp4-disguised zip extracts", _disguised_extract)
 # 回退分支：EOCD 反推失效时仍靠 ftyp + 头部 PK 识别为 ZIP。
 def _broken_eocd_offset():
@@ -373,6 +423,8 @@ check("plain mp4 not detected as zip", _plain_mp4)
 # 密码库
 import tempfile as _tf
 server.VAULT_FILE = os.path.join(_tf.mkdtemp(prefix="YuZip-vault-"), "passwords.json")
+server.VAULT_KEY_FILE = server.VAULT_FILE + ".key"
+server._VAULT_KEY = None
 server.vault_remember(1000, "s3cret", "公司资料包")
 # 头信息加密的 7z：没有密码就无法列出内容。
 server.do_archive(job(), {"sources": [ROOT + "/src"], "output": ROOT + "/enc.7z",
@@ -744,9 +796,13 @@ def _test_compress_no_temp():
     out = ROOT + '/nt.tar.gz'
     if os.path.exists(out):
         os.remove(out)
-    before = set(os.listdir(server.tempfile.gettempdir()))
-    server.do_archive(j, {"sources": [ROOT + '/src'], "output": out, "fmt": "tar.gz"})
-    after = set(os.listdir(server.tempfile.gettempdir()))
+    # 专用临时目录，避免扫全系统 /tmp：并行的其它进程会干扰断言。
+    tmpdir = ROOT + '/nt-tmp'
+    os.makedirs(tmpdir, exist_ok=True)
+    with reassign(server.tempfile, tempdir=tmpdir):
+        before = set(os.listdir(tmpdir))
+        server.do_archive(j, {"sources": [ROOT + '/src'], "output": out, "fmt": "tar.gz"})
+        after = set(os.listdir(tmpdir))
     new = {n for n in after - before if n.startswith(('.YuZip', 'YuZip-'))}
     assert not new, new
     assert not j.get('tempfiles'), j.get('tempfiles')
@@ -833,10 +889,13 @@ check('split zip rejects unsafe member paths', _test_split_zip_rejects_unsafe_me
 AES_SALT = bytes.fromhex('0ec4af175245330f51a7c65b609daf65')
 
 
-def build_aes_zip(path, name, plain, pw, pw_enc='utf-8', corrupt_mac=False):
+def build_aes_zip(path, name, plain, pw, pw_enc='utf-8', corrupt_mac=False,
+                  aes_version=1, crc_in_header=True):
     """手工构造单条目 WinZip AES 包（不依赖 openssl/7z 的加密写入）。
 
     corrupt_mac=True 时故意把 HMAC 写成全零，用来验证校验失败不会污染目标文件。
+    aes_version=2 且 crc_in_header=True 可复现「AE-2 却写了真实 CRC」的非规范包
+    （WinZip 与部分国产工具会这么写），用于避免把这类包误判成损坏。
     """
     import struct, hashlib, hmac, zlib
     derived = hashlib.pbkdf2_hmac('sha1', pw.encode(pw_enc), AES_SALT, 1000, 66)
@@ -850,8 +909,10 @@ def build_aes_zip(path, name, plain, pw, pw_enc='utf-8', corrupt_mac=False):
         auth = hmac.new(mac, enc_ct, hashlib.sha1).digest()[:10]
     data = AES_SALT + ver + enc_ct + auth
     nameb = name.encode('utf-8')
-    aesextra = struct.pack('<HHH2sBH', 0x9901, 7, 1, b'AE', 3, 8)
+    aesextra = struct.pack('<HHH2sBH', 0x9901, 7, aes_version, b'AE', 3, 8)
     crc = zlib.crc32(plain) & 0xffffffff
+    if not crc_in_header:
+        crc = 0
     lfh = struct.pack('<4s5H3L2H', b'PK\x03\x04', 20, 0x9, 99, 0, 0,
                       crc, len(data), len(plain), len(nameb), len(aesextra)) + nameb + aesextra + data
     cd = struct.pack('<4s6H3L5H2L', b'PK\x01\x02', 20, 20, 0x9, 99, 0, 0,
@@ -873,20 +934,42 @@ def _test_aes_gbk_password():
     r = server.do_extract(job(), {'path': zpath, 'dest': dest, 'password': pw,
                                   'passwordEncoding': 'gbk', 'overwrite': True})
     assert r['files'] == 1 and r['method'] == 'zipfile-aes', r
-    assert open(dest + '/' + name, 'rb').read() == plain, 'AES 解密内容不一致'
+    # 单文件归档按智能布局包进「包名文件夹」，文件在最终目录里。
+    assert os.path.basename(r['dest']) == 'aes-gbk', r['dest']
+    assert open(os.path.join(r['dest'], name), 'rb').read() == plain, 'AES 解密内容不一致'
     return 'GBK 密码 AES 解密成功'
 check('AES ZIP with GBK password', _test_aes_gbk_password)
+
+def _test_aes_ae2_with_real_crc():
+    """AE-2 却写了真实 CRC 的非规范包应正常解出，而不是报 CRC 校验失败。
+
+    WinZip 与部分国产工具会这样写；以前只认「AE-2 的 CRC 必为 0」，
+    这类包一律被误判为损坏。
+    """
+    pw = 'pw1234'
+    name = 'ae2/test.txt'
+    plain = b'AE-2 with real crc' * 50
+    for crc_in_header, tag in ((True, 'crc'), (False, 'zero')):
+        zpath = build_aes_zip(ROOT + '/aes-ae2-%s.zip' % tag, name, plain, pw,
+                              aes_version=2, crc_in_header=crc_in_header)
+        dest = new_dir(ROOT + '/aes-ae2-%s-out' % tag)
+        r = server.do_extract(job(), {'path': zpath, 'dest': dest, 'password': pw,
+                                      'passwordEncoding': 'gbk', 'overwrite': True})
+        assert r['files'] == 1 and r['method'] == 'zipfile-aes', r
+        assert open(os.path.join(r['dest'], *name.split('/')[1:]), 'rb').read() == plain, tag
+    return 'AE-2 真实 CRC 与 CRC=0 都能解出'
+check('AES AE-2 with real CRC extracts', _test_aes_ae2_with_real_crc)
 
 def _test_aes_memory_extract():
     """小成员 AES 解密在内存里校验后一次写盘，不产生中转文件。"""
     dest = fresh_dir(ROOT + '/aes-mem')
     j = job()
-    server.do_extract(j, {'path': ROOT + '/aes-gbk.zip', 'dest': dest,
-                          'password': '上老王论坛当老王', 'passwordEncoding': 'gbk'})
+    r = server.do_extract(j, {'path': ROOT + '/aes-gbk.zip', 'dest': dest,
+                              'password': '上老王论坛当老王', 'passwordEncoding': 'gbk'})
     assert not j.get('tempfiles'), j.get('tempfiles')
     leftovers = [n for n in os.listdir(dest) if n.startswith('.YuZip')]
     assert not leftovers, leftovers
-    assert os.path.exists(os.path.join(server.os.fsdecode(dest.encode()),
+    assert os.path.exists(os.path.join(server.os.fsdecode(r['dest'].encode()),
                                        server.os.fsdecode('测试.url'.encode('utf-8'))) )
     return 'memory'
 check('AES small member decrypts in memory', _test_aes_memory_extract)
@@ -1016,15 +1099,17 @@ def _test_tar_stream_partial_conflict():
                               'output': arc, 'fmt': 'tar.gz'})
     dest = fresh_dir(ROOT + '/out_tar_partial')
     os.makedirs(dest, exist_ok=True)
-    server.do_extract(job(), {'path': arc, 'dest': dest})
+    r1 = server.do_extract(job(), {'path': arc, 'dest': dest})
+    # 松散文件按智能布局包进「包名文件夹」：直接操作最终解压目录。
+    out = r1['dest']
     # a 占位冲突、b 删除，再次解压应解出 b 并提示 a 被跳过。
-    open(dest + '/a.txt', 'w').write('OLD_A\n')
-    os.remove(dest + '/b.txt')
+    open(out + '/a.txt', 'w').write('OLD_A\n')
+    os.remove(out + '/b.txt')
     r = server.do_extract(job(), {'path': arc, 'dest': dest})
     assert r['files'] == 1, r
     assert '1 个同名文件被跳过' in r.get('note', ''), r
-    assert open(dest + '/a.txt').read() == 'OLD_A\n', '被跳过的文件被改写'
-    assert open(dest + '/b.txt').read() == 'NEW_b.txt\n', r
+    assert open(out + '/a.txt').read() == 'OLD_A\n', '被跳过的文件被改写'
+    assert open(out + '/b.txt').read() == 'NEW_b.txt\n', r
     return 'tar 流部分冲突：解出 1 个、跳过 1 个并提示'
 check('tar stream partial conflict note', _test_tar_stream_partial_conflict)
 
@@ -1095,17 +1180,19 @@ def _test_unique_target_naming():
 check('auto rename unique naming', _test_unique_target_naming)
 
 def _test_auto_rename_zip():
-    """ZIP 走 7-Zip 分支：旧文件保持原名，新文件改名成 a_1.txt。"""
+    """ZIP：目标文件夹已存在时，整套内容另存为 src_1，旧文件夹不动。"""
     dest = fresh_dir(ROOT + '/out_auto_zip')
     server.do_extract(job(), {'path': ROOT + '/a.zip', 'dest': dest})
     write_file(dest + '/src/a.txt', '旧内容\n')
     r = server.do_extract(job(), {'path': ROOT + '/a.zip', 'dest': dest,
                                   'autoRename': True})
     assert r['files'] == 4, r
-    assert '自动重命名' in r.get('note', ''), r
+    assert os.path.basename(r['dest']) == 'src_1', r
+    assert '另存为' in r.get('note', ''), r
     assert open(dest + '/src/a.txt').read() == '旧内容\n', '旧文件被改写了'
-    assert open(dest + '/src/a_1.txt').read() == 'hello world\n', '新文件没改名写入'
-    return '改名 %d 个' % r['files']
+    assert open(r['dest'] + '/a.txt').read() == 'hello world\n', '新文件夹内容不对'
+    assert not os.path.exists(dest + '/src/a_1.txt'), '不应再逐个文件改名'
+    return '整套另存为 %s，%d 个文件' % (os.path.basename(r['dest']), r['files'])
 check('auto rename zip', _test_auto_rename_zip)
 
 def _test_auto_rename_7z():
@@ -1116,80 +1203,108 @@ def _test_auto_rename_7z():
     r = server.do_extract(job(), {'path': ROOT + '/a.7z', 'dest': dest,
                                   'autoRename': True})
     assert r['files'] == 4, r
+    assert os.path.basename(r['dest']) == 'src_1', r
     assert open(dest + '/src/sub/b.txt').read() == '旧内容\n', '旧文件被改写了'
-    assert os.path.exists(dest + '/src/sub/b_1.txt'), '新文件没改名写入'
-    return '改名 %d 个' % r['files']
+    assert open(r['dest'] + '/sub/b.txt').read() == 'x' * 5000, '新文件夹内容不对'
+    return '整套另存为 %s，%d 个文件' % (os.path.basename(r['dest']), r['files'])
 check('auto rename 7z', _test_auto_rename_7z)
 
 def _test_auto_rename_tar():
-    """tar.gz 走管道分支：第二段用 -aou，旧文件同样不动。"""
+    """tar.gz 走管道分支：整套另存，旧文件夹不动。"""
     dest = fresh_dir(ROOT + '/out_auto_tar')
     server.do_extract(job(), {'path': ROOT + '/a.tar.gz', 'dest': dest})
     write_file(dest + '/src/a.txt', '旧内容\n')
     r = server.do_extract(job(), {'path': ROOT + '/a.tar.gz', 'dest': dest,
                                   'autoRename': True})
     assert r['files'] == 4, r
+    assert os.path.basename(r['dest']) == 'src_1', r
     assert open(dest + '/src/a.txt').read() == '旧内容\n', '旧文件被改写了'
-    assert open(dest + '/src/a_1.txt').read() == 'hello world\n', '新文件没改名写入'
-    return '改名 %d 个' % r['files']
+    assert open(r['dest'] + '/a.txt').read() == 'hello world\n', '新文件夹内容不对'
+    return '整套另存为 %s，%d 个文件' % (os.path.basename(r['dest']), r['files'])
 check('auto rename tar stream', _test_auto_rename_tar)
 
 def _test_auto_rename_codepage():
-    """代码页分支由 Python 自己写入，覆盖与改名走不同分支。"""
+    """代码页分支：整套另存，旧文件夹不动。"""
     dest = fresh_dir(ROOT + '/out_auto_gbk')
     server.do_extract(job(), {'path': ROOT + '/gbk.zip', 'dest': dest})
     write_file(dest + '/src/a.txt', '旧内容\n')
     r = server.do_extract(job(), {'path': ROOT + '/gbk.zip', 'dest': dest,
                                   'autoRename': True})
     assert r['files'] == 4 and not r.get('skipped'), r
+    assert os.path.basename(r['dest']) == 'src_1', r
     assert open(dest + '/src/a.txt').read() == '旧内容\n', '旧文件被改写了'
-    assert open(dest + '/src/a_1.txt').read() == 'hello world\n', '新文件没改名写入'
-    return '改名 %d 个' % r['files']
+    assert open(r['dest'] + '/a.txt').read() == 'hello world\n', '新文件夹内容不对'
+    return '整套另存为 %s，%d 个文件' % (os.path.basename(r['dest']), r['files'])
 check('auto rename codepage branch', _test_auto_rename_codepage)
 
 def _test_auto_rename_aes():
-    """AES 分支同样按改名写入，旧文件保持原样。"""
+    """AES 分支（单文件归档）：整套另存为 aes-gbk_1，旧文件保持原样。"""
     dest = fresh_dir(ROOT + '/out_auto_aes')
     os.makedirs(dest)
-    write_file(dest + '/测试.url', '旧内容\n')
+    os.makedirs(dest + '/aes-gbk')
+    write_file(dest + '/aes-gbk/测试.url', '旧内容\n')
     r = server.do_extract(job(), {'path': ROOT + '/aes-gbk.zip', 'dest': dest,
                                   'password': '上老王论坛当老王', 'passwordEncoding': 'gbk',
                                   'autoRename': True})
     assert r['files'] == 1 and r['method'] == 'zipfile-aes', r
-    assert open(dest + '/测试.url').read() == '旧内容\n', '旧文件被改写了'
-    assert os.path.exists(dest + '/测试_1.url'), '新文件没改名写入'
-    return 'AES 分支改名 1 个'
+    assert os.path.basename(r['dest']) == 'aes-gbk_1', r
+    assert open(dest + '/aes-gbk/测试.url').read() == '旧内容\n', '旧文件被改写了'
+    assert os.path.exists(r['dest'] + '/测试.url'), '新文件夹里没有文件'
+    return 'AES 分支整套另存为 %s' % os.path.basename(r['dest'])
 check('auto rename AES branch', _test_auto_rename_aes)
 
-def _test_dest_file_collision():
-    """目标位置被同名「文件」占着时不崩：换存到 名字_1，原文件不动。
+def _test_extract_container_is_file():
+    """输出位置本身被同名文件占着：明确拒绝（提示怎么做），不静默改存。"""
+    d = new_dir(ROOT + '/out_dest_file')
+    write_file(d + '/target', '我是文件\n')
+    expect_error('explicit dest is a file',
+                 lambda: server.do_extract(job(), {'path': ROOT + '/a.zip',
+                                                   'dest': d + '/target'}),
+                 '输出位置被同名文件占用')
+_test_extract_container_is_file()
 
-    默认解压目录与压缩包同名（树树.zip → 树树/）。若包旁已有一个叫「树树」的
-    文件（不是文件夹），os.makedirs(exist_ok=True) 会直接抛 FileExistsError，
-    勾「自动重命名」也轮不到 7-Zip 处理，所以要在 makedirs 之前就换名。
-    """
-    src = ROOT + '/src'                       # 复用公共夹具：里面有 src/a.txt
-    arc = ROOT + '/collide.zip'
-    # 清掉上一轮的占位与换存目录，保证可重复执行。
-    for name in ('collide', 'collide_1', 'collide_2'):
-        p = os.path.join(ROOT, name)
-        if os.path.isdir(p):
-            shutil.rmtree(p, ignore_errors=True)
-        elif os.path.exists(p):
-            os.unlink(p)
-    server.do_archive(job(), {'sources': [src], 'output': arc, 'fmt': 'zip'})
-    # 与 stem（collide）同名的是文件而非目录。
-    write_file(ROOT + '/collide', '我是文件，不是文件夹\\n')
-    r = server.do_extract(job(), {'path': arc, 'autoRename': True})
-    assert r['dest'].endswith('/collide_1'), r
-    assert open(ROOT + '/collide').read() == '我是文件，不是文件夹\\n', '占位文件被动了'
-    assert open(r['dest'] + '/src/a.txt').read() == 'hello world\n', '内容没解出来'
-    # 占位仍在且 collide_1 已存在，应解进 collide_1 复用目录。
-    r2 = server.do_extract(job(), {'path': arc})
-    assert r2['dest'].endswith('/collide_1'), r2
-    assert os.path.exists(r2['dest'] + '/src/a.txt'), '第二次没解进已有目录'
-    return '改存 ' + os.path.basename(r['dest'])
-check('dest file collision renamed', _test_dest_file_collision)
+def _test_root_occupied_by_file():
+    """顶层文件夹位置被同名文件占着：整套另存为 src_1，占位文件不动。"""
+    d = new_dir(ROOT + '/out_root_file')
+    shutil.copyfile(ROOT + '/a.zip', d + '/a.zip')
+    write_file(d + '/src', '我是文件，不是文件夹\n')
+    r = server.do_extract(job(), {'path': d + '/a.zip', 'dest': d})
+    assert os.path.basename(r['dest']) == 'src_1', r
+    assert open(d + '/src').read() == '我是文件，不是文件夹\n', '占位文件被动了'
+    assert open(r['dest'] + '/a.txt').read() == 'hello world\n', '内容没解出来'
+    # 再来一次：src_1 已存在，默认应解进 src_1 复用目录。
+    r2 = server.do_extract(job(), {'path': d + '/a.zip', 'dest': d})
+    assert os.path.basename(r2['dest']) == 'src_1', r2
+    assert os.path.exists(r2['dest'] + '/a.txt'), '第二次没解进已有目录'
+    return '占用时另存为 ' + os.path.basename(r['dest'])
+check('single root occupied by file renames folder', _test_root_occupied_by_file)
+
+def _test_loose_files_wrapped():
+    """顶层是松散文件时包进「包名文件夹」，不散落到选择目录里。"""
+    src = new_dir(ROOT + '/loose_src')
+    write_files([(src + '/a.txt', 'A\n'), (src + '/b.txt', 'B\n')])
+    arc = ROOT + '/loose.zip'
+    if os.path.exists(arc):
+        os.unlink(arc)
+    server.do_archive(job(), {'sources': [src + '/a.txt', src + '/b.txt'],
+                              'output': arc, 'fmt': 'zip'})
+    d = new_dir(ROOT + '/out_loose')
+    r = server.do_extract(job(), {'path': arc, 'dest': d})
+    assert r['dest'] == os.path.realpath(d + '/loose'), r['dest']
+    assert sorted(os.listdir(r['dest'])) == ['a.txt', 'b.txt'], os.listdir(r['dest'])
+    return '松散内容已收进 loose 文件夹'
+check('loose files wrapped into archive-named folder', _test_loose_files_wrapped)
+
+def _test_default_merge_same_folder():
+    """默认解压：单顶层文件夹已存在时直接合并进去（覆盖未勾则跳过），不再套新名。"""
+    d = new_dir(ROOT + '/out_default_merge')
+    shutil.copyfile(ROOT + '/a.7z', d + '/pkg.7z')
+    r1 = server.do_extract(job(), {'path': d + '/pkg.7z'})
+    r2 = server.do_extract(job(), {'path': d + '/pkg.7z'})
+    assert r1['dest'] == r2['dest'] == os.path.realpath(d + '/src'), (r1['dest'], r2['dest'])
+    assert r2['files'] == 0 and r2.get('note'), r2
+    return '两次默认解压都落进 %s' % os.path.basename(r1['dest'])
+check('default extract merges into existing top folder', _test_default_merge_same_folder)
 
 
 # 压缩页覆盖 / 自动重命名
@@ -1289,7 +1404,8 @@ def _test_archive_pwd_encoding_roundtrip():
                                   'password': '上老王论坛当老王',
                                   'passwordEncoding': 'gbk'})
     assert r['method'] == 'zipfile-aes', r
-    assert open(dest + '/a.txt', 'rb').read() == open(ROOT + '/src/a.txt', 'rb').read()
+    assert os.path.basename(r['dest']) == 'enc_rt', r['dest']
+    assert open(r['dest'] + '/a.txt', 'rb').read() == open(ROOT + '/src/a.txt', 'rb').read()
     return 'GBK 密码 roundtrip OK'
 check('archive+extract GBK password roundtrip', _test_archive_pwd_encoding_roundtrip)
 
@@ -1351,18 +1467,77 @@ def _test_parallel_cache():
 check('parallel config cache', _test_parallel_cache)
 
 def _test_acl_fast_path():
-    """网关始终被咨询；自有存储真实可访问时降级兜底放行，越权路径拦下。"""
+    """网关始终被咨询；明确拒绝即拦下，不按属主或进程可写兜底。"""
     calls = []
-    with acl_mocks(acl=lambda path, uid, mode='read': calls.append(path) or False,
-                   own=lambda path, uid: True):
-        assert server.acl_denied(ROOT + '/src/a.txt', '1000') is False
-        assert len(calls) == 1, '自有存储也应咨询网关，实际 %d 次' % len(calls)
-        server._own_storage = lambda path, uid: False
-        calls.clear()
-        assert server.acl_denied(ROOT + '/src/a.txt', '1000') is True
-        assert len(calls) == 1, '非自有存储应调用网关，实际 %d 次' % len(calls)
-    return 'ACL 自有存储降级兜底正常，网关始终被咨询'
-check('acl own-storage fallback', _test_acl_fast_path)
+    with acl_mocks(acl=lambda path, uid, mode='read': calls.append(path) or False):
+        assert server.acl_denied(ROOT + '/src/a.txt', '1000') is True, '明确拒绝应拦下'
+        assert len(calls) == 1, '应咨询网关一次，实际 %d 次' % len(calls)
+    with acl_mocks(acl=lambda path, uid, mode='read': True):
+        assert server.acl_denied(ROOT + '/src/a.txt', '1000') is False, '允许应放行'
+    return 'ACL 只认网关授权：拒绝即拦，允许即放'
+check('acl strict path grant', _test_acl_fast_path)
+
+def _test_acl_child_evidence():
+    """共享目录根被网关误报时，已存在子目录全部可写才按授权继承放行。"""
+    root = ROOT + '/share_root'
+    os.makedirs(root + '/sub1', exist_ok=True)
+    os.makedirs(root + '/sub2', exist_ok=True)
+    checked = []
+
+    def inherited(path, uid, mode='read'):
+        checked.append(path)
+        # 网关对不存在的目标返回 false（才会触发父目录回退）；已存在的共享根
+        # 被误报 writable=false，只有其下已存在子目录继承授权正常可写。
+        return os.path.exists(path) and path != root
+
+    with acl_mocks(acl=inherited):
+        assert server.acl_denied(root, '1000', 'write') is False, '子目录全可写应放行'
+        # 新建目标回退到父目录（根），不得用子目录取证放行：父目录被明确拒绝时，
+        # 哪怕子目录全可写，也不能越权在父目录里新建文件。
+        assert server.acl_denied(root + '/new_dir', '1000', 'write') is True, '新目标不得靠子目录取证放行'
+    assert any(p.startswith(root + '/sub') for p in checked), '应抽查已存在子目录'
+
+    # 空目录没有继承证据，保持拒绝。
+    empty = ROOT + '/share_empty'
+    os.makedirs(empty, exist_ok=True)
+    with acl_mocks(acl=lambda path, uid, mode='read': False):
+        assert server.acl_denied(empty, '1000', 'write') is True, '空目录应拒绝'
+
+    # 任一子目录不可写，就不能认定整棵目录已授权。
+    def partial(path, uid, mode='read'):
+        return path not in (root, root + '/sub2')
+
+    with acl_mocks(acl=partial):
+        assert server.acl_denied(root, '1000', 'write') is True, '部分子目录不可写应拒绝'
+
+    # 读权限的误报不属于本次问题，不启用子目录取证。
+    with acl_mocks(acl=lambda path, uid, mode='read': path != root):
+        assert server.acl_denied(root, '1000', 'read') is True, '读模式不按子目录放行'
+    return '授权根误报时按子目录继承取证：全可写放行，其余拒绝'
+check('acl root misreport child evidence', _test_acl_child_evidence)
+
+def _test_acl_no_child_evidence_for_new_target():
+    """父目录被明确拒绝、仅个别子目录授权时，不得靠子目录取证在父目录里越权新建。"""
+    root = ROOT + '/acl_unauth_parent'
+    shutil.rmtree(root, ignore_errors=True)
+    os.makedirs(root + '/allowed_sub', exist_ok=True)
+
+    def partial_grant(path, uid, mode='read'):
+        # 网关对不存在的目标返回 false（触发父目录回退）；父目录明确拒绝，
+        # 只有某个已存在子目录可写。
+        return os.path.exists(path) and (mode != 'write' or
+                                         os.path.realpath(path) == os.path.realpath(root + '/allowed_sub'))
+
+    with acl_mocks(acl=partial_grant):
+        # 写"已存在的目录本身"仍可用子目录取证（这是合法用途），所以 root 本身放行。
+        assert server.acl_denied(root, '1000', 'write') is False, '已存在目录本身仍可按子目录继承放行'
+        assert server.acl_denied(root + '/newfile.txt', '1000', 'write') is True, \
+            '父目录未授权时不得靠子目录取证越权新建文件'
+        assert server.acl_denied(root + '/newdir/deep', '1000', 'write') is True, \
+            '父目录未授权时不得靠子目录取证越权新建目录树'
+    return '新建目标不启用子目录取证，挡住父目录未授权的越权新建'
+check('acl no child evidence for new target', _test_acl_no_child_evidence_for_new_target)
+
 def _test_format_cache():
     """detect_format 按 (大小, mtime) 缓存嗅探结果，文件变化后自动失效。"""
     p = ROOT + '/a.zip'
@@ -1414,48 +1589,126 @@ def _test_codepage_candidates():
     return '编码候选含 gb18030，pick_codepage 判定 %s' % got
 check('codepage candidates', _test_codepage_candidates)
 
+
+def _test_codepage_verdict_cache():
+    """ZIP 代码页判定按 (路径,大小,mtime) 缓存：同一文件不重复全量扫中央目录。"""
+    import time
+    # 用项目自己的 GBK 写入器造非 UTF-8 名称 ZIP（zipfile 会自动置 UTF-8 标志，不适用）。
+    zp = ROOT + '/cp-cache.zip'
+    server.do_archive(job(), {"sources": [ROOT + '/src'], "output": zp,
+                              "fmt": "zip", "archiveCodepage": "gbk"})
+    calls = []
+    orig = server._zip_needs_codepage_uncached
+    def counting(path):
+        calls.append(path)
+        return orig(path)
+    import collections
+    with reassign(server, _zip_needs_codepage_uncached=counting,
+                  _CODEPAGE_CACHE=collections.OrderedDict()):
+        assert server.zip_needs_codepage(zp) is True
+        assert server.zip_needs_codepage(zp) is True
+        assert len(calls) == 1, '同一 ZIP 的两次判定应复用缓存，实际扫描 %d 次' % len(calls)
+        # 文件变化（mtime 改变）后缓存键失效，应重新扫描。
+        os.utime(zp, (time.time() + 5, time.time() + 5))
+        assert server.zip_needs_codepage(zp) is True
+        assert len(calls) == 2, 'mtime 变化后应重扫，实际累计 %d 次' % len(calls)
+    return 'ZIP 代码页判定按 stat 键缓存并在文件变化后失效'
+
+check('codepage verdict cache', _test_codepage_verdict_cache)
+
+
+def _test_lru_cache_eviction():
+    """缓存超限后淘汰最久未用项：热点条目被反复命中不会被误删。"""
+    import collections
+    c = collections.OrderedDict()
+    for i in range(5):
+        server._lru_put(c, i, 'v%d' % i, 3)
+    # 装入 0,1,2,3,4 后应只剩 2,3,4（0/1 被淘汰）。
+    assert list(c) == [2, 3, 4], list(c)
+    # 命中 2 把它移到末尾，再插入 5 应淘汰 3 而非热点 2。
+    found, val = server._lru_get(c, 2)
+    assert found and val == 'v2'
+    server._lru_put(c, 5, 'v5', 3)
+    assert list(c) == [4, 2, 5], list(c)
+    # 已淘汰的 3 应查不到。
+    found, _ = server._lru_get(c, 3)
+    assert not found
+    return '缓存为 true LRU：move_to_end 命中、超限淘汰最久未用项'
+
+check('lru cache eviction', _test_lru_cache_eviction)
+
+
+def _test_job_params_password_sealed():
+    """job["params"] 里密码以密文封存，确认重提时能还原出明文。"""
+    params = {"path": "/tmp/x.zip", "password": "s3cret", "dest": "/tmp/out"}
+    sealed = server._seal_job_params(params)
+    assert sealed is not None and sealed["password"] != "s3cret", '密码未封存'
+    assert sealed.get("_sealedPassword") is True
+    assert sealed["path"] == "/tmp/x.zip" and sealed["dest"] == "/tmp/out", '非密码字段应原样保留'
+    restored = server._unseal_job_params(sealed)
+    assert restored["password"] == "s3cret", '确认重提应还原明文密码'
+    assert "_sealedPassword" not in restored
+    # job_view 绝不能泄露 params / 密码。
+    jid = server.new_job("extract", uid=1000, params=params)
+    view = server.job_view(jid, uid=1000)
+    assert view is not None and "params" not in view and "password" not in view
+    assert server.JOBS[jid]["params"]["password"] != "s3cret", 'job 内不应有明文密码'
+    # 无密码参数封存/还原保持等价。
+    plain = {"path": "/tmp/y.zip"}
+    assert server._unseal_job_params(server._seal_job_params(plain)) == plain
+    return 'job params 密码封存为密文，确认重提还原，job_view 不泄露'
+
+check('job params password sealed', _test_job_params_password_sealed)
+
+
+def _test_already_present_reuses_base_and_dedups():
+    """_already_present 每个成员只 realpath(base) 一次，重复候选只检查一次。"""
+    d = ROOT + '/already_present_dir'
+    fresh_dir(d)
+    os.makedirs(d)
+    with open(d + '/a.txt', 'wb') as f:
+        f.write(b'x')
+    realpath_calls = []
+    orig_realpath = server.os.path.realpath
+    def counting(path):
+        realpath_calls.append(path)
+        return orig_realpath(path)
+    with reassign(server.os.path, realpath=counting):
+        # 三个候选里 name 与 pua_escape 相同（纯 ASCII），应去重；a.txt 存在即命中。
+        n = server._already_present(d, ['a.txt'], codec='')
+        assert n == 1, n
+        # base 只 realpath 一次；safe_join 对命中前的每个候选各 realpath(target) 一次。
+        base_hits = [p for p in realpath_calls if p == d]
+        assert len(base_hits) == 1, 'base_real 应只算一次，实际 %d 次: %r' % (len(base_hits), realpath_calls)
+    return 'already_present 复用 base_real 且候选去重'
+
+check('already_present base reuse', _test_already_present_reuses_base_and_dedups)
+
 # 网关 ACL 误判兜底
 def _test_acl_denied_fallbacks():
-    """check_acl 回 false 不等于没有权限：要按路径归属与真实访问能力再判一次。"""
-    real_acl = server.check_acl
-    with acl_mocks(acl=lambda path, uid, mode='read': False,
-                   own=lambda path, uid: True, token=None):
-        # 1) 自有存储且进程可读：放行。
-        assert server.acl_denied(ROOT + '/src/a.txt', '1000') is False, '自有目录应放行'
-        # 2) 不在自己的存储目录里：拦下。
-        server._own_storage = lambda path, uid: False
-        assert server.acl_denied(ROOT + '/src/a.txt', '1000') is True, '非自有目录应拦下'
-        # 3) 文件不存在：拦下。
-        server._own_storage = lambda path, uid: True
-        assert server.acl_denied(ROOT + '/没有这个文件', '1000') is True, '不存在的路径应拦下'
-        # 4) 目标未创建但上级目录有权限：放行。
-        newdir = ROOT + '/out_acl_new/deep'
-        fresh_dir(ROOT + '/out_acl_new')
-        check_path = os.path.dirname(newdir)
-        server.check_acl = lambda path, uid, mode='read': check_path == os.path.dirname(newdir)
-        assert server.acl_denied(newdir, '1000', 'write') is False, '上级目录有写权限应放行'
-        # 5) ACL 明确允许：放行。
-        server.check_acl = lambda path, uid, mode='read': True
-        server._own_storage = lambda path, uid: False
-        assert server.acl_denied('/anywhere/x', '1000') is False, 'ACL 允许应放行'
-        # 6) 共享授权目录根：网关明确拒绝即拦下，不再靠进程写探针放行（避免越权）。
-        shared = ROOT + '/out_acl_shared'
-        os.makedirs(shared, exist_ok=True)
-        server.check_acl = lambda path, uid, mode='read': False
-        server._own_storage = lambda path, uid: False
-        server._probe_dir_writable = lambda directory: True
-        os.environ['TRIM_API_TOKEN'] = 'test'
-        assert server.acl_denied(shared, '1000', 'write') is True, '网关明确拒绝的共享目录应拦下'
-        # 7) 自有存储根网关误报 writable=false：探针兜底放行。
-        server._own_storage = lambda path, uid: True
-        assert server.acl_denied(shared, '1000', 'write') is False, '自有存储可写应兜底放行'
-    # 8) 无网关 token：默认拒绝；显式开发开关才放行（用真实网关实现）。
+    """check_acl 明确拒绝即无权限；只有「目标不存在」才改问上级目录。"""
+    shutil.rmtree(ROOT + '/out_acl_new', ignore_errors=True)
+    with acl_mocks(acl=lambda path, uid, mode='read': False):
+        # 明确拒绝：即使存在且进程可读写，也拦下（管理员/属主不例外）。
+        assert server.acl_denied(ROOT + '/src/a.txt', '1000') is True, '明确拒绝应拦下'
+        assert server.acl_denied(ROOT + '/src', '1000', 'write') is True, '明确拒绝写应拦下'
+        # 目标不存在但上级目录也被拒绝：拦下。
+        assert server.acl_denied(ROOT + '/out_acl_new/deep', '1000', 'write') is True
+    with acl_mocks(acl=lambda path, uid, mode='read': True):
+        assert server.acl_denied('/anywhere/x', '1000') is False, '允许应放行'
+    # 目标尚未创建、上级目录明确允许：放行（新建子目录只需父目录权限）。
+    os.makedirs(ROOT + '/out_acl_new', exist_ok=True)
+    parent = os.path.realpath(ROOT + '/out_acl_new')
+    with acl_mocks(acl=lambda path, uid, mode='read': os.path.realpath(path) == parent):
+        assert server.acl_denied(parent + '/deep', '1000', 'write') is False, '上级允许应放行'
+        assert server.acl_denied(parent + '/deep/deeper', '1000', 'write') is False
+    # 无网关 token：默认拒绝；显式开发开关才放行（用真实网关实现）。
     with acl_mocks(token=None, dev_acl=None):
-        assert server.acl_denied('/任意/路径', '1000') is True, '无 token 且无开发开关应拒绝'
+        assert server.acl_denied('/任意/路径', '1000') is True, '无 token 应拒绝'
         os.environ['YUZIP_DEV_NO_ACL'] = '1'
-        assert server.check_acl('/任意/路径', '1000') is None, '开发开关开启时应绕过网关'
-    return 'ACL 误判兜底：自有目录放行、共享目录越权拦下、开发开关显式放行'
-check('acl denied fallback', _test_acl_denied_fallbacks)
+        assert server.check_acl('/任意/路径', '1000') is None
+    return 'ACL 严格：明确拒绝即拦下，新目标按上级目录授权判断'
+check('acl strict grant', _test_acl_denied_fallbacks)
 
 # 路径浏览器混合多选
 def _test_browse_entries():
@@ -1465,6 +1718,9 @@ def _test_browse_entries():
     by_name = {e['name']: e for e in got}
     assert by_name['sub']['dir'] is True and os.path.isdir(by_name['sub']['path'])
     assert by_name['a.txt']['dir'] is False and os.path.isfile(by_name['a.txt']['path'])
+    # 隐藏文件不列出；结果按名字排序（scandir 改造后行为须与 listdir 一致）。
+    assert not any(e['name'].startswith('.') for e in got)
+    assert [e['name'] for e in got] == sorted(e['name'] for e in got)
     return '同时列出文件与文件夹（%d 项）' % len(got)
 check('browse mixed entries', _test_browse_entries)
 
@@ -1483,7 +1739,6 @@ def _test_authorized_roots():
         assert all(r['label'] for r in roots), '快捷位置需要可读标签'
         # ACL 明确拒绝的根不能出现在快捷列表里。
         server.check_acl = lambda path, uid, mode='read': False
-        server._own_storage = lambda path, uid: False
         assert server.authorized_roots('1000') == []
     return '列出卷根与用户目录，并按 ACL 复核（%d 项）' % len(paths)
 check('authorized roots', _test_authorized_roots)
@@ -1629,7 +1884,10 @@ check('suffix fallback rejects unknown suffix', _test_suffix_fallback_unknown_ex
 def _test_sweep_stale_tempfiles():
     """启动时只清理超过阈值的本应用临时文件，近期文件与其它文件不动。"""
     import time as _t
-    tmpdir = __import__('tempfile').gettempdir()
+    # 专用目录，别在系统 /tmp 里和别的进程抢文件。
+    tmpdir = ROOT + '/sweep-tmp'
+    fresh_dir(tmpdir)
+    os.makedirs(tmpdir, exist_ok=True)
     stale = os.path.join(tmpdir, 'YuZip-split-regress-stale')
     fresh = os.path.join(tmpdir, 'YuZip-split-regress-fresh')
     dirstale = os.path.join(tmpdir, 'YuZip-tar-regress-stale')
@@ -1640,17 +1898,12 @@ def _test_sweep_stale_tempfiles():
     old = _t.time() - server.STALE_TEMP_SECONDS - 60
     for p in (stale, dirstale, other):
         os.utime(p, (old, old))
-    try:
+    with reassign(server.tempfile, tempdir=tmpdir):
         server.sweep_stale_tempfiles()
-        assert not os.path.exists(stale), '陈旧临时文件应被清理'
-        assert not os.path.exists(dirstale), '陈旧临时目录应被清理'
-        assert os.path.exists(fresh), '近期临时文件不得清理'
-        assert os.path.exists(other), '非本应用前缀的文件不得清理'
-    finally:
-        for p in (stale, fresh, other):
-            if os.path.exists(p):
-                os.unlink(p)
-        shutil.rmtree(dirstale, ignore_errors=True)
+    assert not os.path.exists(stale), '陈旧临时文件应被清理'
+    assert not os.path.exists(dirstale), '陈旧临时目录应被清理'
+    assert os.path.exists(fresh), '近期临时文件不得清理'
+    assert os.path.exists(other), '非本应用前缀的文件不得清理'
     return '陈旧临时文件清理、近期与其它文件保留'
 
 check('stale tempfile sweep', _test_sweep_stale_tempfiles)
@@ -1686,13 +1939,28 @@ def _test_slot_kind():
     for fmt in light_cases:
         assert server.job_slot_kind(server.do_archive, arch(fmt)) == 'light', \
             '%s 应为 light 槽位' % fmt
-    # 解压无论什么格式都按单线程处理
-    assert server.job_slot_kind(server.do_extract, {'path': 'x.7z'}) == 'light'
+    # 解压按线程数分流：显式 1 线程才可多开；自动/多线程会吃满核，须受并发上限约束，
+    # 否则多个 light 解压各占全核造成超订阅。
+    assert server.job_slot_kind(server.do_extract, {'path': 'x.7z', 'threads': 1}) == 'light'
+    assert server.job_slot_kind(server.do_extract, {'path': 'x.7z', 'threads': '1'}) == 'light'
+    for t in (0, '0', '', None, 2, 4, 8, 'bad'):
+        assert server.job_slot_kind(server.do_extract, {'path': 'x.7z', 'threads': t}) == 'heavy', \
+            '自动/多线程解压应占 heavy 槽位，线程数=%r' % t
     # 缺省格式按 7z 走 heavy
     assert server.job_slot_kind(server.do_archive, {}) == 'heavy'
-    return '按格式分流 heavy/light 槽位正确'
+    return '按格式与线程数分流 heavy/light 槽位正确'
 
 check('slot kind by format', _test_slot_kind)
+
+
+def _test_parse_threads():
+    """线程数参数收敛：有效数字原样，0/空/非法归为自动（0）。"""
+    assert [server.parse_threads(v) for v in (0, '0', '', None)] == [0, 0, 0, 0]
+    assert [server.parse_threads(v) for v in (1, '1', 2, '8')] == [1, 1, 2, 8]
+    assert [server.parse_threads(v) for v in ('bad', '3.5', [], {})] == [0, 0, 0, 0]
+    return '线程数参数解析收敛正确'
+
+check('parse threads', _test_parse_threads)
 
 
 def _test_light_limit():
@@ -1897,6 +2165,32 @@ def _test_pump_pipeline_percent():
 check('pump pipeline parse percent', _test_pump_pipeline_percent)
 
 
+def _test_progress_accumulator_shared():
+    """进度累加器：跨块数字不截断、退格取末段、日志行净化、logbuf 封顶。"""
+    j = job()
+    j['log'] = []
+    acc = server._ProgressLogAccumulator(j, progress_base=10, progress_span=80)
+    # "4" 与 "5%" 被切到两个块，尾巴防截断必须能拼回 45%。
+    acc.feed(b' 4')
+    lines = acc.feed(b'5%\n')
+    assert j['progress'] == 10 + int(45 * 80 / 100), j['progress']
+    assert lines == [' 45%'], lines
+    # 退格刷新的日志行只留末段。
+    lines = acc.feed(b'  0%\x08 99%\x08 OK\n')
+    assert lines == [' OK'], lines
+    # 无换行尾巴 flush 出来。
+    acc.feed(b'tail')
+    assert acc.flush() == ['tail'], 'flush 应吐出最后无换行段'
+    assert acc.flush() == [], 'flush 后不应重复吐出'
+    # 超长无换行段被封顶到 4096，避免随耗时膨胀。
+    acc2 = server._ProgressLogAccumulator(job())
+    acc2.feed(b'x' * 70000)
+    assert len(acc2.logbuf) <= 4096, len(acc2.logbuf)
+    return '进度累加器跨块/退格/flush/封顶语义正确'
+
+check('progress accumulator shared', _test_progress_accumulator_shared)
+
+
 def _test_size_confirm_bypass():
     """用户确认后跳过体积上限，但压缩比守卫仍生效。"""
     state = {"plain": 0, "packed": 64 * 1024 ** 3, "size_confirmed": True}
@@ -2042,6 +2336,50 @@ def _test_size_guard_disk_fallback():
 check('size guard disk-size fallback', _test_size_guard_disk_fallback)
 
 
+def _test_truncated_gzip_rejected():
+    """gzip 尾部被截断时，第二段 7z 可能正常收完 tar 流；必须靠外层退出码拒绝。"""
+    src = new_dir(ROOT + '/trunc_src')
+    write_file(src + '/big.bin', os.urandom(300 * 1024), mode='wb')
+    tgz = ROOT + '/trunc.tar.gz'
+    server.do_archive(job(), {'sources': [src], 'output': tgz, 'fmt': 'tar.gz'})
+    data = open(tgz, 'rb').read()
+    # 只截掉 gzip 的 CRC32+ISIZE 尾部：tar 内容完整，第二段会成功退出，
+    # 旧实现因此把「校验和缺失」报成解压成功。
+    open(tgz, 'wb').write(data[:-8])
+    with raises(RuntimeError, '校验'):
+        server.do_extract(job(), {'path': tgz, 'dest': new_dir(ROOT + '/out_trunc')})
+    return '截断 gzip 被识别为外层校验失败'
+
+
+check('truncated gzip rejected', _test_truncated_gzip_rejected)
+
+
+def _test_codec_crc_keeps_existing():
+    """代码页路径 CRC 失败：报损坏而不是密码错误，且不破坏目标目录里的原文件。"""
+    import zipfile as _zipfile
+    zp = ROOT + '/crc_bad.zip'
+    with _zipfile.ZipFile(zp, 'w', _zipfile.ZIP_STORED) as zf:
+        zf.writestr('a.txt', b'payload-' + b'x' * 64)
+    data = bytearray(open(zp, 'rb').read())
+    idx = data.find(b'payload-')
+    assert idx > 0, '找不到成员数据'
+    data[idx + 8] ^= 0xFF   # 改坏一个字节，CRC 立即失配
+    open(zp, 'wb').write(data)
+    dest = new_dir(ROOT + '/out_crc_keep')
+    keep = dest + '/a.txt'
+    write_file(keep, 'ORIGINAL')
+    with raises(RuntimeError, '解压失败'):
+        server.do_extract(job(), {'path': zp, 'dest': dest, 'codepage': 'gbk',
+                                  'overwrite': True})
+    assert open(keep, encoding='utf-8').read() == 'ORIGINAL', 'CRC 失败后原文件被破坏'
+    leftovers = [n for n in os.listdir(dest) if n.startswith('.YuZip-')]
+    assert not leftovers, '残留临时文件: %r' % leftovers
+    return 'CRC 失败保留原文件、清理临时文件'
+
+
+check('codec crc failure preserves target', _test_codec_crc_keeps_existing)
+
+
 def _test_size_confirm_end_to_end():
     """超限先抛确认，带 sizeConfirmed 重提后必须真的解出来（前端确认链路）。"""
     with reassign(server, EXTRACT_MAX_BYTES=10):
@@ -2077,23 +2415,95 @@ check('cancelled job aborts extract', _test_cancel_aborts_extract)
 
 def _test_large_listing_fast():
     """3 万成员的大包列表必须在一秒级返回（文件树性能）。"""
-    import time as _t
+    import time as _t, zipfile as _zip
     big = ROOT + '/many.zip'
     if not os.path.exists(big):
-        entries = [(ROOT + '/manydir/f%05d.txt' % i, 'x') for i in range(30000)]
-        os.makedirs(ROOT + '/manydir', exist_ok=True)
-        write_files(entries)
-        server.do_archive(job(), {'sources': [ROOT + '/manydir'], 'output': big,
-                                  'fmt': 'zip', 'level': 1})
+        # 直接写 zip 成员，不再落 3 万个真实文件再压缩：夹具本身就要好几秒。
+        with _zip.ZipFile(big, 'w', _zip.ZIP_DEFLATED, compresslevel=1) as z:
+            for i in range(30000):
+                z.writestr('manydir/f%05d.txt' % i, 'x')
     t0 = _t.time()
     info = server.do_list(job(), {'path': big})
     cost = _t.time() - t0
     assert info['count'] >= 30000, info['count']
-    assert cost < 10, '3 万成员列表耗时 %.1fs，明显退化' % cost
+    # 阈值放到 10 秒等于没断言；3 万条目的列表应在 3 秒内。
+    assert cost < 3, '3 万成员列表耗时 %.1fs，明显退化' % cost
     return '%d 项，%.2fs' % (info['count'], cost)
 
 
 check('large listing performance', _test_large_listing_fast)
+
+
+def _test_failed_extract_cleans_partial():
+    """失败解压只清理本次新增残留，解压前已有的文件必须原样保留。"""
+    src = new_dir(ROOT + '/cleanup_src')
+    os.makedirs(src, exist_ok=True)
+    for n in ('a.txt', 'b.txt'):
+        write_file(src + '/' + n, 'DATA_' + n + '\n')
+    arc = ROOT + '/cleanup.tar.gz'
+    server.do_archive(job(), {'sources': [src + '/a.txt', src + '/b.txt'],
+                              'output': arc, 'fmt': 'tar.gz'})
+    # 截掉 gzip 尾部校验和：p2 已把 tar 内容写出，p1 才报校验失败。
+    data = open(arc, 'rb').read()
+    open(arc, 'wb').write(data[:-8])
+    dest = new_dir(ROOT + '/out_cleanup')
+    os.makedirs(dest, exist_ok=True)
+    write_file(dest + '/KEEP.txt', 'USER_DATA\n')
+    with raises(RuntimeError, '校验'):
+        server.do_extract(job(), {'path': arc, 'dest': dest})
+    left = sorted(os.listdir(dest))
+    assert left == ['KEEP.txt'], '失败后残留未清理干净: %s' % left
+    assert open(dest + '/KEEP.txt').read() == 'USER_DATA\n', '误改了解压前已有文件'
+    return '失败解压已清理新增残留，原有文件保留'
+
+
+check('failed extract cleans partial outputs', _test_failed_extract_cleans_partial)
+
+
+def _test_tar_guard_reuses_list():
+    """同一 tar.gz 反复解压，体积守卫复用列表缓存，不再整包解一遍。"""
+    calls = []
+    real = server._tar_list_pipeline
+    def counting(*a, **k):
+        calls.append(1)
+        return real(*a, **k)
+    # 用全新归档，避免前面用例已把列表缓存填热导致首解压就没走管道。
+    fresh_src = new_dir(ROOT + '/guard_src')
+    os.makedirs(fresh_src, exist_ok=True)
+    write_file(fresh_src + '/g.txt', 'GUARD\n')
+    arc = ROOT + '/guard_fresh.tar.gz'
+    server.do_archive(job(), {'sources': [fresh_src + '/g.txt'],
+                              'output': arc, 'fmt': 'tar.gz'})
+    with reassign(server, _tar_list_pipeline=counting):
+        dest1 = new_dir(ROOT + '/out_guard1')
+        dest2 = new_dir(ROOT + '/out_guard2')
+        server.do_extract(job(), {'path': arc, 'dest': dest1})
+        first = len(calls)
+        server.do_extract(job(), {'path': arc, 'dest': dest2})
+        assert len(calls) == first, '二次解压重复列目录（%d→%d）' % (first, len(calls))
+    return 'tar.gz 体积守卫命中列表缓存，未重复解包'
+
+
+check('tar guard reuses cached listing', _test_tar_guard_reuses_list)
+
+
+def _test_ascii_fastpath_equivalence():
+    """ASCII 快路径与逐字符原逻辑等价；非 ASCII 代理转义仍正确往返。"""
+    samples = ['', 'a.txt', 'dir/sub/file_name.tar.gz', 'A:\x00B'[:3], '1234567890']
+    for s in samples:
+        assert server.has_raw_bytes(s) is False
+        assert server.looks_garbled(s) is False
+        assert server.pua_escape(s) == s
+        # json_safe 对纯标量的 list/dict 不应改变其内容
+        assert server.json_safe({'k': s, 'n': 1}) == {'k': s, 'n': 1}
+    # 非 ASCII：代理转义名必须还原出原始字节（原有中文 GBK 场景）
+    raw = b'd/\xd6\xd0\xce\xc4.txt'
+    esc = server.pua_escape(raw.decode('utf-8', 'surrogateescape'))
+    assert server.name_to_bytes(esc) == raw
+    return 'ASCII 快路径等价，代理转义往返正确'
+
+
+check('ascii fastpath equivalence', _test_ascii_fastpath_equivalence)
 
 
 print("\n%d pass, %d fail" % (len(ok), len(fail)))
