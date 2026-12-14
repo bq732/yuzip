@@ -348,7 +348,7 @@ $('pwd-ok').onclick = () => {
 // 密码库
 // 失效后下次按需重拉；并发中的旧请求仍会在完成后重置 promise。
 function invalidateVault() { vaultLoaded = false; vaultPromise = null; }
-// 改动密码库后统一重拉；调用点原先各自写 invalidateVault + await loadVault。
+// 改动密码库后统一失效并重拉。
 function reloadVault() { invalidateVault(); return loadVault(); }
 function loadVault() {
   if (vaultLoaded) return Promise.resolve();
@@ -700,10 +700,8 @@ function buildEntryTree(entries) {
   return root;
 }
 
-// 自底向上一次算出每个节点的解压后大小并缓存，避免渲染每行时重复递归整棵子树。
-// 口径与旧 nodeSize 一致：条目自带非零 Size 就用它，否则累加子目录大小。
-// 自底向上累加体积。改成显式栈的迭代后序遍历：成员路径可以非常深
-// （畸形包甚至上千层），递归写法会直接把调用栈打爆。
+// 自底向上算每个节点的解压后大小并缓存，避免逐行重复递归。条目自带非零 Size 就用它，
+// 否则累加子目录。用显式栈后序遍历（非递归），以承受上千层畸形路径。
 function computeNodeSizes(root) {
   if (!root) return 0;
   let nodes = 0;
@@ -1287,9 +1285,8 @@ async function refreshTasks() {
 
     for (const j of jobs) {
       if (j.done && !seenJobs.has(j.id)) {
-        // 首次同步只登记不提示：jobParams 只在内存，重开后为空。
-        // 本会话刚启动、参数仍在 jobParams 里的任务除外——它不可能是历史任务。
-        // 防止秒级任务在 startJob 的首刷之前完成却被当成历史、吞掉完成提示。
+        // 首次同步只登记不提示：jobParams 仅在内存，重开后为空；本会话仍在
+        // jobParams 里的任务不可能是历史，避免秒级任务首刷前完成被误吞提示。
         if (firstTaskSync && !jobParams.has(j.id)) { seenJobs.add(j.id); continue; }
         if (j.needPassword && !j.ok && jobParams.has(j.id)) {
           const params = jobParams.get(j.id);
@@ -1339,8 +1336,7 @@ function retryPasswordJob(id) {
   }, passwordModeForEndpoint(params.endpoint), null);
 }
 
-// 体积超限任务的用户处置：由服务端按任务 id 保存参数并重新提交，
-// 前端重开（后端仍在）后依然可处理，不再依赖前端内存里的 jobParams。
+// 体积超限任务的处置：服务端按任务 id 保存参数并重新提交，前端重开后仍可处理，不依赖 jobParams。
 // mode: 'ask'=弹确认框（按钮触发）、'continue'=直接继续（自动弹框的确认回调）、'cancel'=直接取消。
 async function resolveSizeConfirm(id, action) {
   seenJobs.add(id);   // 立即登记，避免轮询在请求返回前重复弹窗

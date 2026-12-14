@@ -113,8 +113,7 @@ _JOB_QUEUE = collections.deque()   # (任务号, 函数, 参数, 槽位类别)
 _RUNNING = 0           # heavy 占用数
 _RUNNING_LIGHT = 0     # light 占用数
 _MEM_CACHE = None      # (monotonic, 可用内存 MB)，避免轮询反复读 /proc
-# 下列缓存用 OrderedDict：命中时 move_to_end，超限时淘汰最久未用项（真 LRU），
-# 而非旧版「pop 前半」的半量 FIFO——那样会误伤热点条目。均在 _CACHE_LOCK 下访问。
+# 下列缓存用 OrderedDict 实现真 LRU：命中 move_to_end，超限淘汰最久未用项。均在 _CACHE_LOCK 下访问。
 _FORMAT_CACHE = collections.OrderedDict()  # 路径 -> ((大小, mtime_ns), 格式)
 _FORMAT_CACHE_MAX = 256  # 缓存上限，防止长期运行后无限增长
 # 前缀探测要读尾部 64 KiB，按 (大小, mtime_ns) 缓存。
@@ -476,8 +475,7 @@ PUA_BASE = 0xEF00
 
 def has_raw_bytes(name):
     """当名称携带的是无法解码的文件名字节而非文本时为 True。"""
-    # 纯 ASCII 名不可能落入 PUA/代理转义区；大包里绝大多数成员走这条快路径，
-    # 省掉逐字符 ord() 生成器（3 万条目原本要跑百万次）。
+    # 纯 ASCII 名不可能落入 PUA/代理转义区，走快路径省掉逐字符 ord()。
     if name.isascii():
         return False
     return any(0xEF00 <= ord(ch) <= 0xEFFF or 0xDC80 <= ord(ch) <= 0xDCFF
@@ -1167,10 +1165,8 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
         if job is not None and job.get("cancelled"):
             raise RuntimeError("任务已取消")
         return proc.returncode, "".join(chunks)
-    # 7-Zip 的百分比进度（-bsp1）用退格符 \x08 覆盖刷新、没有换行，
-    # text=True 的逐行迭代会把它积压到进程退出才吐出一行 -> 进度恒为 0。
-    # 改成二进制块读取：正则直接从字节块里取百分比（块间保留尾部防截断），
-    # 日志仍按 \n 还原成行，遇到退格刷新段截掉其后的进度字符，避免污染日志。
+    # -bsp1 进度用退格覆盖刷新、无换行，故按二进制块读取：正则从块中取百分比
+    # （块间保留尾部防截断），日志按 \n 还原并截掉退格段，避免进度污染日志。
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, bufsize=0)
     job["proc"] = proc
@@ -2262,9 +2258,8 @@ def _tar_stream_size_guard(path, job=None, size_confirmed=False, members=None, s
     out = ""
     key = _list_cache_key(path)
     entries = _list_cache_get(key)
-    # 整包解压只需要“成员安全 + 总体积”：成员列表缓存不下（超大归档）时，
-    # 若已有判定缓存就直接复用，不再整包解一遍；小包仍走列表缓存以保留条目数，
-    # 供上层统计被跳过的同名文件数。
+    # 整包解压只需「成员安全 + 总体积」：成员列表缓存不下（超大归档）时复用判定缓存，
+    # 避免整包重解；小包走列表缓存以保留条目数，供上层统计同名跳过数。
     if entries is None and not members:
         cached_total = _verdict_get(key)
         if cached_total is not None:
@@ -2901,11 +2896,9 @@ def _rar_prefix_offset_uncached(path):
 def sfx_archive_path(path, job):
     """统一处理 ZIP / RAR 自解压包：返回 7-Zip 能直接识别的归档路径和类型。
 
-    带前缀的伪装包（自解压头、伪装成 MP4 等）不再复制整包剥前缀：7-Zip 能
-    自行补偿归档内部偏移，配合强制类型 -t zip/-t rar/-t rar5 直接读原文件。
-    剥前缀要把几 GiB 的文件整份复制一遍，带来数十秒卡顿和目标盘空间占用，
-    与「分卷不生成临时包」同理，这里一并改为直读。探测只用于确认格式，
-    强制类型经 forced_type 传到列表守卫与解压命令，行为与剥前缀等价。
+    带前缀的伪装包（自解压头、伪装成 MP4 等）直接读原文件：7-Zip 会自行补偿
+    归档内部偏移，配合强制类型 -t zip/-t rar/-t rar5 即可识别，无需复制整包剥前缀。
+    探测只用于确认格式，强制类型经 forced_type 传到列表守卫与解压命令。
     """
     fmt = detect_format(path)
     if fmt == "zip":
@@ -2915,7 +2908,7 @@ def sfx_archive_path(path, job):
     if fmt in ("rar", "rar5"):
         offset = rar_prefix_offset(path)
         if offset > 0:
-            # 直读原包 + 强制类型，不再 _strip_archive_prefix 生成临时副本。
+            # 直读原包 + 强制类型，不生成临时副本。
             return path, fmt
         return path, ""
     return path, ""
@@ -3107,7 +3100,7 @@ def do_list(job, params):
     # 无法解码的名称按所选代码页以文本回传。
     guessed = ""
     _mark("parse")
-    # 每条目的乱码判定原本算三遍（any 一遍、循环里两遍）；先算一次复用。
+    # 每条目的乱码判定只算一次并复用。
     garbled_flags = [looks_garbled(e.get("Path", "")) for e in entries]
     if not codec and any(garbled_flags):
         guessed = guess_codepage(entries)
@@ -3749,9 +3742,8 @@ def extract_tar_stream(job, path, dest, members, overwrite, threads, password, c
                        existing=None, auto_rename=False, size_confirmed=False, split=False):
     """解压 tar.gz 等单流归档；选中成员时用 7-Zip 的 include filter 直接解出，不落中间包。
 
-    旧实现把整包先展开到 YuZip-tar-* 临时目录再挑文件，选一个小文件也要落地整包内容；
-    实测 7-Zip 对 -si 的 tar 流同样支持 -- 之后的成员过滤器（文件、目录递归、原始字节名
-    均验证有效），故改为一次管道直解。注意 7-Zip 的 "Files: N" 对 tar 流报的是全包数，
+    7-Zip 对 -si 的 tar 流支持 -- 之后的成员过滤器（文件、目录递归、原始字节名均验证有效），
+    故一次管道直解、不落中间包。注意 7-Zip 的 "Files: N" 对 tar 流报的是全包数，
     不可作产出依据，仍以磁盘快照核对实际写出。
     """
     # 按成员解压时不复制/落地中间文件，也不该因会话里残留密码就误拒绝。
@@ -3796,8 +3788,11 @@ def extract_tar_stream(job, path, dest, members, overwrite, threads, password, c
     if job.get("cancelled"):
         raise RuntimeError("任务已取消")
     if p2.returncode != 0:
-        lowered = out.lower()
-        if "wrong password" in lowered or "enter password" in lowered:
+        tar_err = _inspect_7z_errors(out)
+        # 与 7z 主路径同口径：数据损坏优先于密码错，避免组合话术误弹密码框。
+        if tar_err["data_error"]:
+            raise RuntimeError("解压失败：数据校验未通过，压缩包可能已损坏或被截断")
+        if tar_err["wrong_password"]:
             raise PasswordRequired("密码错误或压缩包已损坏，请检查密码后重试")
         raise RuntimeError("解压失败（退出码 %d）" % p2.returncode)
     # 外层 7z 的退出码必须单独检查：gzip/bz2/xz 的尾部 CRC/长度损坏时，第二段往往
@@ -3997,6 +3992,51 @@ def _reported_files(out):
     """取 7-Zip 自己统计的「Files: N」，没有该行时返回 None。"""
     found = re.findall(r"^\s*Files:\s*(\d+)\s*$", out or "", re.M)
     return int(found[-1]) if found else None
+
+def _inspect_7z_errors(out):
+    """解析 7-Zip 错误输出，区分数据损坏与密码错误。
+
+    加密文件解密后 CRC 不过时，7-Zip 固定打印
+    "Data Error in encrypted file. Wrong password?"，同一句里同时有
+    data error 与 wrong password 两个关键词。此时头文件已用密码解开、
+    其余成员也已正常解出，是数据坏而非密码错，必须按损坏处理，不能弹密码框。
+    返回各标志、失败成员名与 7-Zip 自报的坏文件数。
+    """
+    text = out or ""
+    lowered = text.lower()
+    # 只有明确的数据错误文案才算损坏；"sub items errors"/"archives with errors"
+    # 是汇总行，密码错与损坏都会出现，不能据此判定，否则真密码错会被误当损坏。
+    data_error = ("data error" in lowered or "crc failed" in lowered)
+    has_pw_hint = ("wrong password" in lowered or "enter password" in lowered)
+    # "Data Error in encrypted file. Wrong password?" 是「密码已解开但解密后 CRC 失败」，
+    # 属数据坏；只有没有数据错误文案时的密码提示，才是真正的密码错。
+    wrong_password = has_pw_hint and not data_error
+    no_space = ("no space left" in lowered or "not enough space" in lowered
+                or "there is not enough space" in lowered)
+    not_archive = "is not archive" in lowered
+    # "ERROR: ... Wrong password? : 943.mp4" → 取冒号后的成员名。
+    failed = []
+    for line in text.splitlines():
+        if "data error" in line.lower() and " : " in line:
+            name = line.rsplit(" : ", 1)[-1].strip()
+            if name:
+                failed.append(name)
+    count = len(failed)
+    if not count:
+        m = re.search(r"sub items errors:\s*(\d+)", lowered)
+        count = int(m.group(1)) if m else 0
+    return {"data_error": data_error, "wrong_password": wrong_password,
+            "has_pw_hint": has_pw_hint, "no_space": no_space, "not_archive": not_archive,
+            "failed": failed, "count": count}
+
+
+def _count_new_files(dest, before):
+    """统计相对快照 before 本次实际写出/变化的文件数。"""
+    files_before = before[0]
+    files_after = _snapshot_entries(dest)[0]
+    return sum(1 for path, state in files_after.items()
+               if files_before.get(path) != state)
+
 
 def _already_present(dest, members, codec=""):
     """统计选中成员中解压前已存在的数量。
@@ -4246,9 +4286,9 @@ def _occupied_target_plan(target):
 def _smart_layout(path, params, container, entries):
     """算解压布局：写入目录、最终结果目录、是否需要暂存后整文件夹改名。
 
-    单顶层文件夹：直接用归档里的文件夹名，不再套一层包名。
+    单顶层文件夹：直接用归档里的文件夹名，不套包名。
     松散/多根：放进包名去复合后缀的文件夹。
-    自动重命名只针对文件夹（整套换名 X_N），不再逐个文件改名。
+    自动重命名只针对文件夹（整套换名 X_N），不逐文件改名。
     """
     stem = _archive_stem(path)
     auto_rename = bool(params.get("autoRename"))
@@ -4389,7 +4429,7 @@ def _do_extract_impl(job, params):
         container = safe_path(dest_arg)
     else:
         container = safe_path(os.path.dirname(path) or ".")
-    # 容器被同名文件占用：明确报错。智能解压只重命名文件夹，不再悄悄改输出位置。
+    # 容器被同名文件占用时明确报错；智能解压只重命名文件夹，不改输出位置。
     if os.path.exists(container) and not os.path.isdir(container):
         raise ValueError("输出位置被同名文件占用：%s" % container)
     # acl_denied 的 write 模式内部会上溯到最近存在的目录，容器可能尚未创建。
@@ -4427,8 +4467,7 @@ def _do_extract_impl(job, params):
     pwd_encoding = params.get("passwordEncoding") or ""
     size_confirmed = bool(params.get("sizeConfirmed"))
     overwrite = bool(params.get("overwrite"))
-    # 自动重命名已改为「整套文件夹换名」，由 _smart_layout 决定；
-    # 解压器不再逐文件生成「名字_1」，避免重名文件混在一起。
+    # 自动重命名 = 整套文件夹换名，由 _smart_layout 决定；解压器不做逐文件改名。
     auto_rename = False
     threads = parse_threads(params.get("threads"))
     members = params.get("members") or None
@@ -4457,12 +4496,9 @@ def _do_extract_impl(job, params):
     recheck_path(dest)
     os.makedirs(dest, exist_ok=True)
 
-    # 分卷直读：7-Zip 能从首卷定位后续卷时，直接用首卷解压，不再拼 GB 级临时包
-    # （提速、省目标盘空间，用户诉求「分包解压不生成临时包」）。
-    # ZIP 分卷现在也直读：Python 侧 zipfile 通过 SplitReader 顺序读各卷（zip_open /
-    # zip_open_stream），7-Zip 侧直接读 .001，两条路都不再落地中转。
-    # 只有探测到首卷直读失败（旧版/某些 7-Zip 构建无法从首卷定位后续卷）才回退
-    # 合并保兼容——这是唯一的兜底路径。
+    # 分卷直读：7-Zip 从首卷定位后续卷时直接用首卷解压，Python 侧经 SplitReader
+    # 顺序读各卷（zip_open / zip_open_stream），均不拼 GB 级临时包。
+    # 仅当首卷直读探测失败（部分 7-Zip 构建无法定位后续卷）才回退合并，这是唯一兜底。
     # 合并临时归档写进 dest 后要补进 before_state 基线：_written_stats /
     # repair_extracted_names / _auto_rename_note 以快照为准，只统计「解压真正新增」
     # 的文件，避免把几 GiB 的临时归档误报成解出的文件或尝试给它改名。
@@ -4563,19 +4599,32 @@ def _do_extract_impl(job, params):
     rc, out = run7z(args, job=job,
                     progress_base=20 if merged_for_progress else 0,
                     progress_span=80 if merged_for_progress else 100)
-    if rc != 0:
-        lowered = (out or "").lower()
-        if from_suffix and "is not archive" in lowered:
+    err = _inspect_7z_errors(out)
+    # 加密文件数据损坏时 7-Zip 会同时打印 "Data Error" 与 "Wrong password?"：
+    # 头文件已用密码解开、好文件也已解出，属数据坏。但真密码错（头不加密）也会
+    # 打出完全相同的话术，只是**一个文件都解不出**。故用「本次是否写出好文件」
+    # 区分：写出>0 = 部分损坏，保留好文件；写出==0 = 仍按密码错弹框。
+    written_now = _count_new_files(dest, before_state) if (rc and err["data_error"]) else 0
+    # 必须同时满足「7-Zip 明确点名了损坏成员」+「本次确实写出了好文件」才算部分损坏。
+    # 只有 "CRC Failed"（如 AES HMAC 失败）没有 "Data Error : 成员" 命名行时不算，
+    # 避免单文件损坏包把 7-Zip 仍创建的空/坏文件误当「好文件」而静默放过。
+    partial_corrupt = bool(rc and err["data_error"] and err["failed"]
+                           and written_now > 0 and not err["no_space"])
+    # 部分损坏已解出好文件：跳过整个报错分支，按「部分成功」正常收尾，
+    # 绝不能落到下面的兜底 raise（否则清理逻辑会删掉已解出的好文件）。
+    if rc != 0 and not partial_corrupt:
+        if from_suffix and err["not_archive"]:
             raise ValueError("无法识别该文件为压缩包（按文件头和扩展名尝试均未能打开），已中止操作")
-        if "wrong password" in lowered or "enter password" in lowered:
+        # 真密码错：含密码提示且没有好文件解出（头加密在打开阶段就失败、无写盘；
+        # 头不加密则数据错误但 0 写出）——都要弹密码框，不要误报成数据损坏。
+        elif err["has_pw_hint"]:
             raise PasswordRequired("密码错误或压缩包已损坏，请检查密码后重试")
-        # 数据校验失败（CRC/解压出错）不是密码问题，别弹密码框误导用户。
-        if "data error" in lowered or "crc failed" in lowered:
+        # 纯数据损坏（无密码提示）且没解出东西。
+        elif err["data_error"]:
             raise RuntimeError("解压失败：数据校验未通过，压缩包可能已损坏或被截断（%s）"
                                % os.path.basename(path))
         # 7-Zip 写盘失败：目标盘/临时盘写满时给出明确的空间提示，而不是笼统的退出码错误。
-        if ("no space left" in lowered or "not enough space" in lowered
-                or "there is not enough space" in lowered):
+        if err["no_space"]:
             raise ExtractLimitExceeded(
                 "解压失败：目标磁盘剩余空间不足（7-Zip 报告磁盘已满）。已中止，"
                 "请先清理磁盘或更换输出目录后重试。")
@@ -4590,10 +4639,22 @@ def _do_extract_impl(job, params):
     _smart_finish(layout, job)
     # 没写出文件时也返回 0，须按最终结果目录的实际变化核对，
     # 否则会把没解出任何东西的任务报成成功。
+    # 部分损坏时坏文件没解出，不能让 _written_stats 把它们误报成「同名跳过」。
+    # 传 archive_files=None 只统计实际写出数、不出跳过提示，损坏说明由下面给出。
     files_written, note = _written_stats(out, final_dest, target_before, overwrite, members,
-                                         already, archive_files)
+                                         already, None if partial_corrupt else archive_files)
     renamed, used = repair_extracted_names(final_dest, codec, existing_target)
     result = {"dest": final_dest, "files": files_written, "method": "7zzs", "output": out[-4000:]}
+    if partial_corrupt:
+        failed_names = err["failed"]
+        result["partial"] = True
+        result["corrupted"] = failed_names
+        count_text = ("%d 个文件" % err["count"]) if err["count"] else "部分文件"
+        warn = "压缩包有 %s 数据损坏，已解压其余正常文件" % count_text
+        if failed_names:
+            warn += "；损坏文件：%s" % "、".join(failed_names[:20])
+        # 走 note 参数汇入 _extract_result_notes，避免被它后面的统一装配覆盖。
+        note = warn if not note else warn + "；" + note
     return _extract_result_notes(result, note=note, before=before_state, dest=dest,
                                  auto_rename=auto_rename, renamed=renamed, used=used)
 
@@ -5236,10 +5297,8 @@ class Handler(BaseHTTPRequestHandler):
                     job["needConfirm"] = False
                 json_response(self, 200, {"ok": True, "action": "cancelled"})
                 return
-            # continue：清掉旧任务待确认标记，带 sizeConfirmed 重新入队。
-            # new_job 的 kind 取自 path.rsplit("/",1)[-1]，即 "extract"/"archive"（不带斜杠）；
-            # 此前这里用 "/api/extract" 作键，永远匹配不到，导致点「继续」一律报
-            # 「该任务类型不支持继续解压」，任务无法重新入队、文件自然没解出。
+            # continue：清掉待确认标记，带 sizeConfirmed 重新入队。
+            # job["kind"] 为 "extract"/"archive"，统一去掉 "/"、"api/" 前缀再查路由。
             _kind = job["kind"].lstrip("/")
             if _kind.startswith("api/"):
                 _kind = _kind[4:]

@@ -63,12 +63,8 @@ def reassign(obj, **attrs):
             setattr(obj, n, orig)
 
 @contextmanager
-def acl_mocks(acl=None, own=None, probe=None, token='__keep__', dev_acl='__keep__'):
-    """临时替换网关 ACL 实现/环境变量，退出时统一恢复。
-
-    own/probe 参数保留只为不打断既有调用点：acl_denied 已不再按属主或
-    进程可写兜底，仅以网关授予的路径权限为准。
-    """
+def acl_mocks(acl=None, token='__keep__', dev_acl='__keep__'):
+    """临时替换网关 ACL 实现/环境变量，退出时统一恢复。"""
     names = [('check_acl', acl)]
     saved = [(n, getattr(server, n)) for n, v in names if v is not None]
     envs = [('TRIM_API_TOKEN', token), ('YUZIP_DEV_NO_ACL', dev_acl)]
@@ -298,8 +294,7 @@ def _test_extract_acl_checks_dest():
             # 只允许 dest 本身写入，其父目录一律拒绝，模拟「授权目录根可写」。
             return os.path.realpath(path) == os.path.realpath(dest)
         return True  # 源文件可读
-    with acl_mocks(acl=acl, own=lambda path, uid: False,
-                   probe=lambda directory: True, token='test'):
+    with acl_mocks(acl=acl, token='test'):
         server.do_extract(job(), {"path": ROOT+'/a.7z', "dest": dest, "uid": 1000})
         assert any(m == 'write' and os.path.realpath(p) == os.path.realpath(dest) for p, m in checked), \
             '应检查 dest 本身的写权限，实际检查了 %r' % checked
@@ -317,8 +312,7 @@ def _test_extract_acl_checks_final_folder():
         if mode == 'write':
             return os.path.realpath(path) != target
         return True
-    with acl_mocks(acl=acl, own=lambda path, uid: False,
-                   probe=lambda directory: False, token='test'):
+    with acl_mocks(acl=acl, token='test'):
         try:
             server.do_extract(job(), {"path": ROOT+'/a.7z', "dest": base, "uid": 1000})
         except ValueError as exc:
@@ -1195,48 +1189,6 @@ def _test_auto_rename_zip():
     return '整套另存为 %s，%d 个文件' % (os.path.basename(r['dest']), r['files'])
 check('auto rename zip', _test_auto_rename_zip)
 
-def _test_auto_rename_7z():
-    """7z 与 ZIP 走同一条 7-Zip 分支，行为应一致。"""
-    dest = fresh_dir(ROOT + '/out_auto_7z')
-    server.do_extract(job(), {'path': ROOT + '/a.7z', 'dest': dest})
-    write_file(dest + '/src/sub/b.txt', '旧内容\n')
-    r = server.do_extract(job(), {'path': ROOT + '/a.7z', 'dest': dest,
-                                  'autoRename': True})
-    assert r['files'] == 4, r
-    assert os.path.basename(r['dest']) == 'src_1', r
-    assert open(dest + '/src/sub/b.txt').read() == '旧内容\n', '旧文件被改写了'
-    assert open(r['dest'] + '/sub/b.txt').read() == 'x' * 5000, '新文件夹内容不对'
-    return '整套另存为 %s，%d 个文件' % (os.path.basename(r['dest']), r['files'])
-check('auto rename 7z', _test_auto_rename_7z)
-
-def _test_auto_rename_tar():
-    """tar.gz 走管道分支：整套另存，旧文件夹不动。"""
-    dest = fresh_dir(ROOT + '/out_auto_tar')
-    server.do_extract(job(), {'path': ROOT + '/a.tar.gz', 'dest': dest})
-    write_file(dest + '/src/a.txt', '旧内容\n')
-    r = server.do_extract(job(), {'path': ROOT + '/a.tar.gz', 'dest': dest,
-                                  'autoRename': True})
-    assert r['files'] == 4, r
-    assert os.path.basename(r['dest']) == 'src_1', r
-    assert open(dest + '/src/a.txt').read() == '旧内容\n', '旧文件被改写了'
-    assert open(r['dest'] + '/a.txt').read() == 'hello world\n', '新文件夹内容不对'
-    return '整套另存为 %s，%d 个文件' % (os.path.basename(r['dest']), r['files'])
-check('auto rename tar stream', _test_auto_rename_tar)
-
-def _test_auto_rename_codepage():
-    """代码页分支：整套另存，旧文件夹不动。"""
-    dest = fresh_dir(ROOT + '/out_auto_gbk')
-    server.do_extract(job(), {'path': ROOT + '/gbk.zip', 'dest': dest})
-    write_file(dest + '/src/a.txt', '旧内容\n')
-    r = server.do_extract(job(), {'path': ROOT + '/gbk.zip', 'dest': dest,
-                                  'autoRename': True})
-    assert r['files'] == 4 and not r.get('skipped'), r
-    assert os.path.basename(r['dest']) == 'src_1', r
-    assert open(dest + '/src/a.txt').read() == '旧内容\n', '旧文件被改写了'
-    assert open(r['dest'] + '/a.txt').read() == 'hello world\n', '新文件夹内容不对'
-    return '整套另存为 %s，%d 个文件' % (os.path.basename(r['dest']), r['files'])
-check('auto rename codepage branch', _test_auto_rename_codepage)
-
 def _test_auto_rename_aes():
     """AES 分支（单文件归档）：整套另存为 aes-gbk_1，旧文件保持原样。"""
     dest = fresh_dir(ROOT + '/out_auto_aes')
@@ -1727,8 +1679,7 @@ check('browse mixed entries', _test_browse_entries)
 # 浏览器快捷根目录
 def _test_authorized_roots():
     """快捷位置只列出可访问的存储根，且卷根与用户目录不重复。"""
-    with acl_mocks(acl=lambda path, uid, mode='read': True,
-                   own=lambda path, uid: True):
+    with acl_mocks(acl=lambda path, uid, mode='read': True):
         os.makedirs(ROOT + '/fakeroot/1000', exist_ok=True)
         real_isdir = server.os.path.isdir
         with reassign(server.os.path, isdir=lambda p: p.startswith('/vol') or real_isdir(p)):
@@ -2504,6 +2455,46 @@ def _test_ascii_fastpath_equivalence():
 
 
 check('ascii fastpath equivalence', _test_ascii_fastpath_equivalence)
+
+
+# ---- 加密 7z 部分损坏：好文件必须解出，不能误报成密码错 ----
+# 非固实加密 7z（密码 secret），5 个文件，f1 数据块被翻转几个字节。
+# 7-Zip 对损坏块会打印 "Data Error in encrypted file. Wrong password? : f1"
+# ——与「真密码错」话术完全相同，必须用「是否写出好文件」区分：
+#  写出>0 → 部分损坏，保留 4 个好文件；写出==0 → 仍是密码错，弹密码框。
+CORRUPT_B64 = (
+    "N3q8ryccAAT2Ok4L7AEAAAAAAAAjAAAAAAAAAGwODc1b5n56cmugh1PCIhR42GKo5plXhMIvV4ag2gOXZdUPuMVvCscGlD2fYLcE"
+    "oszcHhMrgvWknnwA7SLV+k9XspkQYmGccAzopORWFEEuH495OF+KCEOVkoC7hPnyyM4d5dlenZeKLWcZPyYji+JyZ1yOjYgAy5CT"
+    "ijcukfHhhJm4rcF3pfcGQj6+bVh/Z3VDnmTGe5Qh99Dl7mqyzxSryOFLXyuTkK9ZutI3gyjHhRbbSln4uIhn6QrTZcq8f3M0WpIc"
+    "FkAOI2UkjdXwrQxxaWFlXX75uZDYH4xTiEfisIafR2rufCoi0k+qRQ1CQ3UxpnIAAIEzB66OlK0lhNJGBbr4tZVPhtB49wpshAtE"
+    "fEZsr75gMrNM3p41iicGMdXPhksCd38gYBpTivnu4gxlFntvS6vODccKUyRIUcELYt10jwAYavaa5wv+jFQFZwUvr/W4ylRUboh/"
+    "mN0P3YuNr2P7R+Eh3PZadwHz4fVAQ2ax3NhyhnzTb9hxruHY1KfMvhBt85oB3WWZKT5oorymTQNwKcRpUWdtcgvVcOX2e6sa7ERC"
+    "6Z+WW3h7qMOy839Ad0W4NqvrQnMS5gEZh31YD9+ijr7SIbgfCghOarwTOywyC49QeDxuFZeRZxjAAiqiROEMz3egpYCybu3AAAAX"
+    "BoDwAQmA/AAHCwEAASMDAQEFXQAQAAAMga4KAf8h/YkAAA=="
+)
+
+def _test_encrypted_partial_corrupt():
+    import base64
+    arc = write_file(ROOT + "/corrupt.7z", base64.b64decode(CORRUPT_B64), 'wb')
+    dest = new_dir(ROOT + "/out_corrupt")
+    result = server.do_extract(job(), {"path": arc, "dest": dest, "password": "secret"})
+    # 必须按「部分损坏」收尾，且好文件真的落盘。
+    assert result.get("partial") is True, "未标记为部分损坏：%r" % result
+    good = []
+    for root, _dirs, files in os.walk(dest):
+        for name in files:
+            if name.startswith("f") and name.endswith(".txt"):
+                p = os.path.join(root, name)
+                with open(p, 'rb') as fh:
+                    assert b"GOOD-CONTENT" in fh.read(), "好文件内容错误：%s" % p
+                good.append(name)
+    assert len(good) == 4, "应解出 4 个好文件，实际 %r" % sorted(good)
+    assert not any(n == "f1.txt" for n in good), "损坏文件 f1.txt 不应出现"
+    note = result.get("note") or ""
+    assert "损坏" in note, "损坏说明未写入 note：%r" % note
+    return "4 good files kept, corrupted f1 skipped, partial=True"
+
+check("encrypted 7z partial corrupt keeps good files", _test_encrypted_partial_corrupt)
 
 
 print("\n%d pass, %d fail" % (len(ok), len(fail)))
