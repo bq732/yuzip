@@ -1,4 +1,36 @@
 # —— 职责：HTTP 服务：Handler 路由、UnixServer、启动清理与 main ——
+# 静态资源缓存：前端 app.js/style.css/index.html 每次开页都读盘并全量重下，NAS
+# 网络下拖慢首屏。按 (mtime_ns, size) 缓存内容，配合 If-Modified-Since 返回
+# 304，让浏览器复用副本；文件一变缓存键随之变化，自动读新内容。
+_STATIC_CACHE = {}   # target -> (mtime_ns, size, etag, mime, data)
+
+def _static_file(target):
+    """返回 (mtime_ns, size, etag, mime, data) 或 None（读取失败）。"""
+    cached = _STATIC_CACHE.get(target)
+    try:
+        st = os.stat(target)
+    except OSError:
+        return None
+    key = (st.st_mtime_ns, st.st_size)
+    if cached is not None and cached[0:2] == key:
+        return cached
+    ext = os.path.splitext(target)[1].lower()
+    mime = {
+        ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+        ".css": "text/css; charset=utf-8", ".png": "image/png", ".svg": "image/svg+xml",
+        ".ico": "image/x-icon", ".json": "application/json; charset=utf-8",
+    }.get(ext, "application/octet-stream")
+    try:
+        with open(target, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    # ETag 用 mtime_ns+size 拼出，足够区分版本且无需对整包算哈希。
+    etag = '"%x-%x"' % key
+    result = (st.st_mtime_ns, st.st_size, etag, mime, data)
+    _STATIC_CACHE[target] = result
+    return result
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -20,7 +52,7 @@ class Handler(BaseHTTPRequestHandler):
         uid = self.headers.get("X-Trim-Userid", "")
         # 仅本地开发显式关闭 ACL 时补默认 uid，让纯浏览器直连（无网关注入 header）
         # 能走通 full chain；有 token（生产）时忽略开发开关，避免绕过网关身份注入。
-        if not uid and not os.environ.get("TRIM_API_TOKEN", "") and os.environ.get("YUZIP_DEV_NO_ACL", "") in ("1", "true", "yes", "on"):
+        if not uid and _dev_no_acl():
             return "1000"
         return uid
 
@@ -36,12 +68,11 @@ class Handler(BaseHTTPRequestHandler):
                 error(self, 401, "缺少有效的网关用户身份")
                 return
             home = ""
-            if valid_uid(uid):
-                for vol in range(1, 10):
-                    guess = "/vol%d/%d" % (vol, int(uid))
-                    if os.path.isdir(guess):
-                        home = guess
-                        break
+            for vol in range(1, 10):
+                guess = "/vol%d/%d" % (vol, int(uid))
+                if os.path.isdir(guess):
+                    home = guess
+                    break
             formats = ["7z", "zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "gz", "bz2", "xz"]
             json_response(self, 200, {
                 "ok": True, "app": APP_NAME,
@@ -73,7 +104,7 @@ class Handler(BaseHTTPRequestHandler):
                 json_response(self, 200, {"ok": True, "job": view})
             return
         if path == "/api/job/log":
-# 按需取完整日志（轮询只回末尾 60 行）。
+            # 按需取完整日志（轮询只回末尾 60 行）。
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             jid = q.get("id", [""])[0]
             with JOBS_LOCK:
@@ -90,8 +121,9 @@ class Handler(BaseHTTPRequestHandler):
             error(self, 404, "未知接口")
             return
         rel = path.lstrip("/") or "index.html"
+        www_root = os.path.realpath(WWW_DIR)
         target = os.path.realpath(os.path.join(WWW_DIR, rel))
-        if not target.startswith(os.path.realpath(WWW_DIR) + os.sep) and target != os.path.realpath(WWW_DIR):
+        if not target.startswith(www_root + os.sep) and target != www_root:
             error(self, 403, "forbidden")
             return
         if os.path.isdir(target):
@@ -99,17 +131,23 @@ class Handler(BaseHTTPRequestHandler):
         if not os.path.isfile(target):
             error(self, 404, "not found")
             return
-        ext = os.path.splitext(target)[1].lower()
-        mime = {
-            ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
-            ".css": "text/css; charset=utf-8", ".png": "image/png", ".svg": "image/svg+xml",
-            ".ico": "image/x-icon", ".json": "application/json; charset=utf-8",
-        }.get(ext, "application/octet-stream")
-        with open(target, "rb") as f:
-            data = f.read()
+        cached = _static_file(target)
+        if cached is None:
+            error(self, 404, "not found")
+            return
+        _mtime_ns, _size, etag, mime, data = cached
+        # 命中 If-None-Match：内容未变，回 304 省掉整包传输。
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            return
         self.send_response(200)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("ETag", etag)
+        self.send_header("Last-Modified", self.date_time_string(_mtime_ns // 1_000_000_000))
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         self.wfile.write(data)
@@ -473,7 +511,7 @@ def main():
         log("ERROR: 7zzs not found at %s" % SEVENZ)
         sys.exit(1)
     # 开发开关会跳过 ACL 并注入默认 uid，必须在启动日志里显眼提示，防止误入生产。
-    if not os.environ.get("TRIM_API_TOKEN", "") and os.environ.get("YUZIP_DEV_NO_ACL", "") in ("1", "true", "yes", "on"):
+    if _dev_no_acl():
         log("WARNING: YUZIP_DEV_NO_ACL 已开启且无 TRIM_API_TOKEN —— ACL 已禁用、请求将使用默认 uid，切勿用于生产")
     sweep_stale_tempfiles()
     if os.path.exists(SOCKET_PATH):

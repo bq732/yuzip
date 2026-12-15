@@ -71,10 +71,8 @@ function allTreePaths() {
   if (treeRoot) for (const c of treeRoot.children.values()) treePaths(c, out);
   return out;
 }
-// 自底向上算全树勾选态：一次遍历 O(n)，避免每行各走一遍子树。
-// 目录自身被直接勾选时视为整支选中，与 setNodeChecked 的行为一致。
-// 后序迭代统计勾选态：返回 路径→状态 的表，供行渲染直接查。
-// 用显式栈而非递归，深目录（畸形包可达上千层）不会打爆调用栈。
+// 后序遍历一次算出全树勾选态（路径→状态），避免每行重复走子树；
+// 用显式栈而非递归，深目录也不会打爆调用栈。目录直接勾选即视为整支选中。
 function allTreeStates(selectedSet) {
   const set = selectedSet || new Set(listing.selected);
   const states = new Map();
@@ -304,5 +302,3 @@ $('sel-all').onchange = () => {
   listing.selected = $('sel-all').checked ? allTreePaths() : [];
   refreshTreeChecks();
 };
-
-// 来源

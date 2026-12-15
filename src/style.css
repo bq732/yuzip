@@ -129,8 +129,6 @@ body{
 .head-main{display:flex;align-items:center;gap:9px;min-width:0}
 .card-head h2{margin:0;font-size:15px;font-weight:600;letter-spacing:-.01em}
 .card-head small{color:var(--muted);font-size:12px;text-align:right;flex:none}
-/* 卡片头右侧操作按钮，独立于 small。 */
-.head-actions{display:flex;align-items:center;gap:8px;flex:none;margin-left:auto}
 /* 步骤序号。 */
 .step{
   flex:none;width:19px;height:19px;border-radius:50%;
@@ -231,7 +229,6 @@ button.icon{padding:7px 10px;line-height:1}
 /* 解压操作区。 */
 .action-bar{margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}
 .action-fields{display:flex;flex-direction:column;gap:10px}
-.action-options{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
 /* 覆盖与自动重命名互斥，紧贴不留间隔。 */
 .check-pair{display:inline-flex;align-items:center;gap:0}
 /* 压缩页覆盖/改名自成一排。 */
@@ -556,7 +553,6 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
   .grid .grow{width:100%}
   /* 输入框整行，浏览按钮换行。 */
 
-  .action-options{gap:12px;justify-content:space-between}
   .action-bar .wide{margin-top:14px;padding:14px;font-size:15px}
 
   .filelist{max-height:52vh}

@@ -1,5 +1,22 @@
 #!/bin/bash
+# 用户在应用设置里改授权目录后由 fnOS 调用。
+# 环境变量是进程启动时的快照，运行中的后端感知不到变化；把最新的授权路径
+# 落盘到 accessible_paths，后端 acl.py 按 mtime 读取，改授权无需重启即生效。
+set -u
 
-### This script is called after the user change environment variables in application setting page.
+VAR_DIR="${TRIM_PKGVAR:-/tmp/YuZip-var}"
+mkdir -p "$VAR_DIR" 2>/dev/null || true
+TARGET="$VAR_DIR/accessible_paths"
+TMP="$TARGET.tmp.$$"
+
+{
+  printf '%s\n' "${TRIM_DATA_ACCESSIBLE_PATHS:-}"
+  printf '%s\n' "${TRIM_DATA_SHARE_PATHS:-}"
+} > "$TMP" 2>/dev/null && mv -f "$TMP" "$TARGET" 2>/dev/null || {
+  rm -f "$TMP" 2>/dev/null || true
+  if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+    printf 'YuZip config_callback: 无法写入 %s\n' "$TARGET" >> "$TRIM_TEMP_LOGFILE" 2>/dev/null || true
+  fi
+}
 
 exit 0

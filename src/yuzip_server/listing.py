@@ -1,4 +1,10 @@
 # —— 职责：列表解析与体积守卫：7z 列表、缓存、压缩比与预合并检查 ——
+def _zip_listing_entries(zf):
+    """把 zipfile 成员转换为统一的列表条目结构。"""
+    return [{"Path": zi.filename, "Size": str(zi.file_size),
+             "Folder": zi.is_dir(), "Attributes": "D" if zi.is_dir() else ""}
+            for zi in zf.infolist()]
+
 def parse_7z_listing(out):
     """解析 l -slt 的输出为成员条目，只取分隔行之后的分块。"""
     entries, cur, started = [], {}, False
@@ -259,10 +265,7 @@ def _archive_size_guard(zpath, job=None, password=None, forced_type=None,
             # 改由 SplitReader 直读，成员路径校验与体积统计才不会漏掉。
             try:
                 with zip_open(zpath) as zf:
-                    entries = [{"Path": zi.filename, "Size": str(zi.file_size),
-                                "Folder": zi.is_dir(),
-                                "Attributes": "D" if zi.is_dir() else ""}
-                               for zi in zf.infolist()]
+                    entries = _zip_listing_entries(zf)
             except Exception:
                 entries = []
         if entries:
@@ -307,8 +310,7 @@ def _premerge_size_check(path, job, password=None):
         if not entries and is_zip(path):
             try:
                 with zip_open(path) as zf:
-                    entries = [{"Path": zi.filename, "Folder": zi.is_dir(),
-                                "Size": str(zi.file_size)} for zi in zf.infolist()]
+                    entries = _zip_listing_entries(zf)
             except Exception:
                 entries = []
         if entries:
@@ -342,10 +344,7 @@ def _split_direct_ok(path, job, password=None):
         # 用 SplitReader 顺序读多卷总能定位。任一方式能列出成员即可直读。
         try:
             with zip_open(path) as zf:
-                listed = [{"Path": zi.filename, "Size": str(zi.file_size),
-                           "Folder": zi.is_dir(),
-                           "Attributes": "D" if zi.is_dir() else ""}
-                          for zi in zf.infolist()]
+                listed = _zip_listing_entries(zf)
                 if listed:
                     _list_cache_put(_list_cache_key(path, password), listed)
                     return True
@@ -445,4 +444,3 @@ def _tar_stream_size_guard(path, job=None, size_confirmed=False, members=None, s
     return total, entries
 
 # 任务管理
-

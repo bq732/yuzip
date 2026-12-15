@@ -71,7 +71,6 @@ $('btn-set-password').onclick = () => {
   askPassword('可输入密码，或选择密码库中的密码；不需要密码的压缩包会忽略。',
     (pwd, encoding) => {
       setSessionPassword(pwd, encoding, currentPath);
-      updatePasswordHint();
       toast('密码已设置');
     });
 };

@@ -74,6 +74,3 @@ function legacyCopy(text) {
     ok ? resolve() : reject(new Error('copy failed'));
   });
 }
-
-// 密码输入框
-// needPassword 自动重试不能写死 'extract'，否则压缩任务要密码时弹窗标题/按钮会错。

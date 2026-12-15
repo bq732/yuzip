@@ -245,8 +245,6 @@ function legacyCopy(text) {
   });
 }
 
-// 密码输入框
-// needPassword 自动重试不能写死 'extract'，否则压缩任务要密码时弹窗标题/按钮会错。
 // —— 职责：密码输入弹窗与请求排队 ——
 function passwordModeForEndpoint(endpoint) {
   return endpoint && String(endpoint).indexOf('archive') >= 0 ? 'archive' : 'extract';
@@ -540,7 +538,6 @@ $('btn-set-password').onclick = () => {
   askPassword('可输入密码，或选择密码库中的密码；不需要密码的压缩包会忽略。',
     (pwd, encoding) => {
       setSessionPassword(pwd, encoding, currentPath);
-      updatePasswordHint();
       toast('密码已设置');
     });
 };
@@ -765,10 +762,8 @@ function allTreePaths() {
   if (treeRoot) for (const c of treeRoot.children.values()) treePaths(c, out);
   return out;
 }
-// 自底向上算全树勾选态：一次遍历 O(n)，避免每行各走一遍子树。
-// 目录自身被直接勾选时视为整支选中，与 setNodeChecked 的行为一致。
-// 后序迭代统计勾选态：返回 路径→状态 的表，供行渲染直接查。
-// 用显式栈而非递归，深目录（畸形包可达上千层）不会打爆调用栈。
+// 后序遍历一次算出全树勾选态（路径→状态），避免每行重复走子树；
+// 用显式栈而非递归，深目录也不会打爆调用栈。目录直接勾选即视为整支选中。
 function allTreeStates(selectedSet) {
   const set = selectedSet || new Set(listing.selected);
   const states = new Map();
@@ -999,7 +994,6 @@ $('sel-all').onchange = () => {
   refreshTreeChecks();
 };
 
-// 来源
 // —— 职责：来源列表与统计 ——
 const sourceStats = {};   // 路径 -> {size, files, dir, error}
 // /api/stat 后端单次最多 STAT_MAX_PATHS(200) 个路径（见 core.py:67），超量会 400。
@@ -1020,9 +1014,6 @@ async function loadSourceStats() {
   try {
     const items = await statPaths(sources);
     for (const it of items) {
-      // 后端回包路径已是 realpath，统一写回 sources 作唯一键。
-      const idx = sources.indexOf(it.path);
-      if (idx >= 0) sources[idx] = it.path;
       sourceStats[it.path] = it;
     }
     renderSources();
@@ -1130,7 +1121,9 @@ const seenJobs = new Set();
 let jobsInFlight = false;     // 上一个任务请求未回来时跳过本次轮询。
 let monitorTimer = null;      // 面板打开时轮询任务列表（setTimeout 链，空闲退避）
 let monitorRunning = false;
-let monitorDelay = 1000;
+// 活跃任务轮询间隔（ms）：调小到 600ms 让进度条更跟手；空闲仍退避到 5s，后台页钳到 3s。
+const POLL_ACTIVE_MS = 600;
+let monitorDelay = POLL_ACTIVE_MS;
 // 首次同步只对齐状态，不重放历史提示。
 let firstTaskSync = true;
 
@@ -1499,18 +1492,18 @@ async function monitorTick() {
     idle = true;
     setStatus(false, '任务监测连接失败: ' + e.message, 'jobs');
   }
-  monitorDelay = idle ? Math.min(monitorDelay * 2, 5000) : 1000;
+  monitorDelay = idle ? Math.min(monitorDelay * 2, 5000) : POLL_ACTIVE_MS;
   scheduleMonitor(monitorDelay);
 }
 function startMonitor() {
   if (monitorRunning) {
-    // 已有表在跑：新任务要尽快反映，把退避中的定时器拨回 1 秒。
-    monitorDelay = 1000;
-    if (monitorTimer != null) scheduleMonitor(1000);
+    // 已有表在跑：新任务要尽快反映，把退避中的定时器拨回活跃间隔。
+    monitorDelay = POLL_ACTIVE_MS;
+    if (monitorTimer != null) scheduleMonitor(POLL_ACTIVE_MS);
     return;
   }
   monitorRunning = true;
-  monitorDelay = 1000;
+  monitorDelay = POLL_ACTIVE_MS;
   startStatus();
   refreshTasks();
   scheduleMonitor(monitorDelay);
@@ -1537,10 +1530,6 @@ async function startJob(endpoint, payload, title) {
     toast('启动失败: ' + e.message);
     return null;
   }
-}
-
-async function runJob(endpoint, payload, title) {
-  return await startJob(endpoint, payload, title);
 }
 
 // 事件绑定
@@ -1605,7 +1594,7 @@ $('btn-extract').onclick = async () => {
       passwordEncoding: cached.passwordEncoding
     };
     // 等任务真正启动再复位，避免探测间隙重复点击发起第二个任务。
-    await runJob('/api/extract', payload, '解压 ' + path.split('/').pop());
+    await startJob('/api/extract', payload, '解压 ' + path.split('/').pop());
   } finally {
     extracting = false;
     $('btn-extract').disabled = !listing || !listing.entries || !listing.entries.length;
@@ -1946,7 +1935,7 @@ $('btn-archive').onclick = async () => {
   }
   archiving = true; $('btn-archive').disabled = true;
   try {
-    await runJob('/api/archive', {
+    await startJob('/api/archive', {
       sources: allSources, output: out || defaultOut(), fmt: $('archive-fmt').value,
       level: Number($('level').value), threads: Number($('ar-threads').value),
       volume: volume,
@@ -1961,7 +1950,7 @@ $('btn-archive').onclick = async () => {
   }
 };
 $('btn-clear-tasks').onclick = async () => {
-  try { await api('/api/jobs/clear', 'POST', {}); renderTaskList(); toast('已清除'); }
+  try { await api('/api/jobs/clear', 'POST', {}); refreshTasks(); toast('已清除'); }
   catch (e) { toast('清除失败: ' + e.message); }
 };
 $('parallel-limit').onchange = async () => {
@@ -1972,8 +1961,6 @@ $('parallel-limit').onchange = async () => {
     refreshTasks();
   } catch (e) { toast('设置失败: ' + e.message); }
 };
-function renderTaskList() { refreshTasks(); }
-
 // fnOS 文件选择器
 
 // —— 职责：fnOS 文件选择器与内置浏览器 ——

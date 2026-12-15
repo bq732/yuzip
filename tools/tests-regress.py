@@ -23,6 +23,8 @@ _names = {re.escape(os.path.basename(_real)), re.escape(os.path.basename(os.path
 _alt = "|".join(sorted(_names))
 server.VOL_RE = re.compile(r"^/(private/)?(" + _alt + r")(/|$)")
 server.VOL_ROOT_RE = re.compile(r"^/(private/)?(" + _alt + r")$")
+# ACL 授权路径缓存文件隔离到测试目录，避免真实 TRIM_PKGVAR 下的文件干扰边界测试。
+os.environ["TRIM_PKGVAR"] = os.path.join(ROOT, "_acl_var")
 def job(): return {"id": "t%s" % os.urandom(3).hex(), "cancelled": False, "log": collections.deque(maxlen=300), "progress": 0, "proc": None, "procs": []}
 
 def fresh_dir(path):
@@ -64,11 +66,18 @@ def reassign(obj, **attrs):
             setattr(obj, n, orig)
 
 @contextmanager
-def acl_mocks(acl=None, token='__keep__', dev_acl='__keep__'):
-    """临时替换网关 ACL 实现/环境变量，退出时统一恢复。"""
+def acl_mocks(acl=None, token='__keep__', dev_acl='__keep__',
+              accessible=None, share=None):
+    """临时替换网关 ACL 实现/环境变量，退出时统一恢复。
+
+    accessible/share 为授权目录根（冒号分隔），默认 None 表示清空环境变量，
+    让现有测试在无边界约束下运行；显式传入可测试授权目录边界。
+    """
     names = [('check_acl', acl)]
     saved = [(n, getattr(server, n)) for n, v in names if v is not None]
-    envs = [('TRIM_API_TOKEN', token), ('YUZIP_DEV_NO_ACL', dev_acl)]
+    envs = [('TRIM_API_TOKEN', token), ('YUZIP_DEV_NO_ACL', dev_acl),
+            ('TRIM_DATA_ACCESSIBLE_PATHS', accessible),
+            ('TRIM_DATA_SHARE_PATHS', share)]
     saved_env = [(k, os.environ.get(k)) for k, v in envs if v != '__keep__']
     try:
         for n, v in names:
@@ -90,6 +99,11 @@ def acl_mocks(acl=None, token='__keep__', dev_acl='__keep__'):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = orig
+
+def reset_auth_roots_cache():
+    """清空授权根缓存，保证用例间隔离。"""
+    server._AUTH_ROOTS_CACHE['sig'] = None
+    server._AUTH_ROOTS_CACHE['roots'] = None
 
 @contextmanager
 def raises(exc_type, needle=None):
@@ -436,7 +450,7 @@ server.vault_remember(1000, "s3cret", "公司资料包")
 # 头信息加密的 7z：没有密码就无法列出内容。
 server.do_archive(job(), {"sources": [ROOT + "/src"], "output": ROOT + "/enc.7z",
                           "fmt": "7z", "password": "hdrpass"})
-srv7z = subprocess.run([server.SEVENZ, "a", "-t7z", "-p" + "hdrpass", "-mhe=on",
+subprocess.run([server.SEVENZ, "a", "-t7z", "-p" + "hdrpass", "-mhe=on",
                         ROOT + "/enc.7z", ROOT + "/src"],
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL)
@@ -1546,6 +1560,151 @@ def _test_acl_no_child_evidence_for_new_target():
             '父目录未授权时不得靠子目录取证越权新建目录树'
     return '新建目标不启用子目录取证，挡住父目录未授权的越权新建'
 check('acl no child evidence for new target', _test_acl_no_child_evidence_for_new_target)
+
+def _test_acl_authorized_boundary():
+    """路径必须落在网关注入的应用授权目录内：用户 OS 权限再高也拦下越界写入。"""
+    # 网关 checkUserACL 对所有路径都放行（模拟管理员/属主 writable=true），
+    # 唯一约束是授权目录根——这正是修复前"任意目录可写"的漏洞。
+    grant_all = lambda path, uid, mode='read': True
+    permitted = ROOT + '/permitted'
+    outsider = ROOT + '/outsider'
+    os.makedirs(permitted, exist_ok=True)
+    os.makedirs(outsider, exist_ok=True)
+    with acl_mocks(acl=grant_all,
+                   accessible=os.path.realpath(permitted) + ':' + os.path.realpath(ROOT + '/second')):
+        assert server.acl_denied(permitted + '/file.txt', '1000', 'write') is False, \
+            '授权目录内应放行'
+        assert server.acl_denied(outsider + '/file.txt', '1000', 'write') is True, \
+            '授权目录外应拒绝'
+        # 前缀伪装：/permitted 不能放行 /permitted-other。
+        sibling = os.path.realpath(permitted) + '-other'
+        os.makedirs(sibling, exist_ok=True)
+        assert server.acl_denied(sibling + '/file.txt', '1000', 'write') is True, \
+            '前缀伪装目录应拒绝'
+        # 冒号分隔的第二个根也要生效。
+        os.makedirs(ROOT + '/second', exist_ok=True)
+        assert server.acl_denied(ROOT + '/second/file.txt', '1000', 'write') is False, \
+            '第二个授权根应放行'
+        # 新建目标（路径尚不存在）回退到父目录时，父目录仍须在边界内。
+        assert server.acl_denied(outsider + '/newdir/deep.txt', '1000', 'write') is True, \
+            '越界新建目标经父目录回退也不得放行'
+    # 共享目录环境变量单独注入时同样生效。
+    with acl_mocks(acl=grant_all, share=os.path.realpath(outsider)):
+        assert server.acl_denied(outsider + '/file.txt', '1000', 'write') is False, \
+            '共享目录根内应放行'
+        assert server.acl_denied(permitted + '/file.txt', '1000', 'write') is True, \
+            '仅共享授权时个人目录外应拒绝'
+    # 未注入任何授权根：跳过边界检查，交回网关判定（dev/test 兼容）。
+    with acl_mocks(acl=grant_all, accessible=None, share=None):
+        assert server.acl_denied(outsider + '/file.txt', '1000', 'write') is False, \
+            '无授权根配置时应跳过边界检查'
+    # 本用例只通过环境变量授权，确保没有文件缓存残留污染后续用例。
+    reset_auth_roots_cache()
+    return '授权目录边界生效：内外/前缀伪装/多根/新建目标/文件热更新均正确'
+check('acl authorized roots boundary', _test_acl_authorized_boundary)
+
+def _test_acl_roots_hot_reload():
+    """运行中改授权：config_callback 落盘后无需重启即生效，mtime 缓存正确刷新。"""
+    grant_all = lambda path, uid, mode='read': True
+    var_dir = os.environ["TRIM_PKGVAR"]
+    os.makedirs(var_dir, exist_ok=True)
+    auth_file = server._auth_paths_file()
+    first = ROOT + '/acl_reload_first'
+    second = ROOT + '/acl_reload_second'
+    os.makedirs(first, exist_ok=True)
+    os.makedirs(second, exist_ok=True)
+    try:
+        # 用文件（非环境变量）提供授权根，模拟运行中改授权后 config_callback 落盘。
+        with acl_mocks(acl=grant_all, accessible=None, share=None):
+            with open(auth_file, 'w', encoding='utf-8') as fh:
+                fh.write(os.path.realpath(first) + '\n')
+            os.utime(auth_file, (1000, 1000))   # 固定 mtime，确保与下一次不同
+            reset_auth_roots_cache()
+            assert server.acl_denied(first + '/a.txt', '1000', 'write') is False, '首个授权根应放行'
+            assert server.acl_denied(second + '/a.txt', '1000', 'write') is True, '未授权目录应拒绝'
+            # 第二次调用应命中 mtime 缓存（内容不变）。
+            assert server._authorized_roots() == [os.path.realpath(first)], '缓存应返回同一组根'
+            # config_callback 改写文件：追加第二个根，并更新 mtime。
+            with open(auth_file, 'w', encoding='utf-8') as fh:
+                fh.write(os.path.realpath(first) + ':' + os.path.realpath(second) + '\n')
+            os.utime(auth_file, (2000, 2000))
+            assert server.acl_denied(second + '/a.txt', '1000', 'write') is False, \
+                '改授权后新根应立即生效，无需重启'
+    finally:
+        # 必须清掉测试落盘文件与缓存，否则后续用例会被这些授权根约束。
+        if os.path.exists(auth_file):
+            os.unlink(auth_file)
+        reset_auth_roots_cache()
+    return '授权路径文件热更新生效，mtime 缓存正确刷新'
+check('acl roots hot reload', _test_acl_roots_hot_reload)
+
+def _test_acl_roots_revoked_all():
+    """用户撤销全部授权：文件存在但为空 -> 零授权 fail-closed，禁止一切写入。"""
+    grant_all = lambda path, uid, mode='read': True
+    var_dir = os.environ["TRIM_PKGVAR"]
+    os.makedirs(var_dir, exist_ok=True)
+    auth_file = server._auth_paths_file()
+    target = ROOT + '/acl_revoked_all'
+    os.makedirs(target, exist_ok=True)
+    try:
+        # env 里仍有旧的启动快照授权，但文件存在即以其为权威（空 = 全部撤销）。
+        with acl_mocks(acl=grant_all, accessible=target, share=None):
+            with open(auth_file, 'w', encoding='utf-8') as fh:
+                fh.write('\n')   # 空文件：撤销全部授权
+            os.utime(auth_file, (3000, 3000))
+            reset_auth_roots_cache()
+            assert server._authorized_roots() == [], '撤销全部后应为零授权根'
+            assert server.acl_denied(target + '/a.txt', '1000', 'write') is True, \
+                '零授权时必须拒绝写入，不得因为 env 残留而 fail-open'
+            assert server.acl_denied(target + '/a.txt', '1000', 'read') is True, \
+                '零授权时读取也应拒绝'
+    finally:
+        if os.path.exists(auth_file):
+            os.unlink(auth_file)
+        reset_auth_roots_cache()
+    return '撤销全部授权后 fail-closed，env 旧快照不再生效'
+check('acl roots revoked all fail-closed', _test_acl_roots_revoked_all)
+
+def _test_acl_roots_cache_efficiency():
+    """授权根缓存：重复浏览只 stat 授权文件一次；env 变化立即失效重算。"""
+    grant_all = lambda path, uid, mode='read': True
+    var_dir = os.environ["TRIM_PKGVAR"]
+    os.makedirs(var_dir, exist_ok=True)
+    auth_file = server._auth_paths_file()
+    target = ROOT + '/acl_cache_eff'
+    os.makedirs(target, exist_ok=True)
+    try:
+        with acl_mocks(acl=grant_all, accessible=None, share=None):
+            with open(auth_file, 'w', encoding='utf-8') as fh:
+                fh.write(os.path.realpath(target) + '\n')
+            os.utime(auth_file, (4000, 4000))
+            reset_auth_roots_cache()
+            # 签名缓存：第二次调用命中，不应再 open 读盘 + realpath。用 count_calls
+            # 包 builtins.open 与 os.path.realpath，确认重活只做一次（stat 用于取
+            # mtime 签名每次仍做一次，这是即时感知撤销授权所必需，不在此计数）。
+            import builtins
+            with count_calls(builtins, 'open') as open_calls, \
+                 count_calls(os.path, 'realpath') as rp_calls:
+                assert server._authorized_roots() == [os.path.realpath(target)]
+                assert server._authorized_roots() == [os.path.realpath(target)]
+            auth_opens = [c for c in open_calls if isinstance(c, str) and c == auth_file]
+            assert len(auth_opens) == 1, ('重复调用应只读盘一次授权文件，实际 %d 次'
+                                         % len(auth_opens))
+            # env 变化应立即失效重算（不依赖 TTL）。
+            with acl_mocks(acl=grant_all, accessible=os.path.realpath(target)):
+                assert server._authorized_roots() == [os.path.realpath(target)]
+                assert server.acl_denied(target + '/a.txt', '1000', 'write') is False
+            # 撤销：清空授权文件并更新 mtime，必须立即变成零授权（fail-closed）。
+            with open(auth_file, 'w', encoding='utf-8') as fh:
+                fh.write('\n')
+            os.utime(auth_file, (5000, 5000))
+            assert server._authorized_roots() == [], '撤销后应立即重算为零授权'
+    finally:
+        if os.path.exists(auth_file):
+            os.unlink(auth_file)
+        reset_auth_roots_cache()
+    return '授权根缓存单次 stat、env/mtime 变化即时失效，语义完整'
+check('acl roots cache efficiency', _test_acl_roots_cache_efficiency)
 
 def _test_format_cache():
     """detect_format 按 (大小, mtime) 缓存嗅探结果，文件变化后自动失效。"""

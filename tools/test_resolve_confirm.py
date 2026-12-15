@@ -1,5 +1,5 @@
 """针对 /api/resolve-confirm 的端到端验证（直接调 Handler.do_POST，不起真实 HTTP）。"""
-import os, sys, json, collections
+import os, sys, json
 from contextlib import contextmanager
 
 HERE = os.path.dirname(os.path.abspath(__file__))

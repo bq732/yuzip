@@ -7,7 +7,9 @@ const seenJobs = new Set();
 let jobsInFlight = false;     // 上一个任务请求未回来时跳过本次轮询。
 let monitorTimer = null;      // 面板打开时轮询任务列表（setTimeout 链，空闲退避）
 let monitorRunning = false;
-let monitorDelay = 1000;
+// 活跃任务轮询间隔（ms）：调小到 600ms 让进度条更跟手；空闲仍退避到 5s，后台页钳到 3s。
+const POLL_ACTIVE_MS = 600;
+let monitorDelay = POLL_ACTIVE_MS;
 // 首次同步只对齐状态，不重放历史提示。
 let firstTaskSync = true;
 
@@ -376,18 +378,18 @@ async function monitorTick() {
     idle = true;
     setStatus(false, '任务监测连接失败: ' + e.message, 'jobs');
   }
-  monitorDelay = idle ? Math.min(monitorDelay * 2, 5000) : 1000;
+  monitorDelay = idle ? Math.min(monitorDelay * 2, 5000) : POLL_ACTIVE_MS;
   scheduleMonitor(monitorDelay);
 }
 function startMonitor() {
   if (monitorRunning) {
-    // 已有表在跑：新任务要尽快反映，把退避中的定时器拨回 1 秒。
-    monitorDelay = 1000;
-    if (monitorTimer != null) scheduleMonitor(1000);
+    // 已有表在跑：新任务要尽快反映，把退避中的定时器拨回活跃间隔。
+    monitorDelay = POLL_ACTIVE_MS;
+    if (monitorTimer != null) scheduleMonitor(POLL_ACTIVE_MS);
     return;
   }
   monitorRunning = true;
-  monitorDelay = 1000;
+  monitorDelay = POLL_ACTIVE_MS;
   startStatus();
   refreshTasks();
   scheduleMonitor(monitorDelay);
@@ -414,10 +416,6 @@ async function startJob(endpoint, payload, title) {
     toast('启动失败: ' + e.message);
     return null;
   }
-}
-
-async function runJob(endpoint, payload, title) {
-  return await startJob(endpoint, payload, title);
 }
 
 // 事件绑定

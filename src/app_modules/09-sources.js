@@ -18,9 +18,6 @@ async function loadSourceStats() {
   try {
     const items = await statPaths(sources);
     for (const it of items) {
-      // 后端回包路径已是 realpath，统一写回 sources 作唯一键。
-      const idx = sources.indexOf(it.path);
-      if (idx >= 0) sources[idx] = it.path;
       sourceStats[it.path] = it;
     }
     renderSources();

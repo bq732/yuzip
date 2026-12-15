@@ -230,14 +230,6 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
         if log is not None and line.strip():
             _job_log(job, line)
 
-    def _flush_line(raw):
-        line = raw.rstrip("\r")
-        if parse_percent:
-            # 退格刷新的进度段在终端上最终只显示最后一段，避免日志堆满 "0% 45%"。
-            if "\x08" in line:
-                line = line.rsplit("\x08", 1)[-1]
-        _append_line(line)
-
     # parse_percent 分支的进度/日志解析统一走累加器，与 run7z 同一份实现。
     acc = _ProgressLogAccumulator(job, progress_base, progress_span)
     try:

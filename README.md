@@ -98,7 +98,7 @@ AES 内存解密、密码、GBK 与非 UTF-8 文件名还原、伪装 ZIP、真�
 
 ```bash
 YUZIP_DEV_NO_ACL=1 YUZIP_7Z=/path/to/7zz python3 tools/tests-regress.py
-# 可用 YUZIP_TMP 换测试目录；期望输出：214 pass, 0 fail（既无 libzstd 也无 zstd 命令时跳过 3 项）
+# 可用 YUZIP_TMP 换测试目录；期望输出：218 pass, 0 fail（既无 libzstd 也无 zstd 命令时跳过 3 项）
 ```
 
 解压体积上限默认 64 GiB，超限会弹窗询问是否继续；用户确认后仅绕过体积上限，压缩比异常与不安全路径仍会拦截。

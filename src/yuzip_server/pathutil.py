@@ -62,7 +62,7 @@ def stat_sources(paths, uid):
 
     # ACL 查询是网络往返：多个源路径并行核对，避免逐个串行拖慢批量统计。
     if len(paths) > 1:
-        with ThreadPoolExecutor(max_workers=min(8, len(paths))) as pool:
+        with ThreadPoolExecutor(max_workers=min(ACL_POOL_SIZE, len(paths))) as pool:
             out = list(pool.map(_stat_one, paths))
     else:
         out = [_stat_one(raw) for raw in paths]
@@ -146,7 +146,7 @@ def browse_dirs(path, uid):
     # ACL 查询是网络往返，大目录首次浏览串行会拖到数秒；小并发池摊平延迟。
     todo = scanned
     if len(todo) > 1:
-        with ThreadPoolExecutor(max_workers=min(8, len(todo))) as pool:
+        with ThreadPoolExecutor(max_workers=min(ACL_POOL_SIZE, len(todo))) as pool:
             entries = [e for e in pool.map(_visible, todo) if e]
     else:
         entries = [e for e in (_visible(t) for t in todo) if e]
@@ -188,4 +188,3 @@ def unique_target(path):
         if not os.path.exists(candidate):
             return candidate
         number += 1
-

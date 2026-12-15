@@ -29,7 +29,7 @@ $('btn-extract').onclick = async () => {
       passwordEncoding: cached.passwordEncoding
     };
     // 等任务真正启动再复位，避免探测间隙重复点击发起第二个任务。
-    await runJob('/api/extract', payload, '解压 ' + path.split('/').pop());
+    await startJob('/api/extract', payload, '解压 ' + path.split('/').pop());
   } finally {
     extracting = false;
     $('btn-extract').disabled = !listing || !listing.entries || !listing.entries.length;
@@ -370,7 +370,7 @@ $('btn-archive').onclick = async () => {
   }
   archiving = true; $('btn-archive').disabled = true;
   try {
-    await runJob('/api/archive', {
+    await startJob('/api/archive', {
       sources: allSources, output: out || defaultOut(), fmt: $('archive-fmt').value,
       level: Number($('level').value), threads: Number($('ar-threads').value),
       volume: volume,
@@ -385,7 +385,7 @@ $('btn-archive').onclick = async () => {
   }
 };
 $('btn-clear-tasks').onclick = async () => {
-  try { await api('/api/jobs/clear', 'POST', {}); renderTaskList(); toast('已清除'); }
+  try { await api('/api/jobs/clear', 'POST', {}); refreshTasks(); toast('已清除'); }
   catch (e) { toast('清除失败: ' + e.message); }
 };
 $('parallel-limit').onchange = async () => {
@@ -396,6 +396,4 @@ $('parallel-limit').onchange = async () => {
     refreshTasks();
   } catch (e) { toast('设置失败: ' + e.message); }
 };
-function renderTaskList() { refreshTasks(); }
-
 // fnOS 文件选择器

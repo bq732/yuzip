@@ -280,7 +280,6 @@ def _do_archive_impl(job, params):
             raise ValueError("输出文件不能与源文件相同: %s" % p)
         if os.path.isdir(p) and (final_out == p or final_out.startswith(p + os.sep)):
             raise ValueError("输出文件不能放在待压缩目录内部，否则归档会包含自身")
-    fmt = params.get("fmt") or "7z"
     # 非 zip 的自定义密码编码未实现，提前拦住说明原因。
     pwd_encoding_input = (params.get("passwordEncoding") or "").strip()
     if (pwd_encoding_input and pwd_encoding_input.lower() not in ("utf-8", "utf8", "auto")

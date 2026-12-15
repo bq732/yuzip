@@ -58,12 +58,7 @@ def do_list(job, params):
             and is_zip(path)):
         try:
             with zip_open(path) as zf:
-                aes_entries = [{
-                    "Path": zi.filename,
-                    "Size": str(zi.file_size),
-                    "Folder": zi.is_dir(),
-                    "Attributes": "D" if zi.is_dir() else "",
-                } for zi in zf.infolist()]
+                aes_entries = _zip_listing_entries(zf)
         except (OSError, zipfile.BadZipFile, RuntimeError):
             aes_entries = None
     largs = ["l", "-slt"]
@@ -79,7 +74,7 @@ def do_list(job, params):
             out, rc = "", 0
             aes_entries = _cached
         else:
-            out = list_tar_stream(job, path)
+            out = _tar_list_pipeline(job, path)
             rc = 0
         _mark("run7z")
     else:
@@ -108,12 +103,7 @@ def do_list(job, params):
             if is_zip(path):
                 try:
                     with zip_open(path) as zf:
-                        listed = [{
-                            "Path": zi.filename,
-                            "Size": str(zi.file_size),
-                            "Folder": zi.is_dir(),
-                            "Attributes": "D" if zi.is_dir() else "",
-                        } for zi in zf.infolist()]
+                        listed = _zip_listing_entries(zf)
                 except Exception:
                     listed = None
             if listed:
@@ -895,23 +885,6 @@ def _zip_needs_codepage_uncached(path):
         return False
     return False
 
-def list_tar_stream(job, path):
-    """通过把外层流展开为 tar 来列出 foo.tar.gz 的成员。"""
-    p1 = subprocess.Popen([SEVENZ, "x", "-y", "-so", path], stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    p2 = subprocess.Popen([SEVENZ, "l", "-slt", "-ttar", "-si"], stdin=p1.stdout,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          text=True, errors="surrogateescape")
-    p1.stdout.close()
-    _job_update(job, procs=[p1, p2], proc=p2)
-    out = _pump_pipeline(job, [p1, p2], stream=p2.stdout, collect=True)
-    if job.get("cancelled"):
-        raise RuntimeError("任务已取消")
-    if p1.returncode not in (0, 1, None):
-        raise RuntimeError("无法读取压缩包：数据流校验未通过（退出码 %d），文件可能已损坏或被截断"
-                           % p1.returncode)
-    return out
-
 def extract_tar_stream(job, path, dest, members, overwrite, threads, password, codec="",
                        existing=None, auto_rename=False, size_confirmed=False, split=False):
     """解压 tar.gz 等单流归档；选中成员时用 7-Zip 的 include filter 直接解出，不落中间包。
@@ -1385,21 +1358,6 @@ def _archive_stem(path):
             return base[: -len(suffix)] or "extracted"
     stem = os.path.splitext(base)[0]
     return stem or "extracted"
-
-
-def _unique_folder(path, job):
-    """同名时生成 X_N。
-
-    与 unique_target 不同：这里只给最后一段加序号，不按扩展名插位置，
-    因为目标是文件夹（名字里的点不是扩展名）。
-    """
-    parent, name = os.path.split(path)
-    number = 1
-    while True:
-        candidate = os.path.join(parent, "%s_%d" % (name, number))
-        if _claim_extract_name(candidate, job):
-            return candidate
-        number += 1
 
 
 def _unique_folder_from(number, path, job):
