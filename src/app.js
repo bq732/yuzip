@@ -1002,13 +1002,24 @@ $('sel-all').onchange = () => {
 // 来源
 // —— 职责：来源列表与统计 ——
 const sourceStats = {};   // 路径 -> {size, files, dir, error}
+// /api/stat 后端单次最多 STAT_MAX_PATHS(200) 个路径（见 core.py:67），超量会 400。
+// 批量选包很容易超过 200，这里分批请求再合并，避免整批失败导致所有 chip 都不显示大小。
+const STAT_BATCH = 200;
+async function statPaths(paths) {
+  const items = [];
+  for (let i = 0; i < paths.length; i += STAT_BATCH) {
+    const r = await api('/api/stat', 'POST', { paths: paths.slice(i, i + STAT_BATCH) });
+    items.push(...(r.items || []));
+  }
+  return items;
+}
 // 来源变化后统一重绘并补拉统计；多选写回也走这里，否则 chip 显示不出大小。
 function refreshSources() { renderSources(); loadSourceStats(); }
 async function loadSourceStats() {
   if (!sources.length) return;
   try {
-    const r = await api('/api/stat', 'POST', { paths: sources });
-    for (const it of (r.items || [])) {
+    const items = await statPaths(sources);
+    for (const it of items) {
       // 后端回包路径已是 realpath，统一写回 sources 作唯一键。
       const idx = sources.indexOf(it.path);
       if (idx >= 0) sources[idx] = it.path;
@@ -1065,8 +1076,7 @@ async function loadExtractStats() {
   if (!key || key === extractStatKey) return;
   extractStatKey = key;
   try {
-    const r = await api('/api/stat', 'POST', { paths: list });
-    const items = r.items || [];
+    const items = await statPaths(list);   // 分批拉，避免批量选包超 200 个时整批 400。
     items.forEach((it, i) => {
       if (i < list.length) sourceStats[list[i]] = it;
       if (it.path) sourceStats[it.path] = it;
@@ -1417,10 +1427,13 @@ async function refreshTasks() {
 function retryTarget(params) {
   const payload = params.payload || {};
   if (params.endpoint === '/api/batch-extract' && Array.isArray(payload.paths)) {
-    // 用任务标题反查对应包：标题形如「解压 xxx.zip」，与 paths 一一对应。
-    // 找不到时退回首个包，至少不会重提整批。
-    const wanted = String(params.title || '').replace(/^解压\s*/, '').trim();
-    let path = payload.paths.find(p => String(p).split('/').pop() === wanted);
+    // 优先用提交时记录的确切路径（retryPath）：同批次里可能有同名文件（不同目录），
+    // 按 basename 反查会选错包。老任务没有 retryPath 时才退回标题反查 / 首个包。
+    let path = params.retryPath;
+    if (!path) {
+      const wanted = String(params.title || '').replace(/^解压\s*/, '').trim();
+      path = payload.paths.find(p => String(p).split('/').pop() === wanted);
+    }
     if (!path) path = payload.paths[0];
     const single = Object.assign({}, payload, { path, paths: undefined, autoRename: true });
     delete single.paths;
@@ -1723,7 +1736,10 @@ async function onBatchExtract() {
       const name = (paths[i] || '').split('/').pop() || '';
       jobParams.set(id, {
         endpoint: '/api/batch-extract', payload: batchPayload,
-        title: '解压 ' + name
+        title: '解压 ' + name,
+        // 记录本子任务对应的确切路径：同批次里可能有同名文件（不同目录），
+        // 重试时按此精确取回，避免用 basename 反查选错包（见 retryTarget）。
+        retryPath: paths[i]
       });
     });
     startMonitor(); // 内部首次 refreshTasks，勿再重复轮询。

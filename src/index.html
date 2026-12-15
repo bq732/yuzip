@@ -51,10 +51,20 @@
           <label class="inline-field" for="codepage">文件名编码
             <select id="codepage" title="仅旧版 ZIP 文件名乱码时需要调整"></select>
           </label>
+          <label class="inline-field" for="ex-threads">线程数
+            <select id="ex-threads"><option value="0" selected>自动</option><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option></select>
+          </label>
           <span class="ex-pwd">
             <button id="btn-set-password" class="ghost" type="button" title="提前设置解压密码或选择密码库中的密码">设置密码…</button>
             <span class="hint" id="password-hint" aria-live="polite">默认空，加密包会在需要时提示</span>
           </span>
+          <div class="grow field">
+            <label for="extract-dest">输出目录</label>
+            <span class="path-row">
+              <input id="extract-dest" type="text" placeholder="留空则解压到压缩包所在目录（自动判断是否新建文件夹）">
+              <button id="btn-pick-dest" class="ghost" type="button" title="选择保存目录">浏览…</button>
+            </span>
+          </div>
         </div>
       </section>
 
@@ -71,18 +81,6 @@
 
         <div class="action-bar">
           <div class="action-fields">
-            <div class="action-options">
-              <label class="inline-field" for="ex-threads">线程数
-                <select id="ex-threads"><option value="0" selected>自动</option><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option></select>
-              </label>
-              <div class="grow field">
-                <label for="extract-dest">输出目录</label>
-                <span class="path-row">
-                  <input id="extract-dest" type="text" placeholder="留空则解压到压缩包所在目录（自动判断是否新建文件夹）">
-                  <button id="btn-pick-dest" class="ghost" type="button" title="选择保存目录">浏览…</button>
-                </span>
-              </div>
-            </div>
             <span class="check-pair">
               <label class="check"><input type="checkbox" id="overwrite" autocomplete="off"> 覆盖已有文件</label>
               <label class="check" title="目标文件夹已存在时，整套内容另存为「文件夹_1」，不逐个文件改名"><input type="checkbox" id="auto-rename" autocomplete="off"> 自动重命名</label>

@@ -160,7 +160,10 @@ async function onBatchExtract() {
       const name = (paths[i] || '').split('/').pop() || '';
       jobParams.set(id, {
         endpoint: '/api/batch-extract', payload: batchPayload,
-        title: '解压 ' + name
+        title: '解压 ' + name,
+        // 记录本子任务对应的确切路径：同批次里可能有同名文件（不同目录），
+        // 重试时按此精确取回，避免用 basename 反查选错包（见 retryTarget）。
+        retryPath: paths[i]
       });
     });
     startMonitor(); // 内部首次 refreshTasks，勿再重复轮询。
