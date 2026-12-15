@@ -2,7 +2,7 @@
 
     YUZIP_7Z=/path/to/7zz YUZIP_TMP=/tmp/YuZip-test python3 tests-regress.py
 
-未安装 zstd 时自动跳过 tar.zst / zst 两项。
+zstd 归档优先走进程内 libzstd，仅当系统完全没有 libzstd 时才依赖 zstd 命令。
 """
 import os, re, sys, json, shutil, subprocess, collections
 from contextlib import contextmanager
@@ -10,6 +10,7 @@ from contextlib import contextmanager
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, os.pardir, "src"))
 import server as server
+_orig_which = shutil.which  # 保留原函数供「隐藏 zstd 命令」用例恢复
 
 server.SEVENZ = os.environ.get("YUZIP_7Z", "/tmp/7zmac/7zz")
 if not os.path.exists(server.SEVENZ):
@@ -201,12 +202,24 @@ check("multi source", lambda: server.do_archive(job(), {"sources": [ROOT+'/src/a
 
 # 错误处理
 expect_error("rar rejected", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/x.rar', "fmt": "rar"}), "没有开源压缩器")
-# zstd 依赖系统命令，未装则跳过这两项。
-if shutil.which("zstd"):
+# zstd 归档：优先 libzstd，缺失时退回 zstd 命令；两者都没有才跳过。
+_HAVE_ZSTD = bool(getattr(server, "_load_libzstd", None) and server._load_libzstd() is not None) or bool(shutil.which("zstd"))
+if _HAVE_ZSTD:
     check("tar.zst", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/a.tar.zst', "fmt": "tar.zst"}))
     check("zst single", lambda: server.do_archive(job(), {"sources": [ROOT+'/src/a.txt'], "output": ROOT+'/a.txt.zst', "fmt": "zst"}))
+    def _test_libzstd_archive_without_cli():
+        """libzstd 可用时，隐藏 PATH 中的 zstd 命令仍应能创建 tar.zst。"""
+        if not (getattr(server, "_load_libzstd", None) and server._load_libzstd()):
+            return "skip: no libzstd"
+        out = ROOT + '/a.libzstd.tar.zst'
+        with reassign(shutil, which=lambda name: None if name == "zstd" else _orig_which(name)):
+            r = server.do_archive(job(), {"sources": [ROOT + '/src'], "output": out, "fmt": "tar.zst"})
+        assert os.path.exists(out) and os.path.getsize(out) > 0
+        assert r.get("method") == "libzstd", r
+        return "libzstd without CLI"
+    check("libzstd archive without zstd CLI", _test_libzstd_archive_without_cli)
 else:
-    print("SKIP tar.zst / zst single：系统未安装 zstd")
+    print("SKIP tar.zst / zst single：系统既无 libzstd 也无 zstd 命令")
 expect_error("gbk+7z rejected", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/x.7z', "fmt": "7z", "archiveCodepage": "gbk"}), "仅支持 ZIP")
 expect_error("gbk+volume rejected", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/x.zip', "fmt": "zip", "archiveCodepage": "gbk", "volume": "50k"}), "不支持分卷")
 expect_error("gbk+password rejected", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/x.zip', "fmt": "zip", "archiveCodepage": "gbk", "password": "x"}), "不支持加密")

@@ -1,3 +1,4 @@
+// —— 职责：全局状态、会话密码、BASE 与 api() 请求封装 ——
 import { TrimApp } from './vendor/trimjs.js';
 
 const app = new TrimApp();
@@ -82,6 +83,7 @@ async function api(path, method = 'GET', payload = null, timeoutMs = 30000) {
   return data || {};
 }
 
+// —— 职责：标签页切换与服务状态轮询 ——
 // 标签页
 let activeTab = '';
 const allTabs = () => [...document.querySelectorAll('.tab')];
@@ -166,6 +168,7 @@ window.addEventListener('pagehide', () => {
 window.addEventListener('pageshow', (e) => {
   if (e.persisted) { refreshTasks(); if (activeTab === 'tasks') startMonitor(); }
 });
+// —— 职责：toast、弹窗焦点陷阱与文本复制 ——
 let toastTimer = null;
 function toast(msg) {
   const el = $('toast');
@@ -244,6 +247,7 @@ function legacyCopy(text) {
 
 // 密码输入框
 // needPassword 自动重试不能写死 'extract'，否则压缩任务要密码时弹窗标题/按钮会错。
+// —— 职责：密码输入弹窗与请求排队 ——
 function passwordModeForEndpoint(endpoint) {
   return endpoint && String(endpoint).indexOf('archive') >= 0 ? 'archive' : 'extract';
 }
@@ -356,6 +360,7 @@ $('pwd-ok').onclick = () => {
 
 // 密码库
 // 失效后下次按需重拉；并发中的旧请求仍会在完成后重置 promise。
+// —— 职责：密码库读取、渲染与增删改 ——
 function invalidateVault() { vaultLoaded = false; vaultPromise = null; }
 // 改动密码库后统一失效并重拉。
 function reloadVault() { invalidateVault(); return loadVault(); }
@@ -462,6 +467,7 @@ $('btn-vault-add').onclick = async () => {
 };
 
 // 控件置灰时同步样式与提示。
+// —— 职责：配置加载、URL 初始化、alert/confirm 对话框 ——
 function setMuted(control, disabled, title) {
   control.disabled = disabled;
   const wrap = control.parentElement;
@@ -593,6 +599,7 @@ $('size-confirm-ok').onclick = () => settleConfirm('onOk');
 $('size-confirm-cancel').onclick = () => settleConfirm('onCancel');
 
 // 改路径即换包，清旧密码与旧列表，避免成员串包。
+// —— 职责：列目录与日志/大小格式化 ——
 function invalidateListing() {
   if (sessionPassword && sessionPasswordPath && sessionPasswordPath !== $('open-path').value.trim()) clearSessionPassword();
   if (listing) { listing = null; renderListing(); }
@@ -676,6 +683,7 @@ function jobLogText(j) {
   return formatLogSizes(raw);
 }
 
+// —— 职责：成员树构建、勾选态与渲染 ——
 let treeRoot = null;
 let treeNodeCount = 0;      // 全树节点数（不含虚拟根），建树时一次算好
 let treeStates = new Map(); // 最近一次渲染的勾选态缓存，展开/折叠时直接复用
@@ -983,6 +991,7 @@ $('sel-all').onchange = () => {
 };
 
 // 来源
+// —— 职责：来源列表与统计 ——
 const sourceStats = {};   // 路径 -> {size, files, dir, error}
 // 来源变化后统一重绘并补拉统计；多选写回也走这里，否则 chip 显示不出大小。
 function refreshSources() { renderSources(); loadSourceStats(); }
@@ -1048,6 +1057,7 @@ function defaultOut() {
 // 已报告为完成的任务（用于提示/角标）。容量封顶：Set 只增不删会在长会话里
 // 无限累积任务 id；超出后按插入序淘汰最旧的——最旧的早就不在列表里，安全。
 const SEEN_JOBS_MAX = 500;
+// —— 职责：任务轮询、任务行渲染、启动任务 ——
 function rememberJob(id) {
   seenJobs.add(id);
   if (seenJobs.size > SEEN_JOBS_MAX) seenJobs.delete(seenJobs.values().next().value);
@@ -1462,6 +1472,7 @@ $('ar-auto-rename').addEventListener('change', (e) => {
 $('btn-list').onclick = () => doList();
 $('codepage').onchange = () => { if ($('open-path').value.trim()) doList(); };
 
+// —— 职责：解压/压缩表单、格式选项与卷预设 ——
 let extracting = false;
 let archiving = false;
 $('btn-extract').onclick = async () => {
@@ -1724,6 +1735,7 @@ $('parallel-limit').onchange = async () => {
 function renderTaskList() { refreshTasks(); }
 
 // fnOS 文件选择器
+// —— 职责：fnOS 文件选择器与内置浏览器 ——
 async function pickInto(target, directory, multiple) {
   let picked;
   try {
@@ -1934,6 +1946,7 @@ for (const [btnId, target, isDir, multi] of [
     btn.onclick = () => openBrowser(target, target.value, multi);
   }
 }
+// —— 职责：事件绑定与初始化 ——
 
 // 路径变化即换包，清旧密码与旧列表；回车打开。
 $('open-path').addEventListener('input', invalidateListing);

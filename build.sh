@@ -121,6 +121,9 @@ make_stage() {
   install -m 644 template/wizard/uninstall "$st/wizard/uninstall"
 
   install -m 644 src/server.py        "$st/app/server.py"
+  # server.py 现在从 yuzip_server/ 合并职责模块，运行时须一并带上
+  mkdir -p "$st/app/yuzip_server"
+  install -m 644 src/yuzip_server/*.py "$st/app/yuzip_server/"
   install -m 644 src/app.js           "$st/app/www/app.js"
   install -m 644 src/index.html       "$st/app/www/index.html"
   install -m 644 src/style.css        "$st/app/www/style.css"

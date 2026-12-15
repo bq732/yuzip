@@ -1,0 +1,461 @@
+# —— 职责：HTTP 服务：Handler 路由、UnixServer、启动清理与 main ——
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        # UnixStreamServer 用字符串作为 client_address，而
+        # address_string() 无法对字符串做索引。
+        client = str(self.client_address) if self.client_address else "-"
+        log("%s - %s" % (client, fmt % args))
+
+    def _path(self):
+        raw = urllib.parse.urlsplit(self.path).path
+        if GATEWAY_PREFIX and raw.startswith(GATEWAY_PREFIX + "/"):
+            raw = raw[len(GATEWAY_PREFIX):]
+        elif GATEWAY_PREFIX and raw == GATEWAY_PREFIX:
+            raw = "/"
+        return urllib.parse.unquote(raw)
+
+    def _uid(self):
+        uid = self.headers.get("X-Trim-Userid", "")
+        # 仅本地开发显式关闭 ACL 时补默认 uid，让纯浏览器直连（无网关注入 header）
+        # 能走通 full chain；有 token（生产）时忽略开发开关，避免绕过网关身份注入。
+        if not uid and not os.environ.get("TRIM_API_TOKEN", "") and os.environ.get("YUZIP_DEV_NO_ACL", "") in ("1", "true", "yes", "on"):
+            return "1000"
+        return uid
+
+    def do_GET(self):
+        path = self._path()
+        if path == "/api/ping":
+            # 界面探活用，不起子进程，可频繁调用。
+            json_response(self, 200, {"ok": True, "app": APP_NAME})
+            return
+        if path == "/api/config":
+            uid = self._uid()
+            if not valid_uid(uid):
+                error(self, 401, "缺少有效的网关用户身份")
+                return
+            home = ""
+            if valid_uid(uid):
+                for vol in range(1, 10):
+                    guess = "/vol%d/%d" % (vol, int(uid))
+                    if os.path.isdir(guess):
+                        home = guess
+                        break
+            formats = ["7z", "zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "gz", "bz2", "xz"]
+            json_response(self, 200, {
+                "ok": True, "app": APP_NAME,
+                "codepages": codepage_choices(),
+                "formats": formats,
+                "archiveCapabilities": {f: archive_format_capabilities(f) for f in formats},
+                "extractOnly": ["rar", "rar5", "arj", "lzh", "iso", "cab", "wim"],
+                "home": home,
+                "browseRoots": authorized_roots(uid),
+            })
+            return
+        if path in ("/api/jobs", "/api/job", "/api/job/log"):
+            uid = self._uid()
+            if not valid_uid(uid):
+                error(self, 401, "缺少有效的网关用户身份")
+                return
+        if path == "/api/jobs":
+            r = {"ok": True, "jobs": list_jobs(uid)}
+            r.update(job_queue_info())
+            json_response(self, 200, r)
+            return
+        if path == "/api/job":
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            jid = q.get("id", [""])[0]
+            view = job_view(jid, uid)
+            if not view:
+                error(self, 404, "任务不存在")
+            else:
+                json_response(self, 200, {"ok": True, "job": view})
+            return
+        if path == "/api/job/log":
+# 按需取完整日志（轮询只回末尾 60 行）。
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            jid = q.get("id", [""])[0]
+            with JOBS_LOCK:
+                job = JOBS.get(jid)
+                if job and job.get("uid") is not None and str(job["uid"]) != str(uid):
+                    job = None
+                lines = list(job["log"]) if job else None
+            if lines is None:
+                error(self, 404, "任务不存在")
+            else:
+                json_response(self, 200, {"ok": True, "log": lines})
+            return
+        if path.startswith("/api/"):
+            error(self, 404, "未知接口")
+            return
+        rel = path.lstrip("/") or "index.html"
+        target = os.path.realpath(os.path.join(WWW_DIR, rel))
+        if not target.startswith(os.path.realpath(WWW_DIR) + os.sep) and target != os.path.realpath(WWW_DIR):
+            error(self, 403, "forbidden")
+            return
+        if os.path.isdir(target):
+            target = os.path.join(target, "index.html")
+        if not os.path.isfile(target):
+            error(self, 404, "not found")
+            return
+        ext = os.path.splitext(target)[1].lower()
+        mime = {
+            ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+            ".css": "text/css; charset=utf-8", ".png": "image/png", ".svg": "image/svg+xml",
+            ".ico": "image/x-icon", ".json": "application/json; charset=utf-8",
+        }.get(ext, "application/octet-stream")
+        with open(target, "rb") as f:
+            data = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        path = self._path()
+        if not path.startswith("/api/"):
+            error(self, 404, "未知接口")
+            return
+        try:
+            data = read_json(self)
+        except Exception as exc:
+            error(self, 400, "请求格式错误: %s" % exc)
+            return
+        uid = self._uid()
+        if not valid_uid(uid):
+            error(self, 401, "缺少有效的网关用户身份")
+            return
+        data["uid"] = int(uid)
+
+        if path == "/api/jobs/clear":
+            with JOBS_LOCK:
+                for jid in [j for j, v in JOBS.items()
+                            if v.get("done") and str(v.get("uid")) == str(uid)]:
+                    JOBS.pop(jid, None)
+            json_response(self, 200, {"ok": True})
+            return
+
+        if path == "/api/parallel":
+            action = data.get("action") or "get"
+            if action == "set":
+                try:
+                    n = set_parallel(data.get("max"))
+                except ValueError as exc:
+                    # 已回 400 须立刻 return，否则 n 未绑定抛错并重复写响应。
+                    error(self, 400, str(exc))
+                    return
+                pump_jobs()
+                json_response(self, 200, {"ok": True, "max": n, **job_queue_info()})
+                return
+            json_response(self, 200, {"ok": True, **job_queue_info()})
+            return
+
+        if path == "/api/cancel":
+            jid = data.get("id", "")
+            with JOBS_LOCK:
+                job = JOBS.get(jid)
+                if job and job.get("uid") is not None and str(job["uid"]) != str(uid):
+                    job = None
+                procs = list(job.get("procs") or []) if job else []
+                proc = job.get("proc") if job else None
+            _job_update(job, cancelled=True)
+            # 排队中直接摘除，并同步收尾状态，避免永久留在队列中无法回收。
+            with PARALLEL_LOCK:
+                for queued in [item for item in _JOB_QUEUE if item[0] == jid]:
+                    try:
+                        _JOB_QUEUE.remove(queued)
+                    except ValueError:
+                        pass
+                if job and job.get("queued"):
+                    _job_update(job, done=True, finished=time.time(),
+                                error="任务已取消", queued=False)
+            if proc and proc not in procs:
+                procs.append(proc)
+            alive = [p for p in procs if p and p.poll() is None]
+            for p in alive:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+            stopped = False
+            for p in alive:
+                try:
+                    p.wait(timeout=5)
+                    stopped = True
+                except Exception:
+                    try:
+                        p.kill()
+                        stopped = True
+                    except Exception:
+                        pass
+            json_response(self, 200, {"ok": True, "cancelled": stopped})
+            return
+
+        if path == "/api/resolve-confirm":
+            # 体积超限任务的用户处置：continue=带 sizeConfirmed 重新提交原任务；
+            # cancel=把旧任务标记为已取消。参数取自服务端保存的 job["params"]，
+            # 因此前端刷新后（后端仍在）依然可以处理，不依赖前端内存里的 jobParams。
+            jid = data.get("id", "")
+            action = data.get("action") or "continue"
+            with JOBS_LOCK:
+                job = JOBS.get(jid)
+                if job and job.get("uid") is not None and str(job["uid"]) != str(uid):
+                    job = None
+                params = _unseal_job_params(job.get("params")) if job else None
+                is_pending = bool(job and job.get("needConfirm") and not job.get("confirmResolved"))
+            if not job or not is_pending or params is None:
+                error(self, 400, "该任务当前不接受确认处理")
+                return
+            # 兼容两种写法：前端 app.js 发送 "cancelled"，历史接口/测试用 "cancel"。
+            # 二者都表示取消；其余值（continue/continued/缺省）才走继续解压分支。
+            if action in ("cancel", "cancelled"):
+                with JOBS_LOCK:
+                    job.update(confirmResolved="cancelled", cancelled=True,
+                               error="任务已取消", done=True, finished=time.time(),
+                               needConfirm=False)
+                json_response(self, 200, {"ok": True, "action": "cancelled"})
+                return
+            # continue：清掉待确认标记，带 sizeConfirmed 重新入队。
+            # job["kind"] 为 "extract"/"archive"，统一去掉 "/"、"api/" 前缀再查路由。
+            _kind = job["kind"].lstrip("/")
+            if _kind.startswith("api/"):
+                _kind = _kind[4:]
+            route_fn = {"extract": do_extract, "archive": do_archive}.get(_kind)
+            if route_fn is None:
+                error(self, 400, "该任务类型不支持继续解压")
+                return
+            with JOBS_LOCK:
+                job.update(confirmResolved="continued", needConfirm=False,
+                           error="用户已确认继续解压，任务已重新提交")
+            submit_params = dict(params)
+            submit_params["uid"] = uid
+            submit_params["sizeConfirmed"] = True
+            new_id = new_job(job["kind"], job.get("title", ""), uid, submit_params)
+            submit_job(new_id, route_fn, submit_params)
+            json_response(self, 200, {"ok": True, "action": "continued", "id": new_id})
+            return
+
+        if path == "/api/list":
+            # 列目录很快，直接返回结果而非任务 ID。
+            job = {"id": "-", "kind": "list", "progress": 0, "log": [],
+                   "proc": None, "procs": [], "cancelled": False}
+            try:
+                result = do_list(job, data)
+            except PasswordRequired as exc:
+                error(self, 401, str(exc), needPassword=True)
+                return
+            except Exception as exc:
+                error(self, 400, str(exc))
+                return
+            finally:
+                # /api/list 不经过 worker()，临时 SFX 切片在这里清理。
+                for tmp in job.pop("tempfiles", []):
+                    _unlink_quiet(tmp)
+            result["ok"] = True
+            json_response(self, 200, result)
+            return
+
+        if path == "/api/probe":
+            try:
+                result = probe_archive(data.get("path"), uid)
+            except Exception as exc:
+                error(self, 400, str(exc))
+                return
+            result["ok"] = True
+            json_response(self, 200, result)
+            return
+
+        if path == "/api/browse":
+            try:
+                result = browse_dirs(data.get("path") or "", uid)
+            except Exception as exc:
+                error(self, 400, str(exc))
+                return
+            result["ok"] = True
+            json_response(self, 200, result)
+            return
+
+        if path == "/api/stat":
+            try:
+                items = stat_sources(data.get("paths") or [], uid)
+            except Exception as exc:
+                error(self, 400, str(exc))
+                return
+            json_response(self, 200, {"ok": True, "items": items})
+            return
+
+        if path == "/api/vault":
+            action = data.get("action") or "list"
+            try:
+                existed = False
+                if action == "list":
+                    items = vault_list(uid)
+                elif action == "save":
+                    pwd = data.get("password")
+                    # API 边界校验类型：非字符串会让 _vault_enc 原样返回而明文落盘。
+                    if not isinstance(pwd, str) or not pwd:
+                        error(self, 400, "密码必须是非空字符串")
+                        return
+                    is_new = vault_remember(uid, pwd, data.get("label"))
+                    items = vault_list(uid)
+                    existed = not is_new
+                elif action == "update":
+                    pwd = data.get("password")
+                    if not isinstance(pwd, str) or not pwd:
+                        error(self, 400, "密码必须是非空字符串")
+                        return
+                    if not vault_update(uid, data.get("id"), pwd,
+                                        data.get("label")):
+                        error(self, 400, "没有找到要修改的密码条目")
+                        return
+                    items = vault_list(uid)
+                elif action == "delete":
+                    vault_forget(uid, data.get("id"))
+                    items = vault_list(uid)
+                else:
+                    error(self, 400, "未知操作: %s" % action)
+                    return
+            except Exception as exc:
+                error(self, 500, "密码库操作失败: %s" % exc)
+                return
+            # 密码只会回传给拥有该密码的网关用户。
+            safe = [{"id": it.get("id"), "label": it.get("label"),
+                     "password": it.get("password")}
+                    for it in items]
+            json_response(self, 200, {"ok": True, "items": safe,
+                                      "existed": existed})
+            return
+
+        routes = {"/api/extract": do_extract, "/api/archive": do_archive}
+        fn = routes.get(path)
+        if not fn:
+            error(self, 404, "未知接口")
+            return
+        jid = new_job(path.rsplit("/", 1)[-1], data.get("title") or "", uid, data)
+        submit_job(jid, fn, data)
+        json_response(self, 202, {"ok": True, "id": jid})
+
+class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+# 启动时清理上次崩溃遗留的临时文件，只跑一次。
+# 只扫系统临时目录的本应用前缀，避免误伤用户目录里的同名文件。
+STALE_TEMP_SECONDS = 3600
+# 保留 YuZip-tar-/YuZip-sfx-：新版虽不再生成这两类临时文件，但旧版本崩溃遗留的
+# 目录仍需清扫，删掉前缀会让这些遗留永远残留。
+_STALE_TEMP_PREFIXES = ("YuZip-split-", "YuZip-tar-", "YuZip-sfx-", ".YuZip-stream-",
+                        ".YuZip-bak-", ".YuZip-over-", ".YuZip-aes-")
+
+def sweep_stale_tempfiles():
+    """删除上次异常退出遗留、且已超过 STALE_TEMP_SECONDS 的临时归档/暂存目录。"""
+    import glob as _glob
+    cutoff = time.time() - STALE_TEMP_SECONDS
+    tmpdir = tempfile.gettempdir()
+    for prefix in _STALE_TEMP_PREFIXES:
+        for path in _glob.glob(os.path.join(tmpdir, prefix + "*")):
+            try:
+                if os.stat(path).st_mtime >= cutoff:
+                    continue
+                if os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    os.unlink(path)
+            except OSError:
+                pass
+    _sweep_journal(cutoff)
+
+def _sweep_journal(cutoff):
+    """处理日志里的用户目录临时产物（.YuZip-over-/.YuZip-aes-）。
+
+    .YuZip-bak- 不入日志：回滚失败时备份要留给用户人工检查，不能被清扫自动删掉。
+    """
+    try:
+        with _TEMP_JOURNAL_LOCK, open(TEMP_JOURNAL, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return
+    kept = []
+    changed = False
+    for line in lines:
+        path = line.rstrip("\n")
+        if not path:
+            continue
+        try:
+            mtime = os.stat(path).st_mtime
+        except OSError:
+            changed = True   # 已不存在：正常清理过但日志未及删除，丢掉该行
+            continue
+        if mtime >= cutoff:
+            kept.append(line)
+            continue
+        changed = True
+        if os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    if changed:
+        try:
+            with _TEMP_JOURNAL_LOCK, open(TEMP_JOURNAL, "w", encoding="utf-8") as fh:
+                fh.writelines(kept)
+        except OSError:
+            pass
+
+def _terminate_job_procs():
+    """停机时终结仍在运行的 7z 子进程，避免遗留孤儿进程继续写盘。"""
+    with JOBS_LOCK:
+        procs = []
+        for job in JOBS.values():
+            procs.extend(p for p in (job.get("procs") or []) if p)
+            if job.get("proc"):
+                procs.append(job["proc"])
+    for p in procs:
+        try:
+            if p.poll() is None:
+                p.terminate()
+        except Exception:
+            pass
+    for p in procs:
+        try:
+            p.wait(timeout=3)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+
+def main():
+    if not os.path.isfile(SEVENZ):
+        log("ERROR: 7zzs not found at %s" % SEVENZ)
+        sys.exit(1)
+    # 开发开关会跳过 ACL 并注入默认 uid，必须在启动日志里显眼提示，防止误入生产。
+    if not os.environ.get("TRIM_API_TOKEN", "") and os.environ.get("YUZIP_DEV_NO_ACL", "") in ("1", "true", "yes", "on"):
+        log("WARNING: YUZIP_DEV_NO_ACL 已开启且无 TRIM_API_TOKEN —— ACL 已禁用、请求将使用默认 uid，切勿用于生产")
+    sweep_stale_tempfiles()
+    if os.path.exists(SOCKET_PATH):
+        os.unlink(SOCKET_PATH)
+    os.makedirs(os.path.dirname(SOCKET_PATH), exist_ok=True)
+    server = UnixServer(SOCKET_PATH, Handler)
+    os.chmod(SOCKET_PATH, SOCKET_MODE)
+    log("serving %s on %s (www=%s, socket mode=%o)" % (GATEWAY_PREFIX, SOCKET_PATH, WWW_DIR, SOCKET_MODE))
+    # fnOS 的 stop 发 SIGTERM（cmd-main 等待 5 秒后才 SIGKILL）：转成 KeyboardInterrupt
+    # 走既有的优雅退出路径，给运行中任务几秒收尾时间。
+    def _on_sigterm(signum, frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        _terminate_job_procs()
+        server.server_close()
+        if os.path.exists(SOCKET_PATH):
+            os.unlink(SOCKET_PATH)
+

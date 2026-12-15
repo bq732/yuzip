@@ -97,7 +97,7 @@ AES 内存解密、密码、GBK 与非 UTF-8 文件名还原、伪装 ZIP、真�
 
 ```bash
 YUZIP_DEV_NO_ACL=1 YUZIP_7Z=/path/to/7zz python3 tools/tests-regress.py
-# 可用 YUZIP_TMP 换测试目录；期望输出：210 pass, 0 fail（未装 zstd 时跳过 2 项）
+# 可用 YUZIP_TMP 换测试目录；期望输出：211 pass, 0 fail（既无 libzstd 也无 zstd 命令时跳过 3 项）
 ```
 
 解压体积上限默认 64 GiB，超限会弹窗询问是否继续；用户确认后仅绕过体积上限，压缩比异常与不安全路径仍会拦截。
@@ -112,16 +112,19 @@ YUZIP_DEV_NO_ACL=1 YUZIP_7Z=/path/to/7zz python3 tools/tests-regress.py
 
 ```
 src/                 唯一源码
-  server.py          后端：Unix Socket HTTP + 任务队列 + 7-Zip 调用 + 编码修复
-  app.js index.html style.css   前端界面
+  server.py          后端入口：加载 yuzip_server/ 分片，Unix Socket HTTP 服务
+  yuzip_server/      后端职责分片（ACL/密码库/编解码/队列/解压/压缩/HTTP 等），由入口按序合并
+  app.js             前端运行时（由 app_modules/ 拼接生成，勿直接编辑）
+  app_modules/       前端源码分片（按功能拆分，改动后运行 tools/build_appjs.py 重新生成 app.js）
+  index.html style.css         前端页面与样式
   cmd-main           生命周期脚本模板（start/stop/status）
   manifest ui-config.json privilege.json resource.json
-   icons/             自备静态图标（ICON.PNG 64px、ICON_256.PNG 256px），替换后重新构建即生效
+  i18n/              应用描述与多语言变更日志（desc/change_log，须与 manifest 同步）
+  icons/             自备静态图标（ICON.PNG 64px、ICON_256.PNG 256px），替换后重新构建即生效
 template/cmd/        fnpack 项目骨架的各生命周期脚本（含卸载保留/删除数据）
 template/wizard/     卸载向导（选择保留/删除配置与数据）
-tools/trim_python.py 裁剪内置 Python 运行时
 build.sh             下载依赖 → 裁剪 Python → 生成 stage → 打包
-tools/               测试脚本（功能回归、契约、分卷、卸载）与裁剪工具
+tools/               测试脚本（功能回归、契约、分卷、卸载、拆包完整性）与裁剪/生成工具
 docs/screenshots/    README 界面截图（不参与打包）
 ```
 
@@ -133,8 +136,9 @@ cmd/main              启停脚本（0 运行中 / 3 未运行）
 config/privilege      run-as: package，用户名 com.yu.yuzip
 config/resource       api-scope: trim.file.userAccess, trim.file.userAcl
 app/ui/config         网关入口 /app/com-yu-yuzip + 文件关联 + 控制项权限
-app/server.py         HTTP 后端（纯标准库）
-app/www/              前端页面与 vendor/trimjs.js
+app/server.py         HTTP 后端入口（纯标准库，运行时加载 app/yuzip_server/ 分片）
+app/yuzip_server/      HTTP 后端职责分片（随 server.py 一并安装）
+app/www/              前端页面（app.js 已由源码分片生成）与 vendor/trimjs.js
 app/bin/7zzs          静态 7-Zip 26.06
 app/runtime/          内置 Python 3.12（对应架构）
 wizard/uninstall      卸载数据处理选择

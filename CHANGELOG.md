@@ -2,6 +2,15 @@
 
 版本号遵循语义化版本，只记录每版的主要改动。
 
+## [1.1.5] - 2026-12-15
+
+- **修复体积确认取消被误当继续**：体积超限确认弹窗点「取消」此前会被当成继续解压；前后端统一 `continued`/`cancelled` 取值，后端同时兼容 `cancel` 与 `cancelled`，并补了契约测试与 CI 校验。
+- **后端按职责拆包**：`src/server.py` 拆为 `src/yuzip_server/` 下 15 个职责分片，保留原单文件入口；前端 `src/app.js` 拆为 `src/app_modules/` 下 13 个功能分片，由 `tools/build_appjs.py` 拼回，CI 校验拼接结果与提交版本逐字节一致。
+- **压缩改用进程内 libzstd**：zstd 归档优先通过 ctypes 加载 libzstd，系统未装 `zstd` 命令也能创建 `tar.zst`/`.zst`；确实都没有时才跳过相关测试。
+- **测试脚本归位**：根目录测试脚本统一移入 `tools/`，README 与 CI 同步更新路径。
+- **杂项**：`.gitignore` 补齐 `.workbuddy/` 末行换行。
+- **测试**：回归 211 项（较 1.1.4 增 1 项），新增 libzstd 无命令行依赖用例。
+
 ## [1.1.4] - 2026-12-14
 
 - **修复 AES-2 加密 ZIP 误判损坏**：AE-2 头部 CRC 本应恒为 0，但 WinZip 等工具会写入真实 CRC，导致密码正确也报「CRC 校验失败」。改为仅在头部 CRC 非 0 时比对，完整性仍由 HMAC-SHA1 保证，未降低安全性。

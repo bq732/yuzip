@@ -1,0 +1,255 @@
+# —— 职责：密码库与临时产物：密钥重建、加解密、落盘与日志清理 ——
+def mask_secrets(argv):
+    """在记录命令行之前隐藏 -p<password> 的值。"""
+    out = []
+    for arg in argv:
+        if isinstance(arg, bytes):
+            text = arg.decode("utf-8", "surrogateescape")
+            out.append("-p***" if text.startswith("-p") and len(text) > 2 else text)
+        elif arg.startswith("-p") and len(arg) > 2:
+            out.append("-p***")
+        else:
+            out.append(arg)
+    return " ".join(out)
+
+# 密码库
+# 按网关用户分别存储，权限 0600，绝不以明文回传浏览器。
+
+VAULT_FILE = os.environ.get("YUZIP_VAULT", os.path.join(
+    os.environ.get("TRIM_PKGVAR") or APPDEST,
+    "passwords.json"))
+VAULT_KEY_FILE = VAULT_FILE + ".key"
+VAULT_LOCK = threading.RLock()  # 可重入：_vault_key_bytes 会在已持锁的 _vault_load/_vault_save 内被调用
+VAULT_MAX = 200
+_VAULT_KEY = None
+
+def _vault_key_bytes():
+    """0600 的随机密钥文件；密钥文件损坏（缺失/过短）时重建，避免启动崩溃。"""
+    global _VAULT_KEY
+    if _VAULT_KEY is not None:
+        return _VAULT_KEY
+    with VAULT_LOCK:
+        if _VAULT_KEY is not None:   # 双重检查，避免并发重建
+            return _VAULT_KEY
+        try:
+            with open(VAULT_KEY_FILE, "rb") as fh:
+                key = fh.read(32)
+            if len(key) < 32:
+                raise ValueError("短密钥")
+        except (OSError, ValueError):
+            # 旧 key 文件可能残留（损坏/过短）：O_EXCL 会因已存在而抛 FileExistsError，
+            # 必须先删掉再原子重建，否则每次启动都在这里崩溃。
+            log("vault key 文件缺失或已损坏，正在重建")
+            key = os.urandom(32)
+            directory = os.path.dirname(VAULT_KEY_FILE)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            try:
+                os.unlink(VAULT_KEY_FILE)
+            except FileNotFoundError:
+                pass
+            fd = os.open(VAULT_KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, key)
+            finally:
+                os.close(fd)
+        _VAULT_KEY = key
+    return key
+
+# 用户目录临时产物日志：.YuZip-over-/.YuZip-aes- 等建在输出/解压目录里，
+# /tmp 扫清扫不到；进程崩溃时 job["tempfiles"] 随进程消失，落一条日志到运行数据目录，
+# 启动清扫时按文件 mtime 兜底删除。每行一个路径（不含换行的常规路径）。
+TEMP_JOURNAL = os.environ.get("YUZIP_TEMP_JOURNAL", os.path.join(
+    os.environ.get("TRIM_PKGVAR") or tempfile.gettempdir(),
+    "tempfiles.journal"))
+_TEMP_JOURNAL_LOCK = threading.Lock()
+
+def _temp_journal_add(path):
+    try:
+        with _TEMP_JOURNAL_LOCK, open(TEMP_JOURNAL, "a", encoding="utf-8") as fh:
+            fh.write(path + "\n")
+    except OSError:
+        pass
+
+def _temp_journal_remove(path):
+    """成功清理后从日志去掉对应行；路径不在日志里时不动文件。"""
+    try:
+        with _TEMP_JOURNAL_LOCK:
+            try:
+                with open(TEMP_JOURNAL, "r", encoding="utf-8") as fh:
+                    lines = fh.readlines()
+            except OSError:
+                return
+            rest = [ln for ln in lines if ln.rstrip("\n") != path]
+            if len(rest) == len(lines):
+                return
+            with open(TEMP_JOURNAL, "w", encoding="utf-8") as fh:
+                fh.writelines(rest)
+    except OSError:
+        pass
+
+def _unlink_quiet(path):
+    """尽力删除；不存在或无权删除时静默忽略（清理路径不应盖过原始错误）。"""
+    try:
+        os.unlink(path)
+        _temp_journal_remove(path)
+    except OSError:
+        pass
+
+def _vault_ctr_xor(key, iv, data):
+    """密码库用的 AES-ECB 计数器流异或：iv 按大端整数从 1 递增（与老版本密码库格式兼容）。"""
+    stream = b"".join(_aes_ecb_encrypt(key, (int.from_bytes(iv, "big") + i).to_bytes(16, "big"))
+                      for i in range(1, len(data) // 16 + 2))
+    return (int.from_bytes(data, "big") ^ int.from_bytes(stream[:len(data)], "big")).to_bytes(len(data), "big")
+
+def _cleanup_truncated_zip(out, job):
+    """写 ZIP 失败时删掉截断包，但绝不删运行前就存在的用户文件。"""
+    preexisting = job.get("_preexisting") or set()
+    if os.path.basename(out) not in preexisting:
+        _unlink_quiet(out)
+
+def _vault_dec(value):
+    """密文为 base64(iv+密文)，明文兼容旧库。"""
+    if not isinstance(value, str):
+        return value
+    if not value.startswith("enc:"):
+        return value
+    try:
+        import base64
+        raw = base64.b64decode(value[4:])
+        if len(raw) <= 16:
+            return ""
+        key = _vault_key_bytes()
+        iv, body = raw[:16], raw[16:]
+        return _vault_ctr_xor(key, iv, body).decode("utf-8")
+    except Exception as exc:
+        log("密码库条目解密失败，按空密码处理: %s" % exc)
+        return ""
+
+def _vault_enc(text):
+    import base64
+    if not isinstance(text, str) or not text:
+        return text
+    key = _vault_key_bytes()
+    iv = os.urandom(16)
+    data = text.encode("utf-8")
+    cipher = _vault_ctr_xor(key, iv, data)
+    return "enc:" + base64.b64encode(iv + cipher).decode("ascii")
+
+def _vault_load():
+    """读库并把密码解成明文，兼容旧版未加密的条目。"""
+    try:
+        with open(VAULT_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    for items in data.values():
+        if not isinstance(items, list):
+            continue
+        for it in items:
+            if isinstance(it, dict) and "password" in it:
+                it["password"] = _vault_dec(it["password"])
+    return data
+
+def _vault_save(data):
+    """落盘前把密码加密，磁盘上不保留明文。"""
+    directory = os.path.dirname(VAULT_FILE)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    stored = {}
+    for key, items in data.items():
+        if not isinstance(items, list):
+            stored[key] = items
+            continue
+        entry_list = []
+        for it in items:
+            if isinstance(it, dict) and "password" in it:
+                clone = dict(it)
+                clone["password"] = _vault_enc(it["password"])
+                entry_list.append(clone)
+            else:
+                entry_list.append(it)
+        stored[key] = entry_list
+    fd, tmp = tempfile.mkstemp(prefix=".YuZip-vault-", dir=directory)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(stored, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, VAULT_FILE)
+    try:
+        os.chmod(VAULT_FILE, 0o600)
+    except OSError:
+        pass
+
+def _vault_key(uid):
+    return str(uid or 0)
+
+def vault_list(uid):
+    """某个用户已保存的密码条目（包含密码：用户自己拥有这些密码）。"""
+    with VAULT_LOCK:
+        items = _vault_load().get(_vault_key(uid)) or []
+    return [it for it in items if isinstance(it, dict) and it.get("password")]
+
+def vault_remember(uid, password, label=""):
+    """保存一次密码；已存在则原样保留该条目，不覆盖用户自定义的备注。"""
+    # 密码原样保存，首尾空格可能是密码的一部分。
+    password = password if password is not None else ""
+    if not password:
+        return False
+    with VAULT_LOCK:
+        data = _vault_load()
+        key = _vault_key(uid)
+        items = data.get(key) or []
+        entry = None
+        for it in items:
+            if isinstance(it, dict) and it.get("password") == password:
+                entry = it
+                break
+        is_new = entry is None
+        if is_new:
+            entry = {"id": uuid.uuid4().hex[:10], "password": password,
+                     "label": (label or "未命名").strip()}
+            items.append(entry)
+        data[key] = items[-VAULT_MAX:]
+        _vault_save(data)
+    # 返回是否新建，界面据此区分「已存入」与「已存在」。
+    return is_new
+
+def vault_update(uid, entry_id, password, label):
+    """按条目 id 修改密码或备注；密码不能为空，且改后不能与别的条目重复。"""
+    # 同 vault_remember：密码不裁剪。
+    password = password if password is not None else ""
+    if not password:
+        return False
+    with VAULT_LOCK:
+        data = _vault_load()
+        key = _vault_key(uid)
+        items = data.get(key) or []
+        target = None
+        for it in items:
+            if isinstance(it, dict) and it.get("id") == entry_id:
+                target = it
+                break
+        if target is None:
+            return False
+        # 与别的条目重复时删掉那条，避免重复密码。
+        items = [it for it in items
+                 if it is target or not (isinstance(it, dict) and it.get("password") == password)]
+        target["password"] = password
+        if label is not None:
+            target["label"] = (label or "未命名").strip()
+        data[key] = items
+        _vault_save(data)
+        return True
+
+def vault_forget(uid, entry_id):
+    with VAULT_LOCK:
+        data = _vault_load()
+        key = _vault_key(uid)
+        items = [it for it in (data.get(key) or [])
+                 if not (isinstance(it, dict) and it.get("id") == entry_id)]
+        data[key] = items
+        _vault_save(data)
+    return True
+

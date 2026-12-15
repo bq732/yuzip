@@ -31,10 +31,22 @@ jobs:
           echo "YUZIP_7Z=/tmp/7zmac/7zzs" >> "$GITHUB_ENV"
 
       - name: 语法检查（Python）
-        run: python3 -m py_compile src/server.py tools/tests-regress.py tools/test_resolve_confirm.py tools/test_split_bigfile.py tools/test_split_merge.py tools/tests-uninstall.py
+        run: python3 -m py_compile src/server.py src/yuzip_server/*.py tools/tests-regress.py tools/test_resolve_confirm.py tools/test_split_bigfile.py tools/test_split_merge.py tools/tests-uninstall.py tools/test_split_integrity.py tools/build_appjs.py
 
       - name: 前端语法检查（Node）
         run: node --check src/app.js
+
+      # 后端按职责拆包、前端按分片拼接后，校验合并契约：分片齐全无重复、
+      # exec 合并符号完整、app.js 重拼逐字节一致、build.sh 带上 yuzip_server/。
+      - name: 拆包完整性校验
+        run: python3 tools/test_split_integrity.py
+
+      # 生成的 app.js 必须与分片拼接结果一致，防止有人直接改生成物导致漂移。
+      - name: app.js 生成一致性校验
+        run: |
+          cp src/app.js /tmp/app.js.before
+          python3 tools/build_appjs.py
+          cmp -s src/app.js /tmp/app.js.before || { echo "app.js 与分片拼接结果不一致"; exit 1; }
 
       # 单一事实来源防护：manifest 是权威，zh-CN/en-US 的 changelog/desc 必须与之一致。
       - name: 校验 manifest 与 i18n 同步
