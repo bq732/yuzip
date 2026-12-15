@@ -525,8 +525,10 @@ function initFromUrl() {
   const p = new URLSearchParams(location.search).get('path');
   if (p) {
     $('open-path').value = p;
-    $('path-hint').textContent = '已从文件管理器打开';
     showTab('extract');
+    invalidateListing();   // 同步已选文件 chip 与入口按钮。
+    $('path-hint').dataset.source = 'file-manager';  // 文件管理器来源标记（invalidate 之后）。
+    syncExtractMode();
     doList();
   }
 }
@@ -539,17 +541,14 @@ $('btn-set-password').onclick = () => {
     (pwd, encoding) => {
       setSessionPassword(pwd, encoding, currentPath);
       updatePasswordHint();
-      toast(currentPath ? '密码已设置，解压「' + currentPath.split('/').pop() + '」时将使用'
-                        : '密码已设置，打开压缩包后生效');
+      toast('密码已设置');
     });
 };
 function updatePasswordHint() {
   const hint = $('password-hint');
   if (!hint) return;
   if (!sessionPassword) { hint.textContent = '未设置：加密包会在需要时提示'; return; }
-  hint.textContent = sessionPasswordPath
-    ? '已为「' + sessionPasswordPath.split('/').pop() + '」设置解压密码'
-    : '已设置解压密码，打开压缩包后绑定';
+  hint.textContent = '密码已设置';
 }
 
 // 通用提示弹窗
@@ -599,10 +598,20 @@ $('size-confirm-ok').onclick = () => settleConfirm('onOk');
 $('size-confirm-cancel').onclick = () => settleConfirm('onCancel');
 
 // 改路径即换包，清旧密码与旧列表，避免成员串包。
+
 // —— 职责：列目录与日志/大小格式化 ——
 function invalidateListing() {
-  if (sessionPassword && sessionPasswordPath && sessionPasswordPath !== $('open-path').value.trim()) clearSessionPassword();
+  // 手动改路径视为脱离文件管理器来源，清掉来源标记让提示回到通用文案。
+  const hint = $('path-hint');
+  if (hint && hint.dataset.source) delete hint.dataset.source;
+  // open-path 可能是逗号分隔的多个包；旧包仍在列表里就保留密码供批量复用。
+  if (sessionPassword && sessionPasswordPath
+      && !$('open-path').value.split(',').map(s => s.trim()).includes(sessionPasswordPath)) {
+    clearSessionPassword();
+  }
   if (listing) { listing = null; renderListing(); }
+  // 路径变化（输入/选择/移除 chip）都要同步已选文件展示与入口按钮。
+  if (typeof renderExtractChips === 'function') renderExtractChips();
 }
 
 // 文件列表
@@ -1008,27 +1017,69 @@ async function loadSourceStats() {
     renderSources();
   } catch (e) { /* 统计信息只是装饰；没有它们列表依然可用 */ }
 }
-function renderSources() {
-  const c = $('src-chips'); c.innerHTML = '';
-  sources.forEach((s, i) => {
+// 通用 chip 渲染：压缩来源与解压文件共用同一套「已选文件」展示。
+// withStats=true 时按路径查 sourceStats 显示体积；调用方需先拉好统计。
+function renderChips(containerId, list, withStats, onRemove) {
+  const c = $(containerId);
+  if (!c) return;
+  c.innerHTML = '';
+  list.forEach((s, i) => {
     const chip = document.createElement('span'); chip.className = 'chip';
     chip.dataset.path = s;   // 供分卷置灰时按路径匹配。
     const name = document.createElement('span'); name.className = 'chip-name';
     name.textContent = s.split('/').pop() || s;
     chip.appendChild(name);
-    const st = sourceStats[s];
-    const meta = document.createElement('span'); meta.className = 'chip-meta muted';
-    if (st && !st.error) {
-      meta.textContent = humanSize(st.size) + (st.dir ? ' · ' + st.files + ' 个文件' : '');
-    } else if (st && st.error) {
-      meta.textContent = '不可读';
+    if (withStats) {
+      const st = sourceStats[s];
+      const meta = document.createElement('span'); meta.className = 'chip-meta muted';
+      if (st && !st.error) {
+        meta.textContent = humanSize(st.size) + (st.dir ? ' · ' + st.files + ' 个文件' : '');
+      } else if (st && st.error) {
+        meta.textContent = '不可读';
+      }
+      chip.appendChild(meta);
     }
-    chip.appendChild(meta);
     const x = document.createElement('button');
     x.className = 'chip-x'; x.type = 'button'; x.textContent = '×';
     x.setAttribute('aria-label', '移除 ' + s);
-    x.onclick = () => { sources.splice(i, 1); delete sourceStats[s]; renderSources(); };
+    x.onclick = () => onRemove(i, s);
     chip.appendChild(x); c.appendChild(chip);
+  });
+}
+// 解压 chip 的移除回调：从 open-path 逗号串里删掉对应项再重绘。
+function removeExtractAt(i) {
+  const list = extractSelection();
+  const removed = list[i];
+  list.splice(i, 1);
+  $('open-path').value = list.join(', ');
+  if (removed) delete sourceStats[removed];
+  invalidateListing();   // 连带重绘 chip 并复位入口按钮。
+}
+// 解压选中的压缩包也要显示大小：拉 /api/stat 并以「原始路径」为 key 回填，
+// 这样 chip 用 extractSelection() 的路径就能直接命中。stat_sources 保序，
+// items[i] 对应 list[i]；同时按后端返回的 realpath 也存一份，便于与压缩侧共用。
+let extractStatKey = '';
+async function loadExtractStats() {
+  const list = extractSelection();
+  const key = list.join(', ');
+  if (!key || key === extractStatKey) return;
+  extractStatKey = key;
+  try {
+    const r = await api('/api/stat', 'POST', { paths: list });
+    const items = r.items || [];
+    items.forEach((it, i) => {
+      if (i < list.length) sourceStats[list[i]] = it;
+      if (it.path) sourceStats[it.path] = it;
+    });
+    // 只重绘 chip，不调用 renderExtractChips，避免再触发本函数造成递归。
+    renderChips('extract-chips', extractSelection(), true, removeExtractAt);
+  } catch (e) {
+    extractStatKey = '';   // 失败则允许下次重试；统计信息只是装饰。
+  }
+}
+function renderSources() {
+  renderChips('src-chips', sources, true, (i, s) => {
+    sources.splice(i, 1); delete sourceStats[s]; renderSources();
   });
   syncArchiveButton();
   syncArchiveFormatOptions({ quiet: true });   // 来源变化只重算置灰，不重复弹自动重置提示。
@@ -1036,8 +1087,10 @@ function renderSources() {
 
 // 有来源或已键入路径时可压缩。
 function syncArchiveButton() {
-  const ready = sources.length > 0 || !!($('src-path').value || '').trim();
-  $('btn-archive').disabled = !ready;
+  const typed = !!($('src-path').value || '').trim();
+  $('btn-archive').disabled = !(sources.length > 0 || typed);
+  // 「添加」按钮与解压侧「打开」一致：没有可添加的内容时置灰。
+  $('btn-add-src').disabled = !typed;
 }
 
 function currentDir() {
@@ -1057,6 +1110,7 @@ function defaultOut() {
 // 已报告为完成的任务（用于提示/角标）。容量封顶：Set 只增不删会在长会话里
 // 无限累积任务 id；超出后按插入序淘汰最旧的——最旧的早就不在列表里，安全。
 const SEEN_JOBS_MAX = 500;
+
 // —— 职责：任务轮询、任务行渲染、启动任务 ——
 function rememberJob(id) {
   seenJobs.add(id);
@@ -1281,12 +1335,17 @@ async function refreshTasks() {
     if (qi) {
       // heavy 上限用户设，light 由后端按核数定。
       const parts = [];
-      if (r.max) parts.push('多线程 ' + r.max);
-      if (r.lightMax) parts.push('单线程 ' + r.lightMax);
-      const activeCount = (r.running || 0) + (r.lightRunning || 0);
+      if (r.max) parts.push('任务 ' + r.max);
+      if (r.lightMax) parts.push('单任务线程 ' + r.lightMax);
       qi.textContent = parts.length
-        ? `· 并行 ${parts.join(' / ')}${r.queued ? ' · 排队 ' + r.queued : ''}${activeCount ? ' · 运行 ' + activeCount : ''}`
+        ? `· ${parts.join('/')}${r.queued ? ' · 排队 ' + r.queued : ''}`
         : '';
+    }
+    // 「运行 x」并入并行任务数那一行的提示，标题旁只留上限与排队数。
+    const ph = $('parallel-hint');
+    if (ph) {
+      const activeCount = (r.running || 0) + (r.lightRunning || 0);
+      ph.textContent = '超限排队，自动并行' + (activeCount ? ' · 当前运行 ' + activeCount : '');
     }
     const pl = $('parallel-limit');
     if (pl && r.max && Number(pl.value) !== r.max) {
@@ -1322,10 +1381,12 @@ async function refreshTasks() {
           // 缓存密码已失效，先清掉再弹框。
           clearSessionPassword();
           askPassword(j.error, (pwd, encoding) => {
-            const taskPath = (payload && payload.path) || $('open-path').value.trim();
+            // 批量任务的重试只重提失败的那一个包，不能把整批 paths 再提交一次。
+            const { endpoint, payload: retryPayload, title } = retryTarget(params);
+            const taskPath = (retryPayload && retryPayload.path) || $('open-path').value.trim();
             setSessionPassword(pwd, encoding, taskPath);
-            if (params.endpoint && payload) {
-              startJob(params.endpoint, withPassword(payload, pwd, encoding), params.title);
+            if (endpoint && retryPayload) {
+              startJob(endpoint, withPassword(retryPayload, pwd, encoding), title);
             }
           }, passwordModeForEndpoint(params.endpoint));
         } else if (j.needConfirm && !j.ok) {
@@ -1351,14 +1412,31 @@ async function refreshTasks() {
   }
 }
 
+// 批量解压的每个子任务都带完整 paths，重试时必须拆成单包任务，
+// 否则一次密码错误会重新提交整批（未出错的包也被迫重跑）。
+function retryTarget(params) {
+  const payload = params.payload || {};
+  if (params.endpoint === '/api/batch-extract' && Array.isArray(payload.paths)) {
+    // 用任务标题反查对应包：标题形如「解压 xxx.zip」，与 paths 一一对应。
+    // 找不到时退回首个包，至少不会重提整批。
+    const wanted = String(params.title || '').replace(/^解压\s*/, '').trim();
+    let path = payload.paths.find(p => String(p).split('/').pop() === wanted);
+    if (!path) path = payload.paths[0];
+    const single = Object.assign({}, payload, { path, paths: undefined, autoRename: true });
+    delete single.paths;
+    return { endpoint: '/api/extract', payload: single, title: '解压 ' + String(path).split('/').pop() };
+  }
+  return { endpoint: params.endpoint, payload, title: params.title };
+}
+
 function retryPasswordJob(id) {
   const params = jobParams.get(id);
   if (!params) { toast('无法重试：该任务的参数已不在当前会话中'); return; }
-  const payload = params.payload;
   askPassword('重新输入该任务的密码', (pwd, encoding) => {
-    const taskPath = (payload && payload.path) || $('open-path').value.trim();
+    const { endpoint, payload: retryPayload, title } = retryTarget(params);
+    const taskPath = (retryPayload && retryPayload.path) || $('open-path').value.trim();
     setSessionPassword(pwd, encoding, taskPath);
-    startJob(params.endpoint, withPassword(payload, pwd, encoding), params.title);
+    startJob(endpoint, withPassword(retryPayload, pwd, encoding), title);
   }, passwordModeForEndpoint(params.endpoint), null);
 }
 
@@ -1429,8 +1507,10 @@ async function startJob(endpoint, payload, title) {
   try {
     const r = await api(endpoint, 'POST', Object.assign({}, payload, { title }));
     if (r.id) jobParams.set(r.id, { endpoint, payload, title });
+    // 批量提交返回 ids[]：逐个登记，失败重试时才能按 id 找回参数。
+    if (Array.isArray(r.ids)) for (const id of r.ids) jobParams.set(id, { endpoint, payload, title });
     startMonitor();  // 内部首次 refreshTasks，勿再重复轮询。
-    return r.id;
+    return r.id || (Array.isArray(r.ids) && r.ids[0]) || null;
   } catch (e) {
     if (e.needPassword) {
       clearSessionPassword();   // 缓存密码已失效，先清掉再弹框。
@@ -1469,8 +1549,17 @@ $('ar-auto-rename').addEventListener('change', (e) => {
   if (e.target.checked) $('ar-overwrite').checked = false;
 });
 
-$('btn-list').onclick = () => doList();
-$('codepage').onchange = () => { if ($('open-path').value.trim()) doList(); };
+$('btn-list').onclick = () => onExtractPrimary();
+$('codepage').onchange = () => {
+  const paths = extractSelection();
+  // 批量多选时改编码不能走单路径 /api/list；清空列表让用户重新批量解压即可。
+  if (paths.length >= 2) {
+    if (listing) { listing = null; renderListing(); }
+    if ($('list-card')) $('list-card').hidden = true;
+    return;
+  }
+  if ($('open-path').value.trim()) doList();
+};
 
 // —— 职责：解压/压缩表单、格式选项与卷预设 ——
 let extracting = false;
@@ -1507,9 +1596,150 @@ $('btn-extract').onclick = async () => {
   } finally {
     extracting = false;
     $('btn-extract').disabled = !listing || !listing.entries || !listing.entries.length;
+    syncExtractMode();
   }
 };
 
+// —— 解压选择区：单选走原「打开-列包-解压」流程，多选走批量解压 ——
+// open-path 输入框是唯一数据源，多个路径用逗号分隔；入口按钮按数量分流。
+function extractSelection() {
+  return [...new Set($('open-path').value.split(',').map(s => s.trim()).filter(Boolean))];
+}
+// 已选文件以 chip 展示，与压缩来源一致；点 × 移除并回填输入框。
+function renderExtractChips() {
+  renderChips('extract-chips', extractSelection(), true, removeExtractAt);
+  loadExtractStats();   // 异步补拉大小，回来只重绘 chip（见 09-sources.js）。
+  syncExtractMode();
+}
+// 单选/多选决定入口按钮语义：单选=打开列包，多选=批量解压。
+function syncExtractMode() {
+  const n = extractSelection().length;
+  const btn = $('btn-list');
+  if (!btn) return;
+  if (n >= 2) {
+    btn.textContent = '批量解压';
+    btn.disabled = extracting || batchExtracting;
+    if ($('list-card')) $('list-card').hidden = true;
+    if ($('path-hint')) $('path-hint').textContent = '已选 ' + n + ' 个压缩包，一次批量解压';
+  } else {
+    btn.textContent = '打开';
+    btn.disabled = n === 0 || extracting || batchExtracting;
+    if ($('path-hint')) {
+      $('path-hint').textContent = $('path-hint').dataset.source === 'file-manager'
+        ? '已从文件管理器打开'
+        : '从文件管理器打开会自动填入；可多选一次批量解压';
+    }
+  }
+}
+function onExtractPrimary() {
+  const paths = extractSelection();
+  if (!paths.length) { toast('请先选择要解压的压缩包'); return; }
+  if (paths.length >= 2) return onBatchExtract();
+  doList();
+}
+
+// —— 批量解压：复用解压页的密码机制，不新增页面 ——
+// 分卷包（name.001 / name.part1.rar 等）只允许单选头文件，多选一律拦截。
+function looksLikeSplitVolume(path) {
+  const name = String(path || '').split('/').pop() || '';
+  return /\.(\d{3})$/.test(name) || /\.part\d+\.rar$/i.test(name);
+}
+function splitNameHint(paths) {
+  return paths.filter(looksLikeSplitVolume).map(p => String(p).split('/').pop()).join('、');
+}
+let batchExtracting = false;
+async function onBatchExtract() {
+  if (batchExtracting) return;
+  const paths = extractSelection();
+  if (!paths.length) { toast('请先选择要批量解压的压缩包'); return; }
+  // 分卷包拦截：多选里只要出现分卷一律拒绝；单选也必须是头文件（.001）。
+  const splits = paths.filter(looksLikeSplitVolume);
+  if (splits.length) {
+    if (paths.length > 1) {
+      showAlert('无法批量解压', '检测到分卷包（' + splitNameHint(paths) + '）。分卷包不支持多选，请只选择单个 .001 头文件单独解压。');
+      return;
+    }
+    if (!/\.001$/i.test(paths[0])) {
+      showAlert('无法批量解压', '分卷包请只选择 .001 头文件（当前选择：' + paths[0].split('/').pop() + '）。');
+      return;
+    }
+  }
+  batchExtracting = true; syncExtractMode();
+  try {
+    const prePayload = {
+      paths,
+      dest: $('extract-dest').value.trim() || null,
+      codepage: $('codepage').value,
+      password: sessionPassword || '',
+      passwordEncoding: sessionPasswordEncoding || ''
+    };
+    let pre = null;
+    try {
+      pre = await api('/api/batch-precheck', 'POST', prePayload);
+    } catch (e) {
+      // 兼容后端把 needPassword 放在 ok:false 响应里的写法。
+      if (e.needPassword) pre = { needPassword: true, wrongPassword: [] };
+      else { showAlert('批量解压预检失败', e.message); return; }
+    }
+    // 后端识别出的分卷同样按「只允单个头文件」处理。
+    const backendSplits = (pre && pre.splitVolumes) || [];
+    if (paths.length > 1 && backendSplits.length) {
+      showAlert('无法批量解压', '预检发现分卷包（' + backendSplits.length + ' 个）。分卷包不支持多选，请只选择单个 .001 头文件单独解压。');
+      return;
+    }
+    const wrongList = (pre && pre.wrongPassword) || [];
+    const needPwd = !!(pre && pre.needPassword) || wrongList.length > 0;
+    let password = sessionPassword || '';
+    let encoding = sessionPasswordEncoding || '';
+    if (needPwd) {
+      const wrongNames = wrongList.map(x => String((x && x.path) || x).split('/').pop()).filter(Boolean).slice(0, 5).join('、');
+      const desc = wrongList.length
+        ? '有 ' + wrongList.length + ' 个压缩包密码错误' + (wrongNames ? '（' + wrongNames + '）' : '') + '，请重新输入解压密码；将用于本批次全部压缩包。'
+        : '有压缩包需要解压密码，请输入一次；将用于本批次全部压缩包。';
+      // 只弹一次 askPassword，输一次带全部。
+      const ok = await new Promise(resolve => {
+        askPassword(desc, (pwd, enc) => { password = pwd || ''; encoding = enc || ''; resolve(true); },
+          'extract', () => resolve(false));
+      });
+      if (!ok) { toast('已取消批量解压'); return; }
+      // 密码绑定到本批首个包，避免空路径让缓存密码串到无关的其它包。
+      // 批次内其余包由 batchPayload 显式携带密码，不依赖会话缓存。
+      setSessionPassword(password, encoding, paths[0]);
+    }
+    // 批量固定 autoRename:true（同批次同名自动改名），覆盖关闭以免与改名冲突。
+    const batchPayload = {
+      paths,
+      dest: $('extract-dest').value.trim() || null,
+      codepage: $('codepage').value,
+      password, passwordEncoding: encoding,
+      overwrite: false, autoRename: true,
+      threads: Number($('ex-threads').value)
+    };
+    let res;
+    try {
+      res = await api('/api/batch-extract', 'POST', batchPayload);
+    } catch (e) {
+      showAlert('批量解压提交失败', e.message);
+      return;
+    }
+    // 返回 ids 数组：按提交顺序与 paths 一一对应，逐个写入各自的标题，
+    // 队列里每个 extract 任务就显示对应压缩包文件名（与单个解压一致）。
+    const ids = (res && res.ids) || [];
+    ids.forEach((id, i) => {
+      const name = (paths[i] || '').split('/').pop() || '';
+      jobParams.set(id, {
+        endpoint: '/api/batch-extract', payload: batchPayload,
+        title: '解压 ' + name
+      });
+    });
+    startMonitor(); // 内部首次 refreshTasks，勿再重复轮询。
+    const count = (res && res.count) || ids.length;
+    toast('任务已提交 ' + count + ' 个；同批次同名文件将自动重命名');
+  } finally {
+    batchExtracting = false;
+    syncExtractMode();
+  }
+}
 function addSourcesFromInput() {
   const vals = $('src-path').value.split(',').map(s => s.trim()).filter(Boolean);
   if (!vals.length) return;
@@ -1735,6 +1965,7 @@ $('parallel-limit').onchange = async () => {
 function renderTaskList() { refreshTasks(); }
 
 // fnOS 文件选择器
+
 // —— 职责：fnOS 文件选择器与内置浏览器 ——
 async function pickInto(target, directory, multiple) {
   let picked;
@@ -1747,13 +1978,19 @@ async function pickInto(target, directory, multiple) {
     return null;
   }
   if (picked && picked.length) {
-    target.value = [...new Set(picked)].join(', ');
-    // 换包则清掉旧密码。
-    if (target === $('open-path') && sessionPassword && sessionPasswordPath
-        && sessionPasswordPath !== target.value.trim()) {
-      clearSessionPassword();
+    if (target === $('open-path')) {
+      // 重新选择不清除已选压缩包：在原有基础上追加去重。
+      const existing = target.value.split(',').map(s => s.trim()).filter(Boolean);
+      target.value = [...new Set([...existing, ...picked])].join(', ');
+      // 换包则清掉旧密码；旧包仍在列表里则保留密码供复用。
+      if (sessionPassword && sessionPasswordPath
+          && !target.value.split(',').map(s => s.trim()).includes(sessionPasswordPath)) {
+        clearSessionPassword();
+      }
+      invalidateListing();
+    } else {
+      target.value = [...new Set(picked)].join(', ');
     }
-    if (target === $('open-path')) invalidateListing();
     // 选源后同样刷新来源与大小统计。
     if (target.id === 'src-path') {
       sources = [...new Set([...sources, ...picked])];
@@ -1923,14 +2160,15 @@ $('browse-ok').onclick = () => {
     // 单选：选中项优先于路径栏（点文件/目录后确定应取所选项），路径栏仅作手输兜底。
     const chosen = browseSelection.size === 1 ? [...browseSelection][0] : null;
     browseTarget.value = chosen || typed || browsePath;
-    if (browseTarget === $('open-path')) invalidateListing();
   }
+  // 单选/多选写回后都要刷新已选文件展示；不要只对单选生效。
+  if (browseTarget === $('open-path')) invalidateListing();
   if (browseTarget === $('src-path')) refreshSources();
   closeBrowseModal();
 };
 // 优先原生选择器，打不开才回退内置浏览器。
 for (const [btnId, target, isDir, multi] of [
-  ['btn-pick', $('open-path'), false, false],
+  ['btn-pick', $('open-path'), false, true],
   ['btn-pick-src', $('src-path'), false, true],
   ['btn-pick-dest', $('extract-dest'), true, false],
   ['btn-pick-out', $('archive-out'), true, false],
@@ -1946,12 +2184,13 @@ for (const [btnId, target, isDir, multi] of [
     btn.onclick = () => openBrowser(target, target.value, multi);
   }
 }
+
 // —— 职责：事件绑定与初始化 ——
 
 // 路径变化即换包，清旧密码与旧列表；回车打开。
 $('open-path').addEventListener('input', invalidateListing);
 $('open-path').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') { e.preventDefault(); doList(); }
+  if (e.key === 'Enter') { e.preventDefault(); onExtractPrimary(); }
 });
 // 点遮罩关闭；密码框不参与。
 for (const id of ['alert-modal', 'browse-modal', 'vault-edit-modal', 'size-confirm-modal']) {
@@ -1973,3 +2212,4 @@ try {
 // 配置与 URL 初始化串行：先建好下拉，doList 设置的代码页才不会被冲掉。
 loadConfig().then(initFromUrl);
 renderSources();
+renderExtractChips();

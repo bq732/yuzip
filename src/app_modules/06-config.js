@@ -56,8 +56,10 @@ function initFromUrl() {
   const p = new URLSearchParams(location.search).get('path');
   if (p) {
     $('open-path').value = p;
-    $('path-hint').textContent = '已从文件管理器打开';
     showTab('extract');
+    invalidateListing();   // 同步已选文件 chip 与入口按钮。
+    $('path-hint').dataset.source = 'file-manager';  // 文件管理器来源标记（invalidate 之后）。
+    syncExtractMode();
     doList();
   }
 }
@@ -70,17 +72,14 @@ $('btn-set-password').onclick = () => {
     (pwd, encoding) => {
       setSessionPassword(pwd, encoding, currentPath);
       updatePasswordHint();
-      toast(currentPath ? '密码已设置，解压「' + currentPath.split('/').pop() + '」时将使用'
-                        : '密码已设置，打开压缩包后生效');
+      toast('密码已设置');
     });
 };
 function updatePasswordHint() {
   const hint = $('password-hint');
   if (!hint) return;
   if (!sessionPassword) { hint.textContent = '未设置：加密包会在需要时提示'; return; }
-  hint.textContent = sessionPasswordPath
-    ? '已为「' + sessionPasswordPath.split('/').pop() + '」设置解压密码'
-    : '已设置解压密码，打开压缩包后绑定';
+  hint.textContent = '密码已设置';
 }
 
 // 通用提示弹窗

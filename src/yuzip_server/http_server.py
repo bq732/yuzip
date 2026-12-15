@@ -153,6 +153,44 @@ class Handler(BaseHTTPRequestHandler):
             json_response(self, 200, {"ok": True, **job_queue_info()})
             return
 
+        if path == "/api/batch-precheck":
+            paths = data.get("paths")
+            if not isinstance(paths, list) or not paths:
+                error(self, 400, "paths 必须是非空数组")
+                return
+            try:
+                result = precheck_batch(
+                    paths, password=data.get("password") or "",
+                    password_encoding=data.get("passwordEncoding") or "",
+                    codepage=data.get("codepage") or "", uid=uid)
+            except Exception as exc:
+                error(self, 400, str(exc))
+                return
+            json_response(self, 200, result)
+            return
+
+        if path == "/api/batch-extract":
+            paths = data.get("paths")
+            if not isinstance(paths, list) or not paths:
+                error(self, 400, "paths 必须是非空数组")
+                return
+            ids = []
+            for path_item in paths:
+                params = dict(data)
+                params["path"] = path_item
+                params["uid"] = data["uid"]  # 保持与通用 /api/extract 一致的 int uid
+                # 批量解压强制自动重命名：同名文件夹整套另存为 X_1，
+                # 说明由 _smart_layout 写进 job["_smart_note"] 并拼进任务状态。
+                params["autoRename"] = True
+                # 每个子任务用各自压缩包文件名作标题，与单个解压「解压 xxx.zip」一致，
+                # 队列里就能直接看出是哪一包，而不是统一显示「批量解压 N 个」。
+                file_title = "解压 " + os.path.basename(str(path_item))
+                jid = new_job("extract", file_title, uid, params)
+                submit_job(jid, do_extract, params)
+                ids.append(jid)
+            json_response(self, 202, {"ok": True, "ids": ids, "count": len(ids)})
+            return
+
         if path == "/api/cancel":
             jid = data.get("id", "")
             with JOBS_LOCK:
@@ -458,4 +496,3 @@ def main():
         server.server_close()
         if os.path.exists(SOCKET_PATH):
             os.unlink(SOCKET_PATH)
-

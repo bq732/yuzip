@@ -6,7 +6,7 @@
         "type": "select",
         "field": "wizard_uninstall_action",
         "label": "数据处理方式",
-        "helpText": "保留：保留密码库与并行任务设置，重装后可继续使用。删除：清除全部配置与数据，且不可恢复。",
+        "helpText": "保留：保留密码库、并行任务数设置，重装后可继续使用。删除：清除全部配置与数据，且不可恢复。",
         "initValue": "keep",
         "options": [
           { "label": "保留配置和数据（推荐，重装后可继续使用）", "value": "keep" },

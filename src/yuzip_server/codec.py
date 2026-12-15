@@ -110,25 +110,9 @@ def score_codepages(byte_names):
     return best, best_score
 
 def pick_codepage(names):
-    """选出最能解释这些名称字节的代码页；优先 charset_normalizer，缺失时用内置评分。"""
+    """选出最能解释这些名称字节的代码页（内置评分逻辑）。"""
     if not names:
         return ""
-    if charset_from_bytes is not None:
-        # 拼接所有名称的原始字节再判定，单个短文件名统计信息不足。
-        blob = b"\n".join(name_to_bytes(n) for n in names if n)
-        if blob:
-            try:
-                matches = charset_from_bytes(blob).best()
-                if matches and matches.encoding:
-                    enc = matches.encoding.lower().replace("_", "-")
-                    aliases = {"gb2312": "gbk", "cp936": "gbk", "gb18030": "gb18030",
-                               "big5": "big5", "cp950": "big5", "shift-jis": "cp932",
-                               "shift_jis": "cp932", "cp932": "cp932", "euc-kr": "cp949",
-                               "cp949": "cp949"}
-                    if enc in aliases:
-                        return aliases[enc]
-            except Exception:
-                pass
     best, _ = score_codepages([name_to_bytes(n) for n in names if n])
     return best
 
@@ -147,4 +131,3 @@ def codepage_choices():
         {"value": "cp437", "label": "CP437（DOS 西欧）"},
         {"value": "cp850", "label": "CP850（DOS 拉丁）"},
     ]
-

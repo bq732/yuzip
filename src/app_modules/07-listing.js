@@ -1,7 +1,16 @@
 // —— 职责：列目录与日志/大小格式化 ——
 function invalidateListing() {
-  if (sessionPassword && sessionPasswordPath && sessionPasswordPath !== $('open-path').value.trim()) clearSessionPassword();
+  // 手动改路径视为脱离文件管理器来源，清掉来源标记让提示回到通用文案。
+  const hint = $('path-hint');
+  if (hint && hint.dataset.source) delete hint.dataset.source;
+  // open-path 可能是逗号分隔的多个包；旧包仍在列表里就保留密码供批量复用。
+  if (sessionPassword && sessionPasswordPath
+      && !$('open-path').value.split(',').map(s => s.trim()).includes(sessionPasswordPath)) {
+    clearSessionPassword();
+  }
   if (listing) { listing = null; renderListing(); }
+  // 路径变化（输入/选择/移除 chip）都要同步已选文件展示与入口按钮。
+  if (typeof renderExtractChips === 'function') renderExtractChips();
 }
 
 // 文件列表

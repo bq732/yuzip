@@ -3,7 +3,7 @@
 // 路径变化即换包，清旧密码与旧列表；回车打开。
 $('open-path').addEventListener('input', invalidateListing);
 $('open-path').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') { e.preventDefault(); doList(); }
+  if (e.key === 'Enter') { e.preventDefault(); onExtractPrimary(); }
 });
 // 点遮罩关闭；密码框不参与。
 for (const id of ['alert-modal', 'browse-modal', 'vault-edit-modal', 'size-confirm-modal']) {
@@ -25,3 +25,4 @@ try {
 // 配置与 URL 初始化串行：先建好下拉，doList 设置的代码页才不会被冲掉。
 loadConfig().then(initFromUrl);
 renderSources();
+renderExtractChips();

@@ -97,9 +97,22 @@ SUFFIX_FORMATS = (
     (".xar", "xar"), (".chm", "chm"), (".hfs", "hfs"), (".dmg", "dmg"),
 )
 
+def _strip_volume_suffix(path):
+    """name.7z.001 → name.7z：剥掉 .001/.002 这类数字分卷尾缀。
+
+    分卷首卷的魔数可能读不满（切片极小或非标准工具切分），此时要靠内层真
+    后缀（.7z/.zip/.rar…）兜底识别；只剥 3 位数字尾缀，避免误伤 .mp4 之类。
+    """
+    if len(path) >= 4 and path[-4] == "." and path[-3:].isdigit():
+        return path[:-4]
+    return path
+
 def format_from_suffix(path):
-    """魔数识别失败时按扩展名推断压缩包类型；认不出返回空串。"""
-    lower = path.lower()
+    """魔数识别失败时按扩展名推断压缩包类型；认不出返回空串。
+
+    分卷（.001/.002…）按剥掉分卷尾缀后的内层后缀判断，例如 .7z.001 → 7z。
+    """
+    lower = _strip_volume_suffix(path.lower())
     for suffix, fmt in SUFFIX_FORMATS:
         if lower.endswith(suffix):
             return fmt

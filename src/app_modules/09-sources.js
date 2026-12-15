@@ -15,27 +15,69 @@ async function loadSourceStats() {
     renderSources();
   } catch (e) { /* 统计信息只是装饰；没有它们列表依然可用 */ }
 }
-function renderSources() {
-  const c = $('src-chips'); c.innerHTML = '';
-  sources.forEach((s, i) => {
+// 通用 chip 渲染：压缩来源与解压文件共用同一套「已选文件」展示。
+// withStats=true 时按路径查 sourceStats 显示体积；调用方需先拉好统计。
+function renderChips(containerId, list, withStats, onRemove) {
+  const c = $(containerId);
+  if (!c) return;
+  c.innerHTML = '';
+  list.forEach((s, i) => {
     const chip = document.createElement('span'); chip.className = 'chip';
     chip.dataset.path = s;   // 供分卷置灰时按路径匹配。
     const name = document.createElement('span'); name.className = 'chip-name';
     name.textContent = s.split('/').pop() || s;
     chip.appendChild(name);
-    const st = sourceStats[s];
-    const meta = document.createElement('span'); meta.className = 'chip-meta muted';
-    if (st && !st.error) {
-      meta.textContent = humanSize(st.size) + (st.dir ? ' · ' + st.files + ' 个文件' : '');
-    } else if (st && st.error) {
-      meta.textContent = '不可读';
+    if (withStats) {
+      const st = sourceStats[s];
+      const meta = document.createElement('span'); meta.className = 'chip-meta muted';
+      if (st && !st.error) {
+        meta.textContent = humanSize(st.size) + (st.dir ? ' · ' + st.files + ' 个文件' : '');
+      } else if (st && st.error) {
+        meta.textContent = '不可读';
+      }
+      chip.appendChild(meta);
     }
-    chip.appendChild(meta);
     const x = document.createElement('button');
     x.className = 'chip-x'; x.type = 'button'; x.textContent = '×';
     x.setAttribute('aria-label', '移除 ' + s);
-    x.onclick = () => { sources.splice(i, 1); delete sourceStats[s]; renderSources(); };
+    x.onclick = () => onRemove(i, s);
     chip.appendChild(x); c.appendChild(chip);
+  });
+}
+// 解压 chip 的移除回调：从 open-path 逗号串里删掉对应项再重绘。
+function removeExtractAt(i) {
+  const list = extractSelection();
+  const removed = list[i];
+  list.splice(i, 1);
+  $('open-path').value = list.join(', ');
+  if (removed) delete sourceStats[removed];
+  invalidateListing();   // 连带重绘 chip 并复位入口按钮。
+}
+// 解压选中的压缩包也要显示大小：拉 /api/stat 并以「原始路径」为 key 回填，
+// 这样 chip 用 extractSelection() 的路径就能直接命中。stat_sources 保序，
+// items[i] 对应 list[i]；同时按后端返回的 realpath 也存一份，便于与压缩侧共用。
+let extractStatKey = '';
+async function loadExtractStats() {
+  const list = extractSelection();
+  const key = list.join(', ');
+  if (!key || key === extractStatKey) return;
+  extractStatKey = key;
+  try {
+    const r = await api('/api/stat', 'POST', { paths: list });
+    const items = r.items || [];
+    items.forEach((it, i) => {
+      if (i < list.length) sourceStats[list[i]] = it;
+      if (it.path) sourceStats[it.path] = it;
+    });
+    // 只重绘 chip，不调用 renderExtractChips，避免再触发本函数造成递归。
+    renderChips('extract-chips', extractSelection(), true, removeExtractAt);
+  } catch (e) {
+    extractStatKey = '';   // 失败则允许下次重试；统计信息只是装饰。
+  }
+}
+function renderSources() {
+  renderChips('src-chips', sources, true, (i, s) => {
+    sources.splice(i, 1); delete sourceStats[s]; renderSources();
   });
   syncArchiveButton();
   syncArchiveFormatOptions({ quiet: true });   // 来源变化只重算置灰，不重复弹自动重置提示。
@@ -43,8 +85,10 @@ function renderSources() {
 
 // 有来源或已键入路径时可压缩。
 function syncArchiveButton() {
-  const ready = sources.length > 0 || !!($('src-path').value || '').trim();
-  $('btn-archive').disabled = !ready;
+  const typed = !!($('src-path').value || '').trim();
+  $('btn-archive').disabled = !(sources.length > 0 || typed);
+  // 「添加」按钮与解压侧「打开」一致：没有可添加的内容时置灰。
+  $('btn-add-src').disabled = !typed;
 }
 
 function currentDir() {

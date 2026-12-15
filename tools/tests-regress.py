@@ -994,6 +994,29 @@ def _test_aes_wrong_password():
 check('AES ZIP wrong password reports clear error', _test_aes_wrong_password)
 
 
+def _test_precheck_aes_gbk_password():
+    """批量预检：非 UTF-8 编码的 AES ZIP，正确密码不误报、错密码能抓到。
+
+    7z 把 -p 密码固定按 UTF-8 解释，对 GBK 密码即使正确也报 wrong password；
+    预检必须用自研 verifier 实测，既不能冤枉正确密码导致重弹密码框，也不能
+    把错密码漏到子任务阶段。
+    """
+    zpath = build_aes_zip(ROOT + '/aes-precheck-gbk.zip', '测试.txt', b'hello',
+                          '上老王论坛当老王', pw_enc='gbk')
+    good = server.precheck_batch([zpath], password='上老王论坛当老王',
+                                 password_encoding='gbk')
+    assert good['ok'] and not good['needPassword'], good
+    assert not good['wrongPassword'], good
+    bad = server.precheck_batch([zpath], password='错误的密码',
+                                password_encoding='gbk')
+    assert bad['needPassword'], bad
+    assert zpath in bad['wrongPassword'], bad
+    return 'AES GBK 预检正确密码不误报、错密码标 wrongPassword'
+
+
+check('AES GBK password precheck', _test_precheck_aes_gbk_password)
+
+
 def _test_aes_corrupt_keeps_existing_target():
     """HMAC 校验失败时不能把已有同名文件写成半截明文（原子落盘）。"""
     pw = 'pw1234'
@@ -1201,6 +1224,27 @@ def _test_auto_rename_zip():
     assert not os.path.exists(dest + '/src/a_1.txt'), '不应再逐个文件改名'
     return '整套另存为 %s，%d 个文件' % (os.path.basename(r['dest']), r['files'])
 check('auto rename zip', _test_auto_rename_zip)
+
+def _test_auto_rename_parallel_no_collision():
+    """并发批量解压同名顶层文件夹：各自认领不同 X_N，不撞名、不失败。"""
+    from concurrent.futures import ThreadPoolExecutor
+    dest = fresh_dir(ROOT + '/out_auto_parallel')
+    os.makedirs(dest + '/src')          # 原目录已存在，逼两家都走 X_N 分支
+    write_file(dest + '/src/old.txt', '旧\n')
+    def run(_):
+        return server.do_extract(job(), {'path': ROOT + '/a.zip', 'dest': dest,
+                                         'autoRename': True})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(run, range(2)))
+    names = sorted(os.path.basename(r['dest']) for r in results)
+    assert names == ['src_1', 'src_2'], names
+    assert all('另存为' in r.get('note', '') for r in results), results
+    for r in results:
+        assert open(r['dest'] + '/a.txt').read() == 'hello world\n', r
+        assert not os.path.exists(r['dest'] + '/a_1.txt'), '不应逐文件改名'
+    assert open(dest + '/src/old.txt').read() == '旧\n', '原目录被动了'
+    return '并发认领 %s，无冲突' % names
+check('auto rename parallel no collision', _test_auto_rename_parallel_no_collision)
 
 def _test_auto_rename_aes():
     """AES 分支（单文件归档）：整套另存为 aes-gbk_1，旧文件保持原样。"""
@@ -1844,6 +1888,37 @@ def _test_suffix_fallback_unknown_ext():
 
 check('suffix fallback rejects plain file', _test_suffix_fallback_not_archive)
 check('suffix fallback rejects unknown suffix', _test_suffix_fallback_unknown_ext)
+
+
+def _test_split_volume_suffix_fallback():
+    """分卷首卷魔数读不满时按内层后缀兜底，不得再报「无法识别」。
+
+    复现用户报告：极小首卷（不足 6 字节魔数）的 .7z.001 选头文件解压，
+    probe/do_list 曾因 .001 不在 SUFFIX_FORMATS 直接判「无法识别」。
+    """
+    assert server.format_from_suffix('x.7z.001') == '7z'
+    assert server.format_from_suffix('x.zip.001') == 'zip'
+    assert server.format_from_suffix('x.rar.001') == 'rar'
+    assert server.format_from_suffix('x.tar.gz.001') == 'tar.gz'
+    assert server.format_from_suffix('x.001') == '', '裸数字尾缀不能误认成压缩包'
+    assert server.format_from_suffix('x.mp4') == '', '非分卷后缀不受影响'
+    # 首卷只留 3 字节（无魔数）→ 靠 .7z.001 兜底识别，且提示按后缀尝试。
+    p = write_file(ROOT + '/tiny_head.7z.001',
+                   open(ROOT + '/a.7z', 'rb').read(3), 'wb')
+    assert server.detect_format(p) == '', '前提：魔数应读不满'
+    probe = server.probe_archive(p)
+    assert probe['format'] == '7z' and probe.get('fromSuffix') is True, probe
+    assert '扩展名' in probe.get('notice', ''), probe
+    # 真正打开只找到孤零零的首卷 → 报「分卷不完整」而非「无法识别」。
+    try:
+        server.do_list(job(), {'path': p})
+        assert False, '孤立首卷本应报错'
+    except Exception as exc:
+        assert '分卷不完整' in str(exc), '错误提示应指向分卷不完整：%s' % exc
+    return '分卷首卷按内层后缀兜底识别'
+
+check('split volume suffix fallback', _test_split_volume_suffix_fallback)
+
 
 def _test_sweep_stale_tempfiles():
     """启动时只清理超过阈值的本应用临时文件，近期文件与其它文件不动。"""

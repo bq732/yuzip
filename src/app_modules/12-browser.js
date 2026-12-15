@@ -10,13 +10,19 @@ async function pickInto(target, directory, multiple) {
     return null;
   }
   if (picked && picked.length) {
-    target.value = [...new Set(picked)].join(', ');
-    // 换包则清掉旧密码。
-    if (target === $('open-path') && sessionPassword && sessionPasswordPath
-        && sessionPasswordPath !== target.value.trim()) {
-      clearSessionPassword();
+    if (target === $('open-path')) {
+      // 重新选择不清除已选压缩包：在原有基础上追加去重。
+      const existing = target.value.split(',').map(s => s.trim()).filter(Boolean);
+      target.value = [...new Set([...existing, ...picked])].join(', ');
+      // 换包则清掉旧密码；旧包仍在列表里则保留密码供复用。
+      if (sessionPassword && sessionPasswordPath
+          && !target.value.split(',').map(s => s.trim()).includes(sessionPasswordPath)) {
+        clearSessionPassword();
+      }
+      invalidateListing();
+    } else {
+      target.value = [...new Set(picked)].join(', ');
     }
-    if (target === $('open-path')) invalidateListing();
     // 选源后同样刷新来源与大小统计。
     if (target.id === 'src-path') {
       sources = [...new Set([...sources, ...picked])];
@@ -186,14 +192,15 @@ $('browse-ok').onclick = () => {
     // 单选：选中项优先于路径栏（点文件/目录后确定应取所选项），路径栏仅作手输兜底。
     const chosen = browseSelection.size === 1 ? [...browseSelection][0] : null;
     browseTarget.value = chosen || typed || browsePath;
-    if (browseTarget === $('open-path')) invalidateListing();
   }
+  // 单选/多选写回后都要刷新已选文件展示；不要只对单选生效。
+  if (browseTarget === $('open-path')) invalidateListing();
   if (browseTarget === $('src-path')) refreshSources();
   closeBrowseModal();
 };
 // 优先原生选择器，打不开才回退内置浏览器。
 for (const [btnId, target, isDir, multi] of [
-  ['btn-pick', $('open-path'), false, false],
+  ['btn-pick', $('open-path'), false, true],
   ['btn-pick-src', $('src-path'), false, true],
   ['btn-pick-dest', $('extract-dest'), true, false],
   ['btn-pick-out', $('archive-out'), true, false],

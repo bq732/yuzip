@@ -222,12 +222,17 @@ async function refreshTasks() {
     if (qi) {
       // heavy 上限用户设，light 由后端按核数定。
       const parts = [];
-      if (r.max) parts.push('多线程 ' + r.max);
-      if (r.lightMax) parts.push('单线程 ' + r.lightMax);
-      const activeCount = (r.running || 0) + (r.lightRunning || 0);
+      if (r.max) parts.push('任务 ' + r.max);
+      if (r.lightMax) parts.push('单任务线程 ' + r.lightMax);
       qi.textContent = parts.length
-        ? `· 并行 ${parts.join(' / ')}${r.queued ? ' · 排队 ' + r.queued : ''}${activeCount ? ' · 运行 ' + activeCount : ''}`
+        ? `· ${parts.join('/')}${r.queued ? ' · 排队 ' + r.queued : ''}`
         : '';
+    }
+    // 「运行 x」并入并行任务数那一行的提示，标题旁只留上限与排队数。
+    const ph = $('parallel-hint');
+    if (ph) {
+      const activeCount = (r.running || 0) + (r.lightRunning || 0);
+      ph.textContent = '超限排队，自动并行' + (activeCount ? ' · 当前运行 ' + activeCount : '');
     }
     const pl = $('parallel-limit');
     if (pl && r.max && Number(pl.value) !== r.max) {
@@ -263,10 +268,12 @@ async function refreshTasks() {
           // 缓存密码已失效，先清掉再弹框。
           clearSessionPassword();
           askPassword(j.error, (pwd, encoding) => {
-            const taskPath = (payload && payload.path) || $('open-path').value.trim();
+            // 批量任务的重试只重提失败的那一个包，不能把整批 paths 再提交一次。
+            const { endpoint, payload: retryPayload, title } = retryTarget(params);
+            const taskPath = (retryPayload && retryPayload.path) || $('open-path').value.trim();
             setSessionPassword(pwd, encoding, taskPath);
-            if (params.endpoint && payload) {
-              startJob(params.endpoint, withPassword(payload, pwd, encoding), params.title);
+            if (endpoint && retryPayload) {
+              startJob(endpoint, withPassword(retryPayload, pwd, encoding), title);
             }
           }, passwordModeForEndpoint(params.endpoint));
         } else if (j.needConfirm && !j.ok) {
@@ -292,14 +299,31 @@ async function refreshTasks() {
   }
 }
 
+// 批量解压的每个子任务都带完整 paths，重试时必须拆成单包任务，
+// 否则一次密码错误会重新提交整批（未出错的包也被迫重跑）。
+function retryTarget(params) {
+  const payload = params.payload || {};
+  if (params.endpoint === '/api/batch-extract' && Array.isArray(payload.paths)) {
+    // 用任务标题反查对应包：标题形如「解压 xxx.zip」，与 paths 一一对应。
+    // 找不到时退回首个包，至少不会重提整批。
+    const wanted = String(params.title || '').replace(/^解压\s*/, '').trim();
+    let path = payload.paths.find(p => String(p).split('/').pop() === wanted);
+    if (!path) path = payload.paths[0];
+    const single = Object.assign({}, payload, { path, paths: undefined, autoRename: true });
+    delete single.paths;
+    return { endpoint: '/api/extract', payload: single, title: '解压 ' + String(path).split('/').pop() };
+  }
+  return { endpoint: params.endpoint, payload, title: params.title };
+}
+
 function retryPasswordJob(id) {
   const params = jobParams.get(id);
   if (!params) { toast('无法重试：该任务的参数已不在当前会话中'); return; }
-  const payload = params.payload;
   askPassword('重新输入该任务的密码', (pwd, encoding) => {
-    const taskPath = (payload && payload.path) || $('open-path').value.trim();
+    const { endpoint, payload: retryPayload, title } = retryTarget(params);
+    const taskPath = (retryPayload && retryPayload.path) || $('open-path').value.trim();
     setSessionPassword(pwd, encoding, taskPath);
-    startJob(params.endpoint, withPassword(payload, pwd, encoding), params.title);
+    startJob(endpoint, withPassword(retryPayload, pwd, encoding), title);
   }, passwordModeForEndpoint(params.endpoint), null);
 }
 
@@ -370,8 +394,10 @@ async function startJob(endpoint, payload, title) {
   try {
     const r = await api(endpoint, 'POST', Object.assign({}, payload, { title }));
     if (r.id) jobParams.set(r.id, { endpoint, payload, title });
+    // 批量提交返回 ids[]：逐个登记，失败重试时才能按 id 找回参数。
+    if (Array.isArray(r.ids)) for (const id of r.ids) jobParams.set(id, { endpoint, payload, title });
     startMonitor();  // 内部首次 refreshTasks，勿再重复轮询。
-    return r.id;
+    return r.id || (Array.isArray(r.ids) && r.ids[0]) || null;
   } catch (e) {
     if (e.needPassword) {
       clearSessionPassword();   // 缓存密码已失效，先清掉再弹框。
@@ -410,5 +436,14 @@ $('ar-auto-rename').addEventListener('change', (e) => {
   if (e.target.checked) $('ar-overwrite').checked = false;
 });
 
-$('btn-list').onclick = () => doList();
-$('codepage').onchange = () => { if ($('open-path').value.trim()) doList(); };
+$('btn-list').onclick = () => onExtractPrimary();
+$('codepage').onchange = () => {
+  const paths = extractSelection();
+  // 批量多选时改编码不能走单路径 /api/list；清空列表让用户重新批量解压即可。
+  if (paths.length >= 2) {
+    if (listing) { listing = null; renderListing(); }
+    if ($('list-card')) $('list-card').hidden = true;
+    return;
+  }
+  if ($('open-path').value.trim()) doList();
+};

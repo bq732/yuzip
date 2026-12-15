@@ -39,13 +39,14 @@
       <section class="card">
         <div class="card-head">
           <div class="head-main"><span class="step">1</span><h2>要解压的文件</h2></div>
-          <small id="path-hint">从文件管理器打开会自动填入</small>
+          <small id="path-hint">从文件管理器打开会自动填入；可多选一次批量解压</small>
         </div>
         <div class="path-row">
-          <input id="open-path" type="text" placeholder="压缩包路径" aria-label="压缩包路径">
+          <input id="open-path" type="text" placeholder="可多选：用逗号分隔压缩包" aria-label="要解压的文件路径，多个用逗号分隔">
           <button id="btn-pick" class="ghost" type="button" title="选择压缩包">浏览…</button>
           <button id="btn-list" class="primary" type="button">打开</button>
         </div>
+        <div class="chips" id="extract-chips"></div>
         <div class="open-actions">
           <label class="inline-field" for="codepage">文件名编码
             <select id="codepage" title="仅旧版 ZIP 文件名乱码时需要调整"></select>
@@ -159,10 +160,6 @@
         <div class="card-head">
           <div class="head-main"><h2>任务监测 <span class="hint" id="queue-info"></span></h2>
           <p class="conn-status" id="conn-status" role="status" aria-live="polite" hidden></p></div>
-          <!-- 操作按钮不能塞进 <small>，窄屏会隐藏 -->
-          <div class="head-actions">
-            <button id="btn-clear-tasks" class="ghost icon" type="button" title="清除已结束任务">清除已完成</button>
-          </div>
         </div>
         <div class="parallel-row">
           <label class="inline-field" for="parallel-limit">并行任务数
@@ -173,7 +170,8 @@
               <option>13</option><option>14</option><option>15</option><option>16</option>
             </select>
           </label>
-          <span class="hint">7z、xz 等自身多线程格式的同时运行上限，超出的排队等待；zip、tar.gz 与解压按 CPU 核数自动并行</span>
+          <button id="btn-clear-tasks" class="ghost icon" type="button" title="清除已结束任务">清除已完成</button>
+          <span class="hint" id="parallel-hint">超限排队，自动并行</span>
         </div>
         <p class="empty-note" id="tasks-empty">还没有任务。解压或压缩开始后，进度会显示在这里，可以随时停止。</p>
         <div id="task-list" class="task-list"></div>

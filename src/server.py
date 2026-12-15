@@ -34,20 +34,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler
 
-# 可选依赖，缺失时回退到内置的字节评分逻辑。
-try:
-    from charset_normalizer import from_bytes as charset_from_bytes
-except ImportError:
-    charset_from_bytes = None
-
-# AES 后端优先级：pycryptodome → libcrypto EVP → openssl CLI → 纯 Python。
-try:
-    from Crypto.Cipher import AES as _PyCryptoAES
-except ImportError:
-    _PyCryptoAES = None
-_AES_ECB_CACHE = {}       # key -> 可复用的 ECB cipher（无需每次重新做密钥扩展）
-_AES_ECB_CACHE_MAX = 16
-_CACHE_LOCK = threading.RLock()  # 保护下列共享缓存的读写与淘汰
+_CACHE_LOCK = threading.RLock()  # 保护共享缓存的读写与淘汰
 _EVP_AES = None           # libcrypto EVP 函数集（首次使用时初始化）
 _EVP_AES_FAILED = False   # 初始化失败后不再重试，避免每次解密都去 dlopen
 

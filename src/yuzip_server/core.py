@@ -215,4 +215,3 @@ def job_slot_kind(fn, params):
     if fmt == "zip":        # 自研 ZIP 写入器是单线程的
         return "light"
     return "heavy" if fmt in HEAVY_FMTS else "light"
-

@@ -34,11 +34,12 @@
 | **多线程** | `-mmt` 全流程多线程，可选 1/2/4/8/16 或自动 |
 | **后台任务** | 压缩/解压在子线程运行，前端轮询进度与日志，可随时取消并清半成品 |
 | **并行任务** | 任务页设同时运行数（1–16，默认 3），超出排队，设置自动保存 |
+| **批量解压** | 解压页一次提交多个压缩包；提交前统一校验密码（只弹一次）；分卷包仅允许单选 `.001` 头文件；同批次同名文件自动重命名并在状态提示中说明；超出并行上限的任务自动排队 |
 | **四页分离** | 顶部「解压/压缩/任务/密码库」四标签页；任务页同时监测多任务 |
 | **树状预览** | 树状目录可展开/折叠，勾选文件夹自动含其下文件并显示大小 |
 | **密码库** | 密码可增删改查、弹窗选用；按网关用户（`X-Trim-Userid`）隔离，落盘 `TRIM_PKGVAR/passwords.json`（0600） |
 | **按需密码** | 只有真的报密码错才弹框，未加密包不弹 |
-| **卸载可选** | 卸载时选「保留配置和数据」或「删除所有配置和数据」 |
+| **卸载可选** | 卸载时选「保留配置和数据」（密码库、并行任务数）或「删除所有配置和数据」 |
 | **安全** | 只接受 `/volN/...`，双侧 realpath 校验，成员路径逐段过滤，按 uid 走 `trim.file.checkUserACL`，失败即拒 |
 
 各版本的详细改动见 [CHANGELOG.md](CHANGELOG.md)；`manifest` 的 `change_log`（应用中心的更新信息）只写最近一个版本的更新内容，历史版本不再罗列。
@@ -62,7 +63,7 @@
 git clone https://github.com/wsy741963/yuzip && cd yuzip
 
 export FNPACK=/path/to/fnpack        # 或把 fnpack 放进 PATH
-export YUZIP_PY=/path/to/python3     # 需要能 import PIL
+export YUZIP_PY=/path/to/python3     # 用于裁剪内置 Python 运行时
 
 ./build.sh --deps-only   # 只下载/裁剪依赖：7-Zip、Web SDK、内置 Python（缓存到 workdir/deps）
 ./build.sh               # 生成 stage-x86 / stage-arm 并打包到 dist/
@@ -97,7 +98,7 @@ AES 内存解密、密码、GBK 与非 UTF-8 文件名还原、伪装 ZIP、真�
 
 ```bash
 YUZIP_DEV_NO_ACL=1 YUZIP_7Z=/path/to/7zz python3 tools/tests-regress.py
-# 可用 YUZIP_TMP 换测试目录；期望输出：211 pass, 0 fail（既无 libzstd 也无 zstd 命令时跳过 3 项）
+# 可用 YUZIP_TMP 换测试目录；期望输出：214 pass, 0 fail（既无 libzstd 也无 zstd 命令时跳过 3 项）
 ```
 
 解压体积上限默认 64 GiB，超限会弹窗询问是否继续；用户确认后仅绕过体积上限，压缩比异常与不安全路径仍会拦截。
@@ -148,7 +149,8 @@ wizard/uninstall      卸载数据处理选择
 
 - **部分格式只能解压不能创建**：RAR、RAR5、ARJ、LZH、ISO、CAB、WIM、RPM、DEB、MSI、CHM 等是
   7-Zip 只读格式（无开源编码器）；界面标注「仅解压」，选错会明确报错，不会静默降级。
-  ZST / tar.zst 例外：7-Zip 本身不支持创建，但会调用系统 `zstd` 命令完成压缩（设备上没有该命令时明确提示）。
+  ZST / tar.zst 例外：7-Zip 本身不支持创建，压缩优先通过 ctypes 调用系统 libzstd 完成；
+  仅当系统既无 libzstd 动态库也无 `zstd` 命令时才明确提示并跳过。
 - **压缩端编码仅 ZIP 实际生效**：7z / RAR 等由 7-Zip 自身逻辑处理（Linux 版 `7zz` 不支持 `-mcp`）；
   ZIP 加密（不论密码编码）一律走自研 WinZip AES-256 写入器，故**加密 ZIP 不支持分卷**，
   超过 4 GB / 65535 项或密码含所选编码无法表示的字符时会明确报错；

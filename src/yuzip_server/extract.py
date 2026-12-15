@@ -133,6 +133,15 @@ def do_list(job, params):
     lowered = (out or "").lower()
     if aes_entries is None and ("enter password" in lowered or "wrong password" in lowered):
         raise PasswordRequired("该压缩包已加密（含文件名），需要密码才能列出内容")
+    # 非 UTF-8 密码的 AES ZIP：7z 用 UTF-8 解释 -p 会误报密码错，但此时
+    # aes_entries 已由 zipfile 无密码列出。用自研派生实测 verifier 来定夺，
+    # 别冤枉正确密码，也别放过错密码（批量预检要靠它标 wrongPassword）。
+    if (aes_entries is not None and lpassword and pwd_encoding
+            and pwd_encoding.lower() not in ("utf-8", "utf8", "auto")):
+        verdict = verify_aes_zip_password(job, path, lpassword, pwd_encoding)
+        if verdict is False:
+            raise PasswordRequired("密码错误（按 %s 编码派生），请确认密码和编码" % pwd_encoding)
+        # verdict is None（非 AES / 无法判定）维持原状，不误伤普通包。
     if aes_entries is not None:
         parsed = aes_entries
     else:
@@ -179,6 +188,87 @@ def do_list(job, params):
         "fromSuffix": from_suffix,
         "notice": ("文件头未能识别格式，已按扩展名尝试作为 %s 打开；若打开失败请确认文件格式。" % detect_with_fallback(path)[0]) if from_suffix else "",
         "timings": _tm_ms,
+    }
+
+def precheck_batch(paths, password="", password_encoding="", uid=None, codepage=""):
+    """批量解压提交前的一次性预检。
+
+    逐个包调用与 /api/list 相同的 do_list 逻辑，判断是否需要密码 / 密码是否
+    错误、是否为 .001/.002 这类分卷包；前端据此只弹一次提示窗，或对分卷多选
+    直接拦截。返回 JSON 可序列化结构：
+      needPassword  —— 整体是否需要补/改密码（任一包缺或错即 True）
+      wrongPassword —— 传了密码仍判定需要密码的包路径列表
+      splitVolumes  —— 分卷包路径列表（多选里的分卷）
+      results       —— 每个包一条 {path, needPassword, wrongPassword, isSplit, error, message}
+    """
+    if not isinstance(paths, list) or not paths:
+        raise ValueError("paths 必须是非空数组")
+    sent_password = bool(password)
+
+    def _precheck_one(path):
+        # 单包预检：分卷判定 + 调用与 /api/list 相同的 do_list 逻辑。
+        # 结果按路径索引回填，parallel 化不改变返回顺序。
+        is_split = False
+        split_error = ""
+        try:
+            if isinstance(path, str) and re.search(r"\.\d{3}$", path):
+                parts = split_volume_parts(path)
+                is_split = bool(parts) and len(parts) > 1
+        except ValueError as exc:
+            split_error = str(exc)
+            is_split = True
+        except Exception:
+            is_split = False
+
+        need_pwd = False
+        wrong_pwd = False
+        message = ""
+        error_text = split_error
+        job = {"id": "-", "kind": "list", "progress": 0, "log": [],
+               "proc": None, "procs": [], "cancelled": False}
+        try:
+            params = {"path": path, "password": password, "uid": uid,
+                      "codepage": codepage, "passwordEncoding": password_encoding}
+            do_list(job, params)
+        except PasswordRequired as exc:
+            need_pwd = True
+            message = str(exc)
+            if sent_password:
+                wrong_pwd = True
+        except Exception as exc:
+            # probe/do_list 的普通错误（格式不认、无权限、文件不存在等）逐条回传，
+            # 不阻断其他包的预检；不要泄漏异常类型以外的内部细节。
+            error_text = error_text or str(exc)
+        finally:
+            # 预检不经过 worker()，SFX 临时切片在这里清理。
+            for tmp in job.pop("tempfiles", []):
+                _unlink_quiet(tmp)
+        return {
+            "path": path,
+            "needPassword": need_pwd,
+            "wrongPassword": wrong_pwd,
+            "isSplit": is_split,
+            "error": error_text,
+            "message": message,
+        }
+
+    # 多包并行预检：每个包独立 do_list，彼此无共享可变状态；
+    # 上限 8 并发，避免一次选中几十个包起过多 7z 进程。
+    if len(paths) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(paths))) as pool:
+            results = list(pool.map(_precheck_one, paths))
+    else:
+        results = [_precheck_one(paths[0])]
+
+    wrong_password = [r["path"] for r in results if r["wrongPassword"]]
+    split_volumes = [r["path"] for r in results if r["isSplit"]]
+    any_password = any(r["needPassword"] for r in results)
+    return {
+        "ok": True,
+        "needPassword": any_password,
+        "wrongPassword": wrong_password,
+        "splitVolumes": split_volumes,
+        "results": results,
     }
 
 class ExtractLimitExceeded(RuntimeError):
@@ -495,19 +585,10 @@ def _load_evp_aes():
     return None
 
 def _aes_ecb_encrypt(key, data):
-    """AES-ECB 加密（长度须为 16 的倍数）；pycryptodome → EVP → openssl → 纯 Python 逐级降级。"""
+    """AES-ECB 加密（长度须为 16 的倍数）；EVP → openssl → 纯 Python 逐级降级。"""
     bits = len(key) * 8
     if bits not in (128, 192, 256):
         raise ValueError("不支持的 AES 密钥长度 %d 字节" % len(key))
-    if _PyCryptoAES is not None:
-        with _CACHE_LOCK:
-            cipher = _AES_ECB_CACHE.get(key)
-            if cipher is None:
-                cipher = _PyCryptoAES.new(key, _PyCryptoAES.MODE_ECB)
-                if len(_AES_ECB_CACHE) >= _AES_ECB_CACHE_MAX:
-                    _AES_ECB_CACHE.clear()
-                _AES_ECB_CACHE[key] = cipher
-        return cipher.encrypt(data)
     evp = _load_evp_aes()
     if evp is not None:
         try:
@@ -572,6 +653,49 @@ def _parse_aes_extra(extra):
                 return None
             return struct.unpack_from("<H", d, 0)[0], d[4], struct.unpack_from("<H", d, 5)[0]
         i += 4 + sz
+    return None
+
+def verify_aes_zip_password(job, path, password, encoding):
+    """用自研 PBKDF2+verifier 校验 AES ZIP 密码。
+
+    返回 True=正确 / False=错误 / None=无法判定（非 AES 或解析失败）。
+    7-Zip 把 -p 密码固定按 UTF-8 解释，非 UTF-8 编码的密码即使正确也会误报
+    "wrong password"，不能拿它的退出码判错；这里与 extract_zip_aes 同款派生，
+    实测第一个 AES 成员的 2 字节 verifier，既避免冤枉正确密码，也让批量预检
+    能抓到真正的错密码。
+    """
+    try:
+        pwbytes = password.encode(encoding)
+    except (UnicodeEncodeError, LookupError):
+        return False
+    try:
+        with zip_open_stream(path) as (zf, f):
+            for zi in zf.infolist():
+                if zi.is_dir() or not (zi.flag_bits & 1) or zi.compress_type != 99:
+                    continue
+                f.seek(zi.header_offset)
+                hdr = f.read(30)
+                if len(hdr) < 30 or hdr[:4] != b"PK\x03\x04":
+                    continue
+                nl, el = struct.unpack_from("<HH", hdr, 26)
+                f.seek(zi.header_offset + 30 + nl)
+                extra = f.read(el)
+                aes = _parse_aes_extra(extra)
+                if aes is None:
+                    continue
+                _vendor, strength, _actual = aes
+                if strength not in (1, 2, 3):
+                    continue
+                keylen = 8 * (strength + 1)
+                salt_len = 4 * (strength + 1)
+                salt = f.read(salt_len)
+                verifier = f.read(2)
+                if len(salt) < salt_len or len(verifier) < 2:
+                    continue
+                derived = hashlib.pbkdf2_hmac("sha1", pwbytes, salt, 1000, 2 * keylen + 2)
+                return hmac.compare_digest(derived[2 * keylen:], verifier)
+    except Exception:
+        return None
     return None
 
 def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite=True,
@@ -1269,15 +1393,43 @@ def _unique_folder(path):
     与 unique_target 不同：这里只给最后一段加序号，不按扩展名插位置，
     因为目标是文件夹（名字里的点不是扩展名）。
     """
-    if not os.path.exists(path):
-        return path
     parent, name = os.path.split(path)
     number = 1
     while True:
         candidate = os.path.join(parent, "%s_%d" % (name, number))
-        if not os.path.exists(candidate):
+        if _claim_extract_name(candidate, _ACTIVE_JOB[0]):
             return candidate
         number += 1
+
+
+def _unique_folder_from(number, path):
+    """从指定序号起认领 X_N（并发安全），用于原目录已存在时的整套换名。"""
+    parent, name = os.path.split(path)
+    while True:
+        candidate = os.path.join(parent, "%s_%d" % (name, number))
+        if _claim_extract_name(candidate, _ACTIVE_JOB[0]):
+            return candidate
+        number += 1
+
+
+_ACTIVE_JOB = [None]  # 由 _smart_layout 临时挂载，供 _unique_folder 认领时记录 claim
+
+def _claim_extract_name(path, job, reuse=False):
+    """在锁内认领输出目录名：被别的任务占用或（非复用时）已存在则失败。
+
+    认领记录挂到 job["_claim"]，do_extract 结束时统一释放；进程内所有任务
+    共用 archive 的 _CLAIMED_OUTPUTS 与 OUTPUT_NAME_LOCK，保证 check-then-act 原子。
+    """
+    key = os.path.realpath(path)
+    with OUTPUT_NAME_LOCK:
+        if key in _CLAIMED_OUTPUTS:
+            return False
+        if os.path.exists(path):
+            return False
+        _CLAIMED_OUTPUTS.add(key)
+        if job is not None and not job.get("_claim"):
+            job["_claim"] = key
+        return True
 
 
 def _entry_is_folder(entry):
@@ -1319,6 +1471,7 @@ def _occupied_target_plan(target):
     """目标名被文件占着时：找已存在的 X_N 文件夹复用，否则用 X_1 暂存落位。
 
     返回 (目录, 是否需要暂存)：暂存=True 时目标目录还不存在，不能直接往里写。
+    复用已存在目录时不认领；需要新建 X_N 时原子认领，避免并发任务撞名。
     """
     parent, name = os.path.split(target)
     number = 1
@@ -1327,7 +1480,8 @@ def _occupied_target_plan(target):
         if os.path.isdir(candidate):
             return candidate, False
         if not os.path.exists(candidate):
-            return candidate, True
+            if _claim_extract_name(candidate, _ACTIVE_JOB[0]):
+                return candidate, True
         number += 1
 
 
@@ -1340,6 +1494,7 @@ def _smart_layout(path, params, container, entries):
     """
     stem = _archive_stem(path)
     auto_rename = bool(params.get("autoRename"))
+    job = _ACTIVE_JOB[0]
     root, single = _top_folders(entries)
     # 原始字节名无法可靠地在磁盘上比对存在性，退回包名文件夹更稳妥。
     single = single and not has_raw_bytes(root)
@@ -1349,7 +1504,8 @@ def _smart_layout(path, params, container, entries):
         target = os.path.join(container, root)
         if os.path.isdir(target):
             if auto_rename:
-                final = _unique_folder(target)
+                # 目标已存在且要整套换名：从 X_1 起认领一个没人用的名字。
+                final = _unique_folder_from(1, target)
                 note = "目标文件夹已存在，整套内容已另存为「%s」" % os.path.basename(final)
                 staging = True
                 write_dir = ""
@@ -1366,12 +1522,16 @@ def _smart_layout(path, params, container, entries):
     else:
         final = os.path.join(container, stem)
         if os.path.isdir(final) and auto_rename:
-            final = _unique_folder(final)
+            final = _unique_folder_from(1, final)
             note = "目标文件夹已存在，整套内容已另存为「%s」" % os.path.basename(final)
         elif os.path.exists(final) and not os.path.isdir(final):
             final, _ = _occupied_target_plan(final)
             note = "目标位置被同名文件占用，整套内容已另存为「%s」" % os.path.basename(final)
         write_dir = final
+    # 未走任何认领分支（原目录可直接写）时也要占住最终名，防止并发任务同时写入。
+    if not (job is not None and job.get("_claim")):
+        if os.path.isdir(final):
+            _claim_extract_name(final, job)
     return {
         "container": container,
         "root": root if single else stem,
@@ -1441,6 +1601,7 @@ def _smart_finish(layout, job=None):
 
 def do_extract(job, params):
     """解压入口：失败时按登记的快照清走本次新增的残留文件。"""
+    _ACTIVE_JOB[0] = job
     try:
         result = _do_extract_impl(job, params)
     except (PasswordRequired, SizeConfirmRequired):
@@ -1450,6 +1611,11 @@ def do_extract(job, params):
     except BaseException:
         _run_partial_cleanup(job)
         raise
+    finally:
+        _ACTIVE_JOB[0] = None
+        # 目录认领名在布局阶段占用；结束即释放（此时目录已落盘，后续靠
+        # os.path.exists 保护）。worker 的 finally 也会释放，二者幂等。
+        _release_claim(job.pop("_claim", None))
     # 智能布局的说明（如「整套另存为 X_1」）并入结果说明。
     note = job.pop("_smart_note", "")
     if note:
@@ -1721,4 +1887,3 @@ def _drop_partial(out, created=None):
         if name in created:
             continue
         _unlink_quiet(os.path.join(directory, name))
-

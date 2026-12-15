@@ -5,7 +5,7 @@
 覆盖：
 - 卸载前脚本把 keep/delete 选择写到所有候选目录（单点丢失修复）
 - 回调在向导变量缺失时能从残留标记读到 delete
-- delete 清理 TRIM_PKGTMP 与 APPDEST 回退密码库
+- delete 清理 TRIM_PKGTMP 与 APPDEST 回退密码库、并行设置
 - is_app_dir 对目录名/父目录忽略大小写，且不会误删非应用目录
 - keep 保留密码库；运行态 socket/PID（含自定义 SOCKET_PATH）一律清理
 """
@@ -142,7 +142,7 @@ def test_appdest_fallback_vault_cleaned():
         assert not os.path.exists(dest + "/passwords.json"), \
             "PKGVAR 未注入时回落到 APPDEST 的密码库必须清理"
         assert not os.path.exists(dest + "/parallel.json"), "并行设置必须清理"
-        return "APPDEST 回退文件清理"
+        return "APPDEST 回退文件清理（含并行设置）"
 
 
 check("appdest fallback vault cleaned", test_appdest_fallback_vault_cleaned)
