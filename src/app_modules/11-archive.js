@@ -89,17 +89,11 @@ async function onBatchExtract() {
   if (batchExtracting) return;
   const paths = extractSelection();
   if (!paths.length) { toast('请先选择要批量解压的压缩包'); return; }
-  // 分卷包拦截：多选里只要出现分卷一律拒绝；单选也必须是头文件（.001）。
+  // 分卷包拦截：批量里只要出现分卷一律拒绝；单选头文件走普通解压流程。
   const splits = paths.filter(looksLikeSplitVolume);
   if (splits.length) {
-    if (paths.length > 1) {
-      showAlert('无法批量解压', '检测到分卷包（' + splitNameHint(paths) + '）。分卷包不支持多选，请只选择单个 .001 头文件单独解压。');
-      return;
-    }
-    if (!/\.001$/i.test(paths[0])) {
-      showAlert('无法批量解压', '分卷包请只选择 .001 头文件（当前选择：' + paths[0].split('/').pop() + '）。');
-      return;
-    }
+    showAlert('无法批量解压', '检测到分卷包（' + splitNameHint(paths) + '）。分卷包不支持多选，请只选择单个 .001 头文件单独解压。');
+    return;
   }
   batchExtracting = true; syncExtractMode();
   try {

@@ -1387,7 +1387,7 @@ def _archive_stem(path):
     return stem or "extracted"
 
 
-def _unique_folder(path):
+def _unique_folder(path, job):
     """同名时生成 X_N。
 
     与 unique_target 不同：这里只给最后一段加序号，不按扩展名插位置，
@@ -1397,22 +1397,20 @@ def _unique_folder(path):
     number = 1
     while True:
         candidate = os.path.join(parent, "%s_%d" % (name, number))
-        if _claim_extract_name(candidate, _ACTIVE_JOB[0]):
+        if _claim_extract_name(candidate, job):
             return candidate
         number += 1
 
 
-def _unique_folder_from(number, path):
+def _unique_folder_from(number, path, job):
     """从指定序号起认领 X_N（并发安全），用于原目录已存在时的整套换名。"""
     parent, name = os.path.split(path)
     while True:
         candidate = os.path.join(parent, "%s_%d" % (name, number))
-        if _claim_extract_name(candidate, _ACTIVE_JOB[0]):
+        if _claim_extract_name(candidate, job):
             return candidate
         number += 1
 
-
-_ACTIVE_JOB = [None]  # 由 _smart_layout 临时挂载，供 _unique_folder 认领时记录 claim
 
 def _claim_extract_name(path, job, reuse=False):
     """在锁内认领输出目录名：被别的任务占用或（非复用时）已存在则失败。
@@ -1467,7 +1465,7 @@ def _top_folders(entries):
     return name, True
 
 
-def _occupied_target_plan(target):
+def _occupied_target_plan(target, job):
     """目标名被文件占着时：找已存在的 X_N 文件夹复用，否则用 X_1 暂存落位。
 
     返回 (目录, 是否需要暂存)：暂存=True 时目标目录还不存在，不能直接往里写。
@@ -1480,12 +1478,12 @@ def _occupied_target_plan(target):
         if os.path.isdir(candidate):
             return candidate, False
         if not os.path.exists(candidate):
-            if _claim_extract_name(candidate, _ACTIVE_JOB[0]):
+            if _claim_extract_name(candidate, job):
                 return candidate, True
         number += 1
 
 
-def _smart_layout(path, params, container, entries):
+def _smart_layout(path, params, container, entries, job):
     """算解压布局：写入目录、最终结果目录、是否需要暂存后整文件夹改名。
 
     单顶层文件夹：直接用归档里的文件夹名，不套包名。
@@ -1494,7 +1492,6 @@ def _smart_layout(path, params, container, entries):
     """
     stem = _archive_stem(path)
     auto_rename = bool(params.get("autoRename"))
-    job = _ACTIVE_JOB[0]
     root, single = _top_folders(entries)
     # 原始字节名无法可靠地在磁盘上比对存在性，退回包名文件夹更稳妥。
     single = single and not has_raw_bytes(root)
@@ -1505,7 +1502,7 @@ def _smart_layout(path, params, container, entries):
         if os.path.isdir(target):
             if auto_rename:
                 # 目标已存在且要整套换名：从 X_1 起认领一个没人用的名字。
-                final = _unique_folder_from(1, target)
+                final = _unique_folder_from(1, target, job)
                 note = "目标文件夹已存在，整套内容已另存为「%s」" % os.path.basename(final)
                 staging = True
                 write_dir = ""
@@ -1513,7 +1510,7 @@ def _smart_layout(path, params, container, entries):
                 final = target
                 write_dir = container
         elif os.path.exists(target):
-            final, staging = _occupied_target_plan(target)
+            final, staging = _occupied_target_plan(target, job)
             note = "目标位置被同名文件占用，整套内容已另存为「%s」" % os.path.basename(final)
             write_dir = "" if staging else final
         else:
@@ -1522,10 +1519,10 @@ def _smart_layout(path, params, container, entries):
     else:
         final = os.path.join(container, stem)
         if os.path.isdir(final) and auto_rename:
-            final = _unique_folder_from(1, final)
+            final = _unique_folder_from(1, final, job)
             note = "目标文件夹已存在，整套内容已另存为「%s」" % os.path.basename(final)
         elif os.path.exists(final) and not os.path.isdir(final):
-            final, _ = _occupied_target_plan(final)
+            final, _ = _occupied_target_plan(final, job)
             note = "目标位置被同名文件占用，整套内容已另存为「%s」" % os.path.basename(final)
         write_dir = final
     # 未走任何认领分支（原目录可直接写）时也要占住最终名，防止并发任务同时写入。
@@ -1601,7 +1598,6 @@ def _smart_finish(layout, job=None):
 
 def do_extract(job, params):
     """解压入口：失败时按登记的快照清走本次新增的残留文件。"""
-    _ACTIVE_JOB[0] = job
     try:
         result = _do_extract_impl(job, params)
     except (PasswordRequired, SizeConfirmRequired):
@@ -1612,7 +1608,6 @@ def do_extract(job, params):
         _run_partial_cleanup(job)
         raise
     finally:
-        _ACTIVE_JOB[0] = None
         # 目录认领名在布局阶段占用；结束即释放（此时目录已落盘，后续靠
         # os.path.exists 保护）。worker 的 finally 也会释放，二者幂等。
         _release_claim(job.pop("_claim", None))
@@ -1658,7 +1653,7 @@ def _do_extract_impl(job, params):
         _job_update(job, stage="正在检查压缩包")
         _premerge_size_check(path, job, password=params.get("password") or "")
     layout_entries, zpath = _smart_entries(path, params, job)
-    layout = _smart_layout(path, params, container, layout_entries)
+    layout = _smart_layout(path, params, container, layout_entries, job)
     final_dest = layout["final"]
     if layout.get("note"):
         # 说明先记在任务上：暂存/整文件夹改名只在部分分支发生，
