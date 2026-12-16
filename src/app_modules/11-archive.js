@@ -2,8 +2,8 @@
 const DEBUG_KEEP_LIST = new URLSearchParams(location.search).has('debug');
 let extracting = false;
 let archiving = false;
-$('btn-extract').onclick = async () => {
-  
+async function startExtractNow(automatic = false) {
+  // 批量模式不走单包解压；自动开始只在已选恰好一个包时有意义
   if (extractSelection().length >= 2) return onBatchExtract();
   if (extracting) return;
   const path = currentExtractPath();
@@ -15,6 +15,8 @@ $('btn-extract').onclick = async () => {
       const probe = await api('/api/probe', 'POST', { path });
       // 后缀兜底仅表尝试，读不出会明确失败
       if (probe && probe.notice) toast(probe.notice);
+      if (automatic && (probe.fromSuffix || path !== $('open-path').value.trim()
+          || listing?.path !== path || listing.fromSuffix || !cfg?.settings?.autoStartFromOpen)) return;
     } catch (e) {
       showAlert('无法解压', e.message + '。已中止操作。');
       return;
@@ -38,7 +40,8 @@ $('btn-extract').onclick = async () => {
     $('btn-extract').disabled = !listing || !listing.entries || !listing.entries.length;
     syncExtractMode();
   }
-};
+}
+$('btn-extract').onclick = () => startExtractNow();
 
 // 浏览选入的包只留在 chip 里（显示文件名），输入框只放手输的路径
 let extractPicked = [];

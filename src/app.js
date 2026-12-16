@@ -103,7 +103,8 @@ function showTab(name) {
   }
   const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   if (changed) window.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
-  if (name === 'vault') loadVault();
+  if (name === 'settings') loadVault();
+  else if (changed) maskVaultPasswords();
   if (name === 'tasks') startMonitor();
   else if (!monitorRunning) stopStatus();   
 }
@@ -402,11 +403,14 @@ function loadVault() {
   });
   return vaultPromise;
 }
+function maskVaultPasswords() {
+  for (const pw of document.querySelectorAll('#vault-list .vault-pw')) pw.textContent = '••••••';
+}
 function renderVault() {
   const box = $('vault-list');
   box.innerHTML = '';
   if (!vault.length) {
-    box.innerHTML = '<p class="muted empty">还没有保存的密码。请在上方添加常用密码；加密包需要密码时也可在弹窗中直接选用。</p>';
+    box.innerHTML = '<p class="muted empty">还没有保存的密码。保存后可在密码弹窗中选用。</p>';
     return;
   }
   for (const v of vault) {
@@ -464,7 +468,12 @@ function openVaultEdit(v) {
   $('vault-edit-label').value = v.label || '';
   openModal('vault-edit-modal', '#vault-edit-pass');
 }
-function closeVaultEdit() { closeModal('vault-edit-modal'); editingVaultId = null; }
+function closeVaultEdit() {
+  closeModal('vault-edit-modal');
+  editingVaultId = null;
+  $('vault-edit-pass').value = '';
+  $('vault-edit-label').value = '';
+}
 $('vault-edit-cancel').onclick = closeVaultEdit;
 $('vault-edit-save').onclick = async () => {
   const password = $('vault-edit-pass').value;
@@ -545,15 +554,15 @@ async function loadConfig() {
 
 function initFromUrl() {
   const p = new URLSearchParams(location.search).get('path');
-  if (p) {
-    // 同样只进 chip，输入框留空，避免把长路径摊在界面上
-    addExtractPicked([p]);
-    showTab('extract');
-    invalidateListing();   
-    $('path-hint').dataset.source = 'file-manager';  
-    syncExtractMode();
-    doList();
-  }
+  if (!p) return;
+  // 只进 chip，输入框留空，避免把长路径摊在界面上
+  addExtractPicked([p]);
+  showTab('extract');
+  invalidateListing();   // 同步已选文件 chip 与入口按钮
+  $('path-hint').dataset.source = 'file-manager';  // 文件管理器来源标记（invalidate 之后）
+  syncExtractMode();
+  if (cfg && cfg.settings && cfg.settings.autoStartFromOpen) setAutoStartPending(p);
+  doList();
 }
 
 
@@ -638,9 +647,137 @@ function settleConfirm(which) {
 $('size-confirm-ok').onclick = () => settleConfirm('onOk');
 $('size-confirm-cancel').onclick = () => settleConfirm('onCancel');
 
+// —— 职责：可选功能设置、自动开始解压提示、后台任务回连 ——
+let autoStartPendingPath = null;
+
+function setAutoStartPending(path) {
+  autoStartPendingPath = String(path || '').trim() || null;
+}
+function clearAutoStartPending() {
+  autoStartPendingPath = null;
+}
+function consumeAutoStartAfterList(path, result) {
+  const wanted = autoStartPendingPath;
+  if (!wanted || wanted !== String(path || '').trim()) return;
+  autoStartPendingPath = null;
+  // 仅凭扩展名尝试打开时只预览，消费掉标记，避免重新列目录时误启动。
+  if (result.fromSuffix || !result.entries.length || !cfg?.settings?.autoStartFromOpen) return;
+  if (listing === result && $('open-path').value.trim() === wanted) startExtractNow(true);
+}
+
+const SETTING_DEFAULTS = {
+  autoPassword: false,
+  autoStartFromOpen: false,
+  recursiveExtract: false,
+  detectHiddenArchives: false,
+  recursiveDepth: 3,
+  recursiveLimit: 200,
+  cleanupNested: false,
+  keepHiddenCarriers: false,
+  deleteOriginal: false,
+};
+function currentSettings() {
+  return Object.assign({}, SETTING_DEFAULTS, (cfg && cfg.settings) || {});
+}
+function syncFeatureOptionState() {
+  const recursive = $('set-recursive') && $('set-recursive').checked;
+  for (const id of ['set-hidden-archives', 'set-recursive-depth', 'set-recursive-limit', 'set-cleanup-nested']) {
+    const el = $(id);
+    if (el) setMuted(el, !recursive, recursive ? '' : '开启「自动递归解压内层压缩包」后可调');
+  }
+  const showCarriers = recursive && $('set-hidden-archives').checked;
+  $('hidden-carrier-options').hidden = !showCarriers;
+  const cleanup = $('set-cleanup-nested').checked;
+  setMuted($('set-keep-carriers'), !showCarriers || !cleanup, cleanup ? '' : '开启「成功后清理中间压缩包」后可调');
+}
+function renderSettingsForm() {
+  const s = currentSettings();
+  const setChecked = (id, value) => { const el = $(id); if (el) el.checked = !!value; };
+  setChecked('set-auto-password', s.autoPassword);
+  setChecked('set-auto-start', s.autoStartFromOpen);
+  setChecked('set-recursive', s.recursiveExtract);
+  setChecked('set-hidden-archives', s.detectHiddenArchives);
+  setChecked('set-cleanup-nested', s.cleanupNested);
+  setChecked('set-keep-carriers', s.keepHiddenCarriers);
+  setChecked('set-delete-original', s.deleteOriginal);
+  const limit = $('set-recursive-limit');
+  if (limit) limit.value = limit.defaultValue = s.recursiveLimit;
+  const depth = $('set-recursive-depth');
+  if (depth) {
+    const val = String(Math.max(1, Math.min(8, Number(s.recursiveDepth) || 3)));
+    if ([...depth.options].some(o => o.value === val)) depth.value = val;
+  }
+  syncFeatureOptionState();
+}
+function collectSettingsPatch() {
+  return {
+    autoPassword: !!($('set-auto-password') && $('set-auto-password').checked),
+    autoStartFromOpen: !!($('set-auto-start') && $('set-auto-start').checked),
+    recursiveExtract: !!($('set-recursive') && $('set-recursive').checked),
+    detectHiddenArchives: $('set-hidden-archives').checked,
+    recursiveDepth: Number($('set-recursive-depth') && $('set-recursive-depth').value) || 3,
+    recursiveLimit: $('set-recursive-limit').valueAsNumber,
+    cleanupNested: !!($('set-cleanup-nested') && $('set-cleanup-nested').checked),
+    keepHiddenCarriers: $('set-keep-carriers').checked,
+    deleteOriginal: !!($('set-delete-original') && $('set-delete-original').checked),
+  };
+}
+// 串行保存，避免连续快速修改时请求乱序覆盖最终状态。
+let settingsSaveChain = Promise.resolve();
+let latestSettingsPatch;
+async function saveFeatureSettings(patch) {
+  try {
+    const r = await api('/api/settings', 'POST', patch);
+    cfg = cfg || {};
+    if (r && r.settings) cfg.settings = r.settings;
+    else cfg.settings = patch;
+  } catch (e) {
+    if (latestSettingsPatch === patch) {
+      renderSettingsForm();
+      toast('保存设置失败: ' + e.message);
+    }
+  }
+}
+function onSettingsChanged() {
+  syncFeatureOptionState();
+  const limit = $('set-recursive-limit');
+  if (!limit.validity.valid) {
+    limit.value = limit.defaultValue;
+    toast('内层压缩包数量需为 ' + limit.min + ' 到 ' + limit.max + ' 之间的整数，已恢复原值');
+    return;
+  }
+  // 在事件发生时读取表单，避免等待上一次请求时把尚未输完的数字一并提交。
+  const patch = collectSettingsPatch();
+  latestSettingsPatch = patch;
+  limit.defaultValue = limit.value;
+  settingsSaveChain = settingsSaveChain.then(() => saveFeatureSettings(patch));
+}
+
+async function resumeBackgroundJobs() {
+  // 重新打开页面时接回后台仍在运行的任务：显示角标、恢复进度轮询。
+  try {
+    const jobs = await refreshTasks();
+    const active = (jobs || []).filter(j => !j.done);
+    if (!active.length) return;
+    startMonitor();
+    const openedPath = $('open-path') ? $('open-path').value.trim() : '';
+    if (!openedPath) showTab('tasks');
+    toast('已连接后台任务：' + active.length + ' 个运行中');
+  } catch (e) { /* 连接不上时由任务页现有提示处理 */ }
+}
+
+// 设置项改动即自动保存，无需手动点保存；新任务开始时读取最新设置。
+for (const el of document.querySelectorAll('#panel-settings .settings-list input, #panel-settings .settings-list select')) {
+  el.addEventListener('change', onSettingsChanged);
+  if (el.type === 'number') {
+    el.addEventListener('keydown', e => { if (e.key === 'Enter') el.blur(); });
+  }
+}
+
 // —— 职责：列目录与日志/大小格式化 ——
 function invalidateListing() {
-  
+  // 手动改路径视为脱离文件管理器来源，清掉来源标记让提示回到通用文案
+  if (typeof clearAutoStartPending === 'function') clearAutoStartPending();
   const hint = $('path-hint');
   if (hint && hint.dataset.source) delete hint.dataset.source;
   
@@ -678,19 +815,27 @@ async function doList(password, passwordEncoding) {
     renderListing();
     // 后缀兜底需告知用户，避免误认为已确认
     if (listing.notice) toast(listing.notice);
-    
-    if (usePwd) setSessionPassword(usePwd, useEnc, path);
+    // 自动匹配成功则以它为准；否则绑定本次输入的密码
+    if (listing.autoPassword && listing.autoPassword.used) {
+      clearSessionPassword();
+      toast('已自动匹配密码（来源：' + listing.autoPassword.source + '）');
+    } else if (usePwd) {
+      setSessionPassword(usePwd, useEnc, path);
+    }
+    // 从文件管理器打开且开启自动开始解压：列出内容后直接开始
+    consumeAutoStartAfterList(path, result);
   } catch (e) {
     if (seq !== listSeq || currentExtractPath() !== path) return;
     if (e.needPassword) {
       // 先清失效缓存再弹框，避免输错后无法重输
       clearSessionPassword();
       askPassword(e.message, (pwd, encoding) => {
-        doList(pwd, encoding);
-      });
+        if (seq === listSeq && $('open-path').value.trim() === path) doList(pwd, encoding);
+      }, 'extract', clearAutoStartPending);
       return;
     }
-    
+    // 密码错误则清掉本包缓存
+    clearAutoStartPending();
     if (e.message && (e.message.indexOf('密码错误') >= 0 || e.message.indexOf('wrong password') >= 0)) {
       clearSessionPassword();
     }
@@ -866,6 +1011,17 @@ function setNodeChecked(node, checked) {
   const paths = treePaths(node, []);
   const set = new Set(listing.selected);
   for (const p of paths) checked ? set.add(p) : set.delete(p);
+  // 7-Zip 收到目录名会展开整棵子树。只有所有子项都选中时才提交目录名。
+  const parents = [];
+  let current = treeRoot;
+  for (const part of node.path.split('/')) {
+    if (current !== treeRoot) parents.push(current);
+    current = current.children.get(part);
+  }
+  for (const parent of parents.reverse()) {
+    if (checked && [...parent.children.values()].every(c => set.has(c.path))) set.add(parent.path);
+    else set.delete(parent.path);
+  }
   listing.selected = [...set];
   // 只更新受影响节点，避免大包每次点击全树重建
   refreshTreeChecks();
@@ -1167,8 +1323,30 @@ function rememberJob(id) {
   if (seenJobs.size > SEEN_JOBS_MAX) seenJobs.delete(seenJobs.values().next().value);
 }
 const seenJobs = new Set();
-let jobsInFlight = false;     
-let monitorTimer = null;      
+// 内层包密码提示去重：同一 promptId 只弹一次；用户取消=跳过该内层包
+const promptedJobPrompts = new Set();
+function handleActiveJobPrompt(j) {
+  const prompt = j.passwordPrompt;
+  if (!prompt || !prompt.id || promptedJobPrompts.has(prompt.id)) return;
+  promptedJobPrompts.add(prompt.id);
+  if (promptedJobPrompts.size > 200) promptedJobPrompts.delete(promptedJobPrompts.values().next().value);
+  askPassword(prompt.message || ('内层压缩包「' + (prompt.name || '') + '」需要密码'), (pwd, encoding) => {
+    api('/api/job-password', 'POST', {
+      id: j.id, promptId: prompt.id, password: pwd, passwordEncoding: encoding || ''
+    }).catch(e => {
+      promptedJobPrompts.delete(prompt.id);
+      toast('提交内层包密码失败: ' + e.message);
+    });
+  }, 'extract', () => {
+    api('/api/job-password', 'POST', { id: j.id, promptId: prompt.id, action: 'skip' })
+      .catch(e => {
+        promptedJobPrompts.delete(prompt.id);
+        toast('跳过内层包失败: ' + e.message);
+      });
+  });
+}
+let jobsInFlight = false;     // 上一个任务请求未回来时跳过本次轮询
+let monitorTimer = null;      // 面板打开时轮询任务列表（setTimeout 链，空闲退避）
 let monitorRunning = false;
 
 const POLL_ACTIVE_MS = 600;
@@ -1376,6 +1554,8 @@ async function refreshTasks() {
   if (jobsInFlight) return null;   // 上一请求未回则跳过，避免乱序与重复处理
   jobsInFlight = true;
   try {
+    // 请求发出后才提交的新任务可能不在本次响应中，必须保留其密码重试参数。
+    const tracked = [...jobParams.keys()];
     const r = await api('/api/jobs', 'GET', null, 20000);
     const jobs = r.jobs || [];
     const running = jobs.filter(j => !j.done && !j.queued).length;
@@ -1407,7 +1587,7 @@ async function refreshTasks() {
     const list = $('task-list');
     // 后端只留 JOB_MAX 个任务，同步清理参数
     const liveIds = new Set(jobs.map(j => j.id));
-    for (const key of jobParams.keys()) if (!liveIds.has(key)) jobParams.delete(key);
+    for (const key of tracked) if (!liveIds.has(key)) jobParams.delete(key);
 
     // 按 id 复用行，避免每秒重建导致点击落空/掉帧
     const existing = new Map([...list.children].map(r => [r.dataset.id, r]));
@@ -1421,6 +1601,7 @@ async function refreshTasks() {
     for (const [id, row] of existing) if (!keep.has(id)) row.remove();
 
     for (const j of jobs) {
+      if (!j.done) handleActiveJobPrompt(j);
       if (j.done && !seenJobs.has(j.id)) {
         // jobParams 仅内存，本会话其中的任务非历史，避免首刷前完成被误吞提示
         
@@ -1621,8 +1802,8 @@ $('codepage').onchange = () => {
 const DEBUG_KEEP_LIST = new URLSearchParams(location.search).has('debug');
 let extracting = false;
 let archiving = false;
-$('btn-extract').onclick = async () => {
-  
+async function startExtractNow(automatic = false) {
+  // 批量模式不走单包解压；自动开始只在已选恰好一个包时有意义
   if (extractSelection().length >= 2) return onBatchExtract();
   if (extracting) return;
   const path = currentExtractPath();
@@ -1634,6 +1815,8 @@ $('btn-extract').onclick = async () => {
       const probe = await api('/api/probe', 'POST', { path });
       // 后缀兜底仅表尝试，读不出会明确失败
       if (probe && probe.notice) toast(probe.notice);
+      if (automatic && (probe.fromSuffix || path !== $('open-path').value.trim()
+          || listing?.path !== path || listing.fromSuffix || !cfg?.settings?.autoStartFromOpen)) return;
     } catch (e) {
       showAlert('无法解压', e.message + '。已中止操作。');
       return;
@@ -1657,7 +1840,8 @@ $('btn-extract').onclick = async () => {
     $('btn-extract').disabled = !listing || !listing.entries || !listing.entries.length;
     syncExtractMode();
   }
-};
+}
+$('btn-extract').onclick = () => startExtractNow();
 
 // 浏览选入的包只留在 chip 里（显示文件名），输入框只放手输的路径
 let extractPicked = [];
@@ -2330,6 +2514,10 @@ try {
 } catch (e) {  }
 
 // 初始化须串行：先建下拉，否则 doList 设的代码页被冲掉
-loadConfig().then(initFromUrl);
+loadConfig().then(() => {
+  renderSettingsForm();
+  initFromUrl();
+  resumeBackgroundJobs();
+});
 renderSources();
 renderExtractChips();

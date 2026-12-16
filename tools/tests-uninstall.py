@@ -101,6 +101,39 @@ def test_keep_preserves_data_but_cleans_runtime():
 check("keep preserves data but cleans runtime", test_keep_preserves_data_but_cleans_runtime)
 
 
+def test_feature_data_lifecycle():
+    with tmpdir() as root:
+        var = d(root + "/@appdata/com.yu.yuzip")
+        etc = d(root + "/@appconf/com.yu.yuzip")
+        paths = {
+            "settings.json": '{"recursiveDepth":2}',
+            "settings-1000.json": '{"autoPassword":true,"autoStartFromOpen":true}',
+            "settings-1001.json": '{"recursiveExtract":true,"detectHiddenArchives":true,"keepHiddenCarriers":true,"recursiveLimit":333,"cleanupNested":true,"deleteOriginal":true}',
+            "passwords.json": "encrypted-vault",
+            "passwords.json.key": "vault-key",
+            "parallel.json": "5",
+        }
+        for name, data in paths.items():
+            touch(os.path.join(var, name), data)
+        other = touch(root + "/settings-1000.json")
+        env = dict(TRIM_PKGVAR=var, TRIM_PKGETC=etc)
+        for action in ("keep", "delete"):
+            run(INIT, wizard_uninstall_action=action, **env)
+            run(CALLBACK, **env)  # 回调仅从本次卸载标记恢复选择
+            for name, data in paths.items():
+                path = os.path.join(var, name)
+                if action == "keep":
+                    with open(path) as fh:
+                        assert fh.read() == data, name
+                else:
+                    assert not os.path.exists(path), name
+            assert os.path.exists(other), "不可清理应用目录外的同名文件"
+            assert not os.path.exists(var + "/.YuZip-uninstall-action")
+
+
+check("keep/delete legacy and per-user settings, encrypted vault and key", test_feature_data_lifecycle)
+
+
 def test_app_dir_case_insensitive_and_safe():
     with tmpdir() as root:
         mixed = d(root + "/@APPDATA/COM.YU.YUZIP")
@@ -124,10 +157,12 @@ def test_appdest_fallback_vault_cleaned():
         dest = d(root + "/@appdata/com.yu.yuzip")
         touch(dest + "/passwords.json")
         touch(dest + "/parallel.json")
+        touch(dest + "/settings-1000.json")
         run(CALLBACK, wizard_uninstall_action="delete", TRIM_APPDEST=dest)
         assert not os.path.exists(dest + "/passwords.json"), \
             "PKGVAR 未注入时回落到 APPDEST 的密码库必须清理"
         assert not os.path.exists(dest + "/parallel.json"), "并行设置必须清理"
+        assert not os.path.exists(dest + "/settings-1000.json"), "回退用户配置必须清理"
         return "APPDEST 回退文件清理（含并行设置）"
 
 

@@ -1,11 +1,12 @@
 #!/bin/bash
 # 从 src/ 构建 YuZip FPK 包：[--clean|--deps-only]
+# 环境变量 YUZIP_ARCHS=x86|arm|"x86 arm"，默认两个架构都构建。
 set -euo pipefail
 cd "$(dirname "$0")"
 
 ROOT=$PWD
 VERSION=$(grep -E '^version' src/manifest | head -1 | cut -d= -f2 | tr -d ' ')
-SEVENZ_VER=26.06
+SEVENZ_VER="${YUZIP_7Z_VER:-26.06}"
 SDK_PKG=@trimjs/web-app
 SDK_VER=0.7.0
 PYSTANDALONE_TAG=20261201
@@ -54,6 +55,8 @@ mkdir -p dist "$DEPS"
 
 fetch_sevenz() {
   local arch=$1
+  local out=$DEPS/7z-${SEVENZ_VER}-${arch}
+  if [ -s "$out/7zzs" ]; then echo "$out"; return 0; fi
   local tarball=$DEPS/7z-${SEVENZ_VER}-${arch}.tar.xz
   local sha=$SHA_7Z_X64
   [ "$arch" = arm64 ] && sha=$SHA_7Z_ARM64
@@ -66,9 +69,8 @@ fetch_sevenz() {
     mv "$tarball.part" "$tarball"
     verify_sha "$tarball" "$sha"
   fi
-  local out=$DEPS/7z-${SEVENZ_VER}-${arch}
-  [ -x "$out/7zzs" ] || { mkdir -p "$out"; tar -xJf "$tarball" -C "$out" 7zzs License.txt; }
-  [ -x "$out/7zzs" ] || die "7zzs missing in $tarball"
+  [ -s "$out/7zzs" ] || { mkdir -p "$out"; tar -xJf "$tarball" -C "$out" 7zzs License.txt; }
+  [ -s "$out/7zzs" ] || die "7zzs missing in $tarball"
   echo "$out"
 }
 
@@ -92,6 +94,7 @@ fetch_python() {
   local tarball=$DEPS/python/cpython-${PYSTANDALONE_VER}+${PYSTANDALONE_TAG}-${arch}-unknown-linux-gnu-install_only_stripped.tar.gz
   local raw=$DEPS/python/raw-${arch}
   local trimmed=$DEPS/python/trim-${arch}
+  if [ -s "$trimmed/bin/python3.12" ]; then echo "$trimmed"; return 0; fi
   local sha=$SHA_PY_X64
   [ "$arch" = aarch64 ] && sha=$SHA_PY_ARM64
   if [ ! -s "$tarball" ]; then
@@ -102,7 +105,7 @@ fetch_python() {
     mv "$tarball.part" "$tarball"
     verify_sha "$tarball" "$sha"
   fi
-  if [ ! -x "$trimmed/bin/python3.12" ]; then
+  if [ ! -s "$trimmed/bin/python3.12" ]; then
     mkdir -p "$raw"
     tar -xzf "$tarball" -C "$raw" --strip-components=1
     # 进度走 stderr，免污染命令替换返回值。
@@ -111,11 +114,11 @@ fetch_python() {
   echo "$trimmed"
 }
 
-SEVENZ_X64=$(fetch_sevenz x64)
-SEVENZ_ARM64=$(fetch_sevenz arm64)
+ARCHS="${YUZIP_ARCHS:-x86 arm}"
+SEVENZ_X64="" PY_X64="" SEVENZ_ARM64="" PY_ARM64=""
+case " $ARCHS " in *" x86 "*) SEVENZ_X64=$(fetch_sevenz x64); PY_X64=$(fetch_python x86_64) ;; esac
+case " $ARCHS " in *" arm "*) SEVENZ_ARM64=$(fetch_sevenz arm64); PY_ARM64=$(fetch_python aarch64) ;; esac
 TRIMJS=$(fetch_sdk)
-PY_X64=$(fetch_python x86_64)
-PY_ARM64=$(fetch_python aarch64)
 log "dependencies ready"
 
 if [ "${1:-}" = "--deps-only" ]; then
@@ -190,8 +193,8 @@ make_stage() {
   find "$st" -name '.DS_Store' -print0 | xargs -0 rm -f
 }
 
-make_stage x86   x86   "$SEVENZ_X64"   "$PY_X64"
-make_stage arm   arm   "$SEVENZ_ARM64" "$PY_ARM64"
+case " $ARCHS " in *" x86 "*) make_stage x86 x86 "$SEVENZ_X64" "$PY_X64" ;; esac
+case " $ARCHS " in *" arm "*) make_stage arm arm "$SEVENZ_ARM64" "$PY_ARM64" ;; esac
 
 # fnpack 用已导入证书签名；无证书退回 --nosign，YUZIP_NOSIGN=1 强制未签名。
 CERT_STATUS=$("$FNPACK" cert status 2>&1 || true)
@@ -220,8 +223,8 @@ build_one() {
   log "built dist/com.yu.yuzip-${VERSION}-${arch}.fpk"
 }
 
-build_one stage-x86 x86
-build_one stage-arm arm
+case " $ARCHS " in *" x86 "*) build_one stage-x86 x86 ;; esac
+case " $ARCHS " in *" arm "*) build_one stage-arm arm ;; esac
 
 echo
 ls -lh dist/*.fpk

@@ -78,6 +78,7 @@ class Handler(BaseHTTPRequestHandler):
                 "extractOnly": ["rar", "rar5", "arj", "lzh", "iso", "cab", "wim"],
                 "home": home,
                 "browseRoots": authorized_roots(uid),
+                "settings": get_settings(uid),
             })
             return
         if path in ("/api/jobs", "/api/job", "/api/job/log"):
@@ -164,6 +165,52 @@ class Handler(BaseHTTPRequestHandler):
             return
         data["uid"] = int(uid)
 
+        if path == "/api/settings":
+            patch = {key: data[key] for key in FEATURE_DEFAULTS if key in data}
+            if not patch:
+                error(self, 400, "没有可更新的设置项")
+                return
+            try:
+                updated = update_settings(patch, uid)
+            except ValueError as exc:
+                error(self, 400, str(exc))
+                return
+            json_response(self, 200, {"ok": True, "settings": updated})
+            return
+
+        if path == "/api/job-password":
+            # 内层包等待用户输入密码：提交密码继续或跳过该包；校验 promptId 防止过期提交。
+            jid = data.get("id", "")
+            action = (data.get("action") or "ok").strip().lower()
+            with JOBS_LOCK:
+                job = JOBS.get(jid)
+                if job and job.get("uid") is not None and str(job["uid"]) != str(uid):
+                    job = None
+                wait = job.get("_pwd_wait") if job else None
+                prompt_id = wait.get("promptId") if wait else None
+            if (not job or not wait or prompt_id != data.get("promptId")
+                    or wait.get("event") is None):
+                error(self, 400, "该任务当前不需要输入密码")
+                return
+            if action in ("skip", "cancel", "cancelled"):
+                wait["result"] = {"action": "skip"}
+                wait["event"].set()
+                json_response(self, 200, {"ok": True, "action": "skip"})
+                return
+            pwd = data.get("password")
+            if not isinstance(pwd, str) or not pwd:
+                error(self, 400, "密码必须是非空字符串")
+                return
+            enc = data.get("passwordEncoding")
+            if enc is not None and not isinstance(enc, str):
+                error(self, 400, "passwordEncoding 必须是字符串")
+                return
+            wait["result"] = {"action": "ok", "password": pwd,
+                              "passwordEncoding": (enc or "").strip()}
+            wait["event"].set()
+            json_response(self, 200, {"ok": True, "action": "ok"})
+            return
+
         if path == "/api/jobs/clear":
             with JOBS_LOCK:
                 for jid in [j for j, v in JOBS.items()
@@ -232,6 +279,12 @@ class Handler(BaseHTTPRequestHandler):
                 procs = list(job.get("procs") or []) if job else []
                 proc = job.get("proc") if job else None
             _job_update(job, cancelled=True)
+            wait = job.get("_pwd_wait") if job else None
+            if wait is not None and wait.get("event") is not None:
+                try:
+                    wait["event"].set()
+                except Exception:
+                    pass
             # 排队中直接摘除，并同步收尾状态，避免永久留在队列中无法回收。
             with PARALLEL_LOCK:
                 for queued in [item for item in _JOB_QUEUE if item[0] == jid]:
@@ -309,7 +362,7 @@ class Handler(BaseHTTPRequestHandler):
             job = {"id": "-", "kind": "list", "progress": 0, "log": [],
                    "proc": None, "procs": [], "cancelled": False}
             try:
-                result = do_list(job, data)
+                result, _auto_src = auto_list_with_password(job, data)
             except PasswordRequired as exc:
                 error(self, 401, str(exc), needPassword=True)
                 return
