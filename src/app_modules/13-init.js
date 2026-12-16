@@ -23,6 +23,10 @@ try {
 } catch (e) { /* 取不到语言时保留默认标题 */ }
 
 // 配置与 URL 初始化串行：先建好下拉，doList 设置的代码页才不会被冲掉。
-loadConfig().then(initFromUrl);
+loadConfig().then(() => {
+  renderSettingsForm();
+  initFromUrl();
+  resumeBackgroundJobs();
+});
 renderSources();
 renderExtractChips();

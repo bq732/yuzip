@@ -128,6 +128,17 @@ function setNodeChecked(node, checked) {
   const paths = treePaths(node, []);
   const set = new Set(listing.selected);
   for (const p of paths) checked ? set.add(p) : set.delete(p);
+  // 7-Zip 收到目录名会展开整棵子树。只有所有子项都选中时才提交目录名。
+  const parents = [];
+  let current = treeRoot;
+  for (const part of node.path.split('/')) {
+    if (current !== treeRoot) parents.push(current);
+    current = current.children.get(part);
+  }
+  for (const parent of parents.reverse()) {
+    if (checked && [...parent.children.values()].every(c => set.has(c.path))) set.add(parent.path);
+    else set.delete(parent.path);
+  }
   listing.selected = [...set];
   // 只改受影响节点的勾选态，避免大包里每次点击都全树重建。
   refreshTreeChecks();

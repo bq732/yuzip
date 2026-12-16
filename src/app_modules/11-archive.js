@@ -1,7 +1,7 @@
 // —— 职责：解压/压缩表单、格式选项与卷预设 ——
 let extracting = false;
 let archiving = false;
-$('btn-extract').onclick = async () => {
+async function startExtractNow(automatic = false) {
   if (extracting) return;
   const path = $('open-path').value.trim();
   if (!path) { toast('请先打开一个压缩包'); return; }
@@ -12,6 +12,8 @@ $('btn-extract').onclick = async () => {
       const probe = await api('/api/probe', 'POST', { path });
       // 后缀兜底仅表示尝试；读不出时解压会明确失败。
       if (probe && probe.notice) toast(probe.notice);
+      if (automatic && (probe.fromSuffix || path !== $('open-path').value.trim()
+          || listing?.path !== path || listing.fromSuffix || !cfg?.settings?.autoStartFromOpen)) return;
     } catch (e) {
       showAlert('无法解压', e.message + '。已中止操作。');
       return;
@@ -35,7 +37,8 @@ $('btn-extract').onclick = async () => {
     $('btn-extract').disabled = !listing || !listing.entries || !listing.entries.length;
     syncExtractMode();
   }
-};
+}
+$('btn-extract').onclick = () => startExtractNow();
 
 // —— 解压选择区：单选走原「打开-列包-解压」流程，多选走批量解压 ——
 // open-path 输入框是唯一数据源，多个路径用逗号分隔；入口按钮按数量分流。

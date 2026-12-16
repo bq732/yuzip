@@ -31,10 +31,12 @@ jobs:
           echo "YUZIP_7Z=/tmp/7zmac/7zzs" >> "$GITHUB_ENV"
 
       - name: 语法检查（Python）
-        run: python3 -m py_compile src/server.py src/yuzip_server/*.py tools/tests-regress.py tools/test_resolve_confirm.py tools/test_split_bigfile.py tools/test_split_merge.py tools/tests-uninstall.py tools/test_split_integrity.py tools/build_appjs.py
+        run: python3 -m py_compile src/server.py src/yuzip_server/*.py tools/tests-regress.py tools/tests-features.py tools/test_resolve_confirm.py tools/test_split_bigfile.py tools/test_split_merge.py tools/tests-uninstall.py tools/test_split_integrity.py tools/build_appjs.py
 
-      - name: 前端语法检查（Node）
-        run: node --check src/app.js
+      - name: 前端语法和自动解压测试（Node）
+        run: |
+          node --check src/app.js
+          node --test tools/test_auto_start.cjs
 
       # 后端按职责拆包、前端按分片拼接后，校验合并契约：分片齐全无重复、
       # exec 合并符号完整、app.js 重拼逐字节一致、build.sh 带上 yuzip_server/。
@@ -94,11 +96,17 @@ jobs:
           print('manifest/i18n 同步校验通过（回归 %s 项）' % nums.pop())
           PY
 
-      - name: 回归测试（210 项）
+      - name: 回归测试
         env:
           YUZIP_DEV_NO_ACL: '1'
           YUZIP_TMP: /tmp/yuzip-ci
         run: python3 tools/tests-regress.py
+
+      - name: 可选功能与自解压包回归
+        env:
+          YUZIP_DEV_NO_ACL: '1'
+          YUZIP_FEATURE_TMP: /tmp/yuzip-ci-features
+        run: python3 tools/tests-features.py
 
       - name: 定向测试
         env:

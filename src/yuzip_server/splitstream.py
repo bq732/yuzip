@@ -389,13 +389,16 @@ def _rar_prefix_offset_uncached(path):
     return -1
 
 def sfx_archive_path(path, job):
-    """统一处理 ZIP / RAR 自解压包：返回 7-Zip 能直接识别的归档路径和类型。
+    """统一处理 7z / ZIP / RAR 自解压包：返回 7-Zip 能直接识别的归档路径和类型。
 
     带前缀的伪装包（自解压头、伪装成 MP4 等）直接读原文件：7-Zip 会自行补偿
     归档内部偏移，配合强制类型 -t zip/-t rar/-t rar5 即可识别，无需复制整包剥前缀。
     探测只用于确认格式，强制类型经 forced_type 传到列表守卫与解压命令。
     """
     fmt = detect_format(path)
+    if fmt == "7z" and _head_bytes(path, len(SEVENZ_SIGNATURE)) != SEVENZ_SIGNATURE:
+        # 显式选择内层 7z，避免 PE 资源被列作成员。扫描上限与探测保持一致。
+        return path, "7z:s%d" % SEVENZ_PREFIX_LIMIT
     if fmt == "zip":
         if zip_prefix_offset(path) > 0:
             return path, "zip"
@@ -423,8 +426,8 @@ def detect_mislabeled(path):
             head = f.read(16)
     except Exception:
         return ""
-    # 真正的 ZIP（含带前缀的）不算格式不符。
-    if zip_prefix_offset(path) >= 0:
+    # 已确认的归档可能带媒体等前缀。
+    if detect_format(path):
         return ""
     # 偏移 4 处的 ftyp = ISO BMFF（MP4/M4V/MOV/HEIC）。不是归档。
     if len(head) >= 12 and head[4:8] == b"ftyp":

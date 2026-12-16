@@ -54,14 +54,14 @@ async function loadConfig() {
 
 function initFromUrl() {
   const p = new URLSearchParams(location.search).get('path');
-  if (p) {
-    $('open-path').value = p;
-    showTab('extract');
-    invalidateListing();   // 同步已选文件 chip 与入口按钮。
-    $('path-hint').dataset.source = 'file-manager';  // 文件管理器来源标记（invalidate 之后）。
-    syncExtractMode();
-    doList();
-  }
+  if (!p) return;
+  $('open-path').value = p;
+  showTab('extract');
+  invalidateListing();   // 同步已选文件 chip 与入口按钮。
+  $('path-hint').dataset.source = 'file-manager';  // 文件管理器来源标记（invalidate 之后）。
+  syncExtractMode();
+  if (cfg && cfg.settings && cfg.settings.autoStartFromOpen) setAutoStartPending(p);
+  doList();
 }
 
 // 主动设密码：绑定当前包（未打开则待绑定），

@@ -5,6 +5,9 @@
 #   ./build.sh --clean     先清理 dist/ 里的旧产物
 #   ./build.sh --deps-only 只下载/解压第三方二进制依赖
 #
+# 可选环境变量：
+#   YUZIP_ARCHS=x86        只构建指定架构（空格分隔，如 "x86" 或 "x86 arm"；默认两个都构建）
+#
 # 依赖：bash、curl、tar、xz、python3，以及 fnOS 的
 # `fnpack` 工具（获取方式见 README）。
 set -euo pipefail
@@ -12,7 +15,7 @@ cd "$(dirname "$0")"
 
 ROOT=$PWD
 VERSION=$(grep -E '^version' src/manifest | head -1 | cut -d= -f2 | tr -d ' ')
-SEVENZ_VER=26.06
+SEVENZ_VER="${YUZIP_7Z_VER:-26.06}"
 SDK_PKG=@trimjs/web-app
 SDK_VER=0.7.0
 # 内置 Python 运行时。
@@ -27,7 +30,7 @@ log() { printf '\033[1;34m==>\033[0m %s\n' "$*" >&2; }
 die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
 [ -n "$PY" ] || die "python3 not found; set YUZIP_PY"
-[ -x "$FNPACK" ] || die "fnpack not found at $FNPACK (set FNPACK=/path/to/fnpack)"
+([ -x "$FNPACK" ] || [ -f "$FNPACK" ]) || die "fnpack not found at $FNPACK (set FNPACK=/path/to/fnpack)"
 
 if [ "${1:-}" = "--clean" ]; then
   log "removing dist/"
@@ -38,6 +41,8 @@ mkdir -p dist "$DEPS"
 # 依赖
 fetch_sevenz() {
   local arch=$1
+  local out=$DEPS/7z-${SEVENZ_VER}-${arch}
+  if [ -s "$out/7zzs" ]; then echo "$out"; return 0; fi
   local tarball=$DEPS/7z-${SEVENZ_VER}-${arch}.tar.xz
   if [ ! -s "$tarball" ]; then
     log "downloading 7-Zip ${SEVENZ_VER} (${arch})"
@@ -47,9 +52,8 @@ fetch_sevenz() {
         "https://www.7-zip.org/a/7z$(echo $SEVENZ_VER | tr -d .)-linux-${arch}.tar.xz"
     mv "$tarball.part" "$tarball"
   fi
-  local out=$DEPS/7z-${SEVENZ_VER}-${arch}
-  [ -x "$out/7zzs" ] || { mkdir -p "$out"; tar -xJf "$tarball" -C "$out" 7zzs License.txt; }
-  [ -x "$out/7zzs" ] || die "7zzs missing in $tarball"
+  [ -s "$out/7zzs" ] || { mkdir -p "$out"; tar -xJf "$tarball" -C "$out" 7zzs License.txt; }
+  [ -s "$out/7zzs" ] || die "7zzs missing in $tarball"
   echo "$out"
 }
 
@@ -73,6 +77,7 @@ fetch_python() {
   local tarball=$DEPS/python/cpython-${PYSTANDALONE_VER}+${PYSTANDALONE_TAG}-${arch}-unknown-linux-gnu-install_only_stripped.tar.gz
   local raw=$DEPS/python/raw-${arch}
   local trimmed=$DEPS/python/trim-${arch}
+  if [ -s "$trimmed/bin/python3.12" ]; then echo "$trimmed"; return 0; fi
   if [ ! -s "$tarball" ]; then
     log "downloading python-build-standalone (${arch})"
     mkdir -p "$DEPS/python"
@@ -80,7 +85,7 @@ fetch_python() {
       "https://github.com/astral-sh/python-build-standalone/releases/download/${PYSTANDALONE_TAG}/$(basename "$tarball")"
     mv "$tarball.part" "$tarball"
   fi
-  if [ ! -x "$trimmed/bin/python3.12" ]; then
+  if [ ! -s "$trimmed/bin/python3.12" ]; then
     mkdir -p "$raw"
     tar -xzf "$tarball" -C "$raw" --strip-components=1
     # 裁剪脚本进度走 stderr，避免污染命令替换的返回值。
@@ -89,11 +94,11 @@ fetch_python() {
   echo "$trimmed"
 }
 
-SEVENZ_X64=$(fetch_sevenz x64)
-SEVENZ_ARM64=$(fetch_sevenz arm64)
+ARCHS="${YUZIP_ARCHS:-x86 arm}"
+SEVENZ_X64="" PY_X64="" SEVENZ_ARM64="" PY_ARM64=""
+case " $ARCHS " in *" x86 "*) SEVENZ_X64=$(fetch_sevenz x64); PY_X64=$(fetch_python x86_64) ;; esac
+case " $ARCHS " in *" arm "*) SEVENZ_ARM64=$(fetch_sevenz arm64); PY_ARM64=$(fetch_python aarch64) ;; esac
 TRIMJS=$(fetch_sdk)
-PY_X64=$(fetch_python x86_64)
-PY_ARM64=$(fetch_python aarch64)
 log "dependencies ready"
 
 if [ "${1:-}" = "--deps-only" ]; then
@@ -154,8 +159,8 @@ make_stage() {
   find "$st" -name '.DS_Store' -print0 | xargs -0 rm -f
 }
 
-make_stage x86   x86   "$SEVENZ_X64"   "$PY_X64"
-make_stage arm   arm   "$SEVENZ_ARM64" "$PY_ARM64"
+case " $ARCHS " in *" x86 "*) make_stage x86 x86 "$SEVENZ_X64" "$PY_X64" ;; esac
+case " $ARCHS " in *" arm "*) make_stage arm arm "$SEVENZ_ARM64" "$PY_ARM64" ;; esac
 
 # 构建
 # fnpack 自动用 cert import 的证书签名，无证书则退回 --nosign。
@@ -181,8 +186,8 @@ build_one() {
   log "built dist/com.yu.yuzip-${VERSION}-${arch}.fpk"
 }
 
-build_one stage-x86 x86
-build_one stage-arm arm
+case " $ARCHS " in *" x86 "*) build_one stage-x86 x86 ;; esac
+case " $ARCHS " in *" arm "*) build_one stage-arm arm ;; esac
 
 echo
 ls -lh dist/*.fpk

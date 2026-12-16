@@ -1,6 +1,6 @@
 """拆包完整性测试：保证 server.py 与 yuzip_server/ 分片的合并契约成立。
 
-背景：后端从单文件拆为 15 个职责模块，运行时由 server.py 用 exec 按固定
+背景：后端从单文件拆为 17 个职责模块，运行时由 server.py 用 exec 按固定
 顺序合并进同一 globals()。本测试防止以下回归：
   - 分片丢失 / 顺序被改 / 顶层定义与入口重复或遗漏；
   - exec 合并后关键符号缺失、模块级重绑无法穿透；
@@ -52,7 +52,7 @@ def main():
     server_path = os.path.join(SRC, "server.py")
     server_src = open(server_path, encoding="utf-8").read()
     frags = fragments_in_order(server_src)
-    check("分片数量为 15", len(frags) == 15, frags)
+    check("分片数量为 17", len(frags) == 17, frags)
 
     # 1) 每个分片存在且语法合法；顶层定义不与入口头重复。
     head_defs = top_defs(server_src)
@@ -89,7 +89,7 @@ def main():
     # 3) app.js 分片按 build_appjs.py 规则拼接后与运行时文件逐字节一致。
     mod_dir = os.path.join(SRC, "app_modules")
     js_names = sorted(n for n in os.listdir(mod_dir) if n.endswith(".js"))
-    check("app.js 分片数量为 13", len(js_names) == 13, js_names)
+    check("app.js 分片数量为 14", len(js_names) == 14, js_names)
     chunks = [open(os.path.join(mod_dir, n), encoding="utf-8").read() for n in js_names]
     rebuilt = "\n".join(chunks)
     current = open(os.path.join(SRC, "app.js"), encoding="utf-8").read()

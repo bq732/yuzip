@@ -17,11 +17,14 @@ function loadVault() {
   });
   return vaultPromise;
 }
+function maskVaultPasswords() {
+  for (const pw of document.querySelectorAll('#vault-list .vault-pw')) pw.textContent = '••••••';
+}
 function renderVault() {
   const box = $('vault-list');
   box.innerHTML = '';
   if (!vault.length) {
-    box.innerHTML = '<p class="muted empty">还没有保存的密码。请在上方添加常用密码；加密包需要密码时也可在弹窗中直接选用。</p>';
+    box.innerHTML = '<p class="muted empty">还没有保存的密码。保存后可在密码弹窗中选用。</p>';
     return;
   }
   for (const v of vault) {
@@ -79,7 +82,12 @@ function openVaultEdit(v) {
   $('vault-edit-label').value = v.label || '';
   openModal('vault-edit-modal', '#vault-edit-pass');
 }
-function closeVaultEdit() { closeModal('vault-edit-modal'); editingVaultId = null; }
+function closeVaultEdit() {
+  closeModal('vault-edit-modal');
+  editingVaultId = null;
+  $('vault-edit-pass').value = '';
+  $('vault-edit-label').value = '';
+}
 $('vault-edit-cancel').onclick = closeVaultEdit;
 $('vault-edit-save').onclick = async () => {
   const password = $('vault-edit-pass').value;

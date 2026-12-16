@@ -367,7 +367,7 @@ button.danger{color:var(--danger);border-color:color-mix(in srgb,var(--danger) 3
 button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
 
 /* ---------- 密码库 ---------- */
-.vault-list{margin-top:14px;display:flex;flex-direction:column;gap:7px}
+.vault-list{margin-top:14px;display:flex;flex-direction:column;gap:7px;max-height:40vh;overflow-y:auto}
 .vault-list:empty{display:none}
 .vault-row{
   display:flex;flex-direction:column;align-items:stretch;gap:8px;padding:10px 12px;
@@ -377,7 +377,7 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
 }
 .vault-row:hover{border-color:var(--line-strong)}
 .vault-main{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.vault-name{font-weight:600;min-width:90px;flex:1 1 auto}
+.vault-name{font-weight:600;min-width:90px;flex:1 1 auto;overflow-wrap:anywhere}
 .vault-pw{
   font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
   letter-spacing:1px;min-width:60px;word-break:break-all;
@@ -543,8 +543,9 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
   /* 只约束直接子级提示，避免影响嵌套的密码提示。 */
   .open-actions > .hint{flex:1 1 100%}
   /* 备注只作短标识，不必占满整行。 */
-  .vault-add input{flex:1 1 100%}
-  #vault-label{flex:0 1 180px;min-width:120px;max-width:220px}
+  .vault-add{display:grid;grid-template-columns:minmax(0,1fr) auto}
+  #vault-pass{grid-column:1/-1;min-width:0}
+  #vault-label{min-width:0}
 
   .grid{grid-template-columns:1fr;gap:12px}
   /* 压缩页编码框独占整行，文字在上；两页 select 统一最小宽。 */
@@ -600,6 +601,7 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
 
 @media (max-width:380px){
   .card-head small{display:none}
+  #panel-settings .card-head small{display:block}
   .tab{font-size:10.5px}
 }
 
@@ -610,3 +612,17 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
     transition-duration:.01ms !important;
   }
 }
+
+/* ---------- 设置页 ---------- */
+.settings-list{display:flex;flex-direction:column;gap:8px}
+.settings-list .check{font-weight:500}
+.settings-list .hint{margin:-4px 0 6px;line-height:1.5}
+#hidden-carrier-options{margin-left:10px;padding-left:14px;border-left:2px solid var(--line)}
+#hidden-carrier-options .hint{margin-top:4px}
+.settings-list .inline-field{align-self:flex-start}
+.settings-list input[type=number]{min-width:0;width:110px}
+@media(max-width:640px){
+  .settings-list input[type=number]{flex:1 1 100%}
+}
+
+.settings-list .hint.warn{color:var(--warn,#b45309);background:rgba(245,158,11,.1);border-left:3px solid var(--warn,#f59e0b);padding:6px 10px;border-radius:6px;margin:-2px 0 6px}

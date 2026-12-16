@@ -1,6 +1,7 @@
 // —— 职责：列目录与日志/大小格式化 ——
 function invalidateListing() {
   // 手动改路径视为脱离文件管理器来源，清掉来源标记让提示回到通用文案。
+  if (typeof clearAutoStartPending === 'function') clearAutoStartPending();
   const hint = $('path-hint');
   if (hint && hint.dataset.source) delete hint.dataset.source;
   // open-path 可能是逗号分隔的多个包；旧包仍在列表里就保留密码供批量复用。
@@ -39,17 +40,25 @@ async function doList(password, passwordEncoding) {
     // 后缀兜底时告知用户，避免误认为已确认。
     if (listing.notice) toast(listing.notice);
     // 密码验证成功则绑定当前包。
-    if (usePwd) setSessionPassword(usePwd, useEnc, path);
+    if (listing.autoPassword && listing.autoPassword.used) {
+      clearSessionPassword();
+      toast('已自动匹配密码（来源：' + listing.autoPassword.source + '）');
+    } else if (usePwd) {
+      setSessionPassword(usePwd, useEnc, path);
+    }
+    // 从文件管理器打开且开启自动开始解压：列出内容后直接开始。
+    consumeAutoStartAfterList(path, result);
   } catch (e) {
     if (seq !== listSeq || $('open-path').value.trim() !== path) return;
     if (e.needPassword) {
       // 缓存密码已失效，先清掉再弹框，避免输错后无法重输。
       clearSessionPassword();
       askPassword(e.message, (pwd, encoding) => {
-        doList(pwd, encoding);
-      });
+        if (seq === listSeq && $('open-path').value.trim() === path) doList(pwd, encoding);
+      }, 'extract', clearAutoStartPending);
       return;
     }
+    clearAutoStartPending();
     // 密码错误则清掉本包缓存。
     if (e.message && (e.message.indexOf('密码错误') >= 0 || e.message.indexOf('wrong password') >= 0)) {
       clearSessionPassword();

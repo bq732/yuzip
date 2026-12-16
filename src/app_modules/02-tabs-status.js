@@ -19,7 +19,8 @@ function showTab(name) {
   }
   const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   if (changed) window.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
-  if (name === 'vault') loadVault();
+  if (name === 'settings') loadVault();
+  else if (changed) maskVaultPasswords();
   if (name === 'tasks') startMonitor();
   else if (!monitorRunning) stopStatus();   // 离开任务页且无监测时停掉 3 秒探活
 }
