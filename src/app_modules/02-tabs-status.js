@@ -18,7 +18,8 @@ function showTab(name) {
   }
   const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   if (changed) window.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
-  if (name === 'vault') loadVault();
+  if (name === 'settings') loadVault();
+  else if (changed) maskVaultPasswords();
   if (name === 'tasks') startMonitor();
   else if (!monitorRunning) stopStatus();   
 }

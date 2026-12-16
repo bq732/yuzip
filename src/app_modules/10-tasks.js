@@ -4,8 +4,30 @@ function rememberJob(id) {
   if (seenJobs.size > SEEN_JOBS_MAX) seenJobs.delete(seenJobs.values().next().value);
 }
 const seenJobs = new Set();
-let jobsInFlight = false;     
-let monitorTimer = null;      
+// 内层包密码提示去重：同一 promptId 只弹一次；用户取消=跳过该内层包。
+const promptedJobPrompts = new Set();
+function handleActiveJobPrompt(j) {
+  const prompt = j.passwordPrompt;
+  if (!prompt || !prompt.id || promptedJobPrompts.has(prompt.id)) return;
+  promptedJobPrompts.add(prompt.id);
+  if (promptedJobPrompts.size > 200) promptedJobPrompts.delete(promptedJobPrompts.values().next().value);
+  askPassword(prompt.message || ('内层压缩包「' + (prompt.name || '') + '」需要密码'), (pwd, encoding) => {
+    api('/api/job-password', 'POST', {
+      id: j.id, promptId: prompt.id, password: pwd, passwordEncoding: encoding || ''
+    }).catch(e => {
+      promptedJobPrompts.delete(prompt.id);
+      toast('提交内层包密码失败: ' + e.message);
+    });
+  }, 'extract', () => {
+    api('/api/job-password', 'POST', { id: j.id, promptId: prompt.id, action: 'skip' })
+      .catch(e => {
+        promptedJobPrompts.delete(prompt.id);
+        toast('跳过内层包失败: ' + e.message);
+      });
+  });
+}
+let jobsInFlight = false;     // 上一个任务请求未回来时跳过本次轮询。
+let monitorTimer = null;      // 面板打开时轮询任务列表（setTimeout 链，空闲退避）
 let monitorRunning = false;
 
 const POLL_ACTIVE_MS = 600;
@@ -213,6 +235,8 @@ async function refreshTasks() {
   if (jobsInFlight) return null;   // 上一请求未回则跳过，避免乱序与重复处理
   jobsInFlight = true;
   try {
+    // 请求发出后才提交的新任务可能不在本次响应中，必须保留其密码重试参数。
+    const tracked = [...jobParams.keys()];
     const r = await api('/api/jobs', 'GET', null, 20000);
     const jobs = r.jobs || [];
     const running = jobs.filter(j => !j.done && !j.queued).length;
@@ -244,7 +268,7 @@ async function refreshTasks() {
     const list = $('task-list');
     // 后端只留 JOB_MAX 个任务，同步清理参数
     const liveIds = new Set(jobs.map(j => j.id));
-    for (const key of jobParams.keys()) if (!liveIds.has(key)) jobParams.delete(key);
+    for (const key of tracked) if (!liveIds.has(key)) jobParams.delete(key);
 
     // 按 id 复用行，避免每秒重建导致点击落空/掉帧
     const existing = new Map([...list.children].map(r => [r.dataset.id, r]));
@@ -258,6 +282,7 @@ async function refreshTasks() {
     for (const [id, row] of existing) if (!keep.has(id)) row.remove();
 
     for (const j of jobs) {
+      if (!j.done) handleActiveJobPrompt(j);
       if (j.done && !seenJobs.has(j.id)) {
         // jobParams 仅内存，本会话其中的任务非历史，避免首刷前完成被误吞提示
         

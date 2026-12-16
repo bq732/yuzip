@@ -2,19 +2,27 @@
 const DEBUG_KEEP_LIST = new URLSearchParams(location.search).has('debug');
 let extracting = false;
 let archiving = false;
-$('btn-extract').onclick = async () => {
-  
-  if (extractSelection().length >= 2) return onBatchExtract();
-  if (extracting) return;
+async function startExtractNow(automatic = false) {
+  if (extracting || batchExtracting) return;
+  if (extractSelection().length >= 2) {
+    if (!automatic) return onBatchExtract();
+    return;
+  }
   const path = currentExtractPath();
   if (!path) { toast('请先打开一个压缩包'); return; }
-  extracting = true; $('btn-extract').disabled = true;
+  const originalListing = listing;
+  extracting = true;
+  syncExtractMode();
   try {
     
     try {
       const probe = await api('/api/probe', 'POST', { path });
       // 后缀兜底仅表尝试，读不出会明确失败
       if (probe && probe.notice) toast(probe.notice);
+      // 探测期间换包或改为多选，不能再按原路径提交全量解压。
+      if (extractSelection().length !== 1 || path !== currentExtractPath() || listing !== originalListing) return;
+      if (automatic && (probe.fromSuffix || listing?.path !== path
+          || listing.fromSuffix || !cfg?.settings?.autoStartFromOpen)) return;
     } catch (e) {
       showAlert('无法解压', e.message + '。已中止操作。');
       return;
@@ -35,10 +43,10 @@ $('btn-extract').onclick = async () => {
     await startJob('/api/extract', payload, '解压 ' + path.split('/').pop());
   } finally {
     extracting = false;
-    $('btn-extract').disabled = !listing || !listing.entries || !listing.entries.length;
     syncExtractMode();
   }
-};
+}
+$('btn-extract').onclick = () => startExtractNow();
 
 // 浏览选入的包只留在 chip 里（显示文件名），输入框只放手输的路径
 let extractPicked = [];
@@ -101,8 +109,8 @@ function syncExtractMode() {
   }
   if (exBtn) {
     exBtn.textContent = n >= 2 ? '批量解压' : '开始解压';
-    if (n >= 2) exBtn.disabled = extracting || batchExtracting;
-    else if (!listing) exBtn.disabled = true;
+    const ready = n === 1 && listing?.path === currentExtractPath() && listing.entries?.length;
+    exBtn.disabled = extracting || batchExtracting || (n < 2 && !ready);
   }
   if ($('path-hint')) {
     $('path-hint').textContent = $('path-hint').dataset.source === 'file-manager'

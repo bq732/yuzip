@@ -20,7 +20,11 @@ try {
   if (!lang.startsWith('zh')) document.title = 'YuZip';
 } catch (e) {  }
 
-// 初始化须串行：先建下拉，否则 doList 设的代码页被冲掉
-loadConfig().then(initFromUrl);
+// 配置与 URL 初始化串行：先建好下拉，doList 设置的代码页才不会被冲掉。
+loadConfig().then(() => {
+  renderSettingsForm();
+  initFromUrl();
+  resumeBackgroundJobs();
+});
 renderSources();
 renderExtractChips();

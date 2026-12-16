@@ -61,6 +61,7 @@ function initFromUrl() {
     invalidateListing();   
     $('path-hint').dataset.source = 'file-manager';  
     syncExtractMode();
+    if (cfg?.settings?.autoStartFromOpen) setAutoStartPending(p);
     doList();
   }
 }

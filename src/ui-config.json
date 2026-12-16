@@ -28,7 +28,7 @@
                 "zip", "7z", "rar", "rar5", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz",
                 "zst", "tzst", "lzma", "lz", "lzh", "arj", "cab", "iso", "wim", "ar", "deb",
                 "rpm", "cpio", "jar", "apk", "xpi", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
-                "odt", "ods", "odp", "epub", "whl", "001", "z01", "part1"
+                "odt", "ods", "odp", "epub", "whl", "001", "z01", "part1", "exe"
             ],
             "noDisplay": true,
             "control": {
