@@ -617,8 +617,10 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
 #hidden-carrier-options .hint{margin-top:4px}
 .settings-list .inline-field{align-self:flex-start}
 .settings-list input[type=number]{min-width:0;width:110px}
+#set-recursive-limit{width:120px;max-width:120px}
 @media(max-width:640px){
   .settings-list input[type=number]{flex:1 1 100%}
+  #set-recursive-limit{flex:0 1 120px;width:120px;max-width:120px}
 }
 
 .settings-list .hint.warn{color:var(--warn,#b45309);background:rgba(245,158,11,.1);border-left:3px solid var(--warn,#f59e0b);padding:6px 10px;border-radius:6px;margin:-2px 0 6px}

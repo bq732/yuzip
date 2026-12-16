@@ -205,7 +205,10 @@ def _settings_ui_autosave_contract():
     # 清理与嵌套：删除原包在最上面；递归选项包裹在可隐藏容器内；隐写包在清理前
     assert panel.index('id="set-delete-original"') < panel.index('id="set-recursive"')
     assert 'id="recursive-options"' in panel
-    assert panel.index('id="set-hidden-archives"') < panel.index('id="set-keep-carriers"') < panel.index('id="set-cleanup-nested"')
+    assert panel.index('id="set-recursive"') < panel.index('id="set-cleanup-nested"') < panel.index('id="set-recursive-depth"')
+    assert panel.index('id="set-hidden-archives"') < panel.index('id="set-keep-carriers"')
+    css = open(os.path.join(ROOT_SRC, "style.css"), encoding="utf-8").read()
+    assert "#set-recursive-limit{width:120px;max-width:120px}" in css
     assert "修改后自动保存" in html, html[html.find("panel-settings"):html.find("panel-settings")+500]
     for el_id in ("set-auto-password", "set-auto-password-cache", "set-auto-password-cache-ttl",
                   "set-auto-start", "set-recursive",

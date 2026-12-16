@@ -226,6 +226,8 @@
           <label class="check"><input type="checkbox" id="set-recursive" autocomplete="off"> 自动递归解压内层压缩包</label>
           <p class="hint">解出内层 zip/7z/rar/tar 等归档后继续解压；不会拆开 docx/xlsx/pptx/apk/jar 等 ZIP 容器。</p>
           <div id="recursive-options" hidden>
+            <label class="check"><input type="checkbox" id="set-cleanup-nested" autocomplete="off"> 成功后清理中间压缩包</label>
+            <p class="hint">仅在该包及其所有内层包都解压成功后清理。失败、跳过或超限时保留。</p>
             <label class="inline-field" for="set-recursive-depth">最大嵌套层数
               <select id="set-recursive-depth">
                 <option value="1">1 层</option><option value="2">2 层</option><option value="3">3 层</option>
@@ -243,8 +245,6 @@
               <label class="check"><input type="checkbox" id="set-keep-carriers" autocomplete="off" aria-describedby="keep-carriers-hint"> 保留隐写载体</label>
               <p class="hint" id="keep-carriers-hint">勾选后，清理中间压缩包时保留已成功解压的隐写载体；不勾选则随中间包一起清理，普通中间包不受影响。</p>
             </div>
-            <label class="check"><input type="checkbox" id="set-cleanup-nested" autocomplete="off"> 成功后清理中间压缩包</label>
-            <p class="hint">仅在该包及其所有内层包都解压成功后清理。失败、跳过或超限时保留。</p>
           </div>
         </div>
       </section>
