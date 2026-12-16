@@ -1,14 +1,4 @@
-"""卸载脚本回归测试（无需 fnOS，直接在本机 bash 跑 template/cmd 下两个脚本）。
-
-    python3 tests-uninstall.py
-
-覆盖：
-- 卸载前脚本把 keep/delete 选择写到所有候选目录（单点丢失修复）
-- 回调在向导变量缺失时能从残留标记读到 delete
-- delete 清理 TRIM_PKGTMP 与 APPDEST 回退密码库、并行设置
-- is_app_dir 对目录名/父目录忽略大小写，且不会误删非应用目录
-- keep 保留密码库；运行态 socket/PID（含自定义 SOCKET_PATH）一律清理
-"""
+"""卸载脚本回归（本机 bash 跑 template/cmd 两脚本）：多点标记、回调回退、清理、is_app_dir、keep/运行态。"""
 import os
 import shutil
 import subprocess
@@ -19,17 +9,14 @@ from contextlib import contextmanager
 HERE = os.path.dirname(os.path.abspath(__file__))
 INIT = os.path.join(HERE, os.pardir, "template", "cmd", "uninstall_init")
 CALLBACK = os.path.join(HERE, os.pardir, "template", "cmd", "uninstall_callback")
-ENV_KEYS = [
-    "wizard_uninstall_action", "TRIM_APPDEST", "TRIM_PKGETC", "TRIM_PKGVAR",
-    "TRIM_PKGHOME", "TRIM_PKGTMP", "TRIM_TEMP_LOGFILE", "SOCKET_PATH",
-]
-
 ok, fail = [], []
 
 
 def check(name, fn):
     try:
         result = fn()
+        if result is False:
+            raise AssertionError("check returned False")
         ok.append(name)
         print("PASS", name, "" if result is None else str(result)[:120])
     except Exception as e:
@@ -38,9 +25,8 @@ def check(name, fn):
 
 
 def run(script, **env):
-    e = os.environ.copy()
-    for key in ENV_KEYS:
-        e.pop(key, None)
+    # 最小环境白名单：仅注入 PATH 与用例变量，避免宿主 TRIM_*/代理变量干扰。
+    e = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
     e.update({k: str(v) for k, v in env.items()})
     p = subprocess.run(["bash", script], env=e, capture_output=True, text=True)
     assert p.returncode == 0, "脚本退出码 %s: %s" % (p.returncode, p.stderr)
@@ -80,7 +66,7 @@ def test_delete_choice_survives_etc_wipe():
         mark = ".YuZip-uninstall-action"
         assert all(os.path.exists(os.path.join(p, mark)) for p in (etc, var, tmp)), \
             "选择标记必须写到所有候选目录"
-        # 模拟平台在回调前清空了配置目录中的标记，且回调未注入向导变量
+        # 模拟回调前清空 etc 标记且未注入向导变量。
         os.unlink(etc + "/" + mark)
         run(CALLBACK, TRIM_PKGETC=etc, TRIM_PKGVAR=var, TRIM_PKGTMP=tmp)
         assert not os.path.exists(var + "/passwords.json"), "delete 必须清密码库"
@@ -95,7 +81,7 @@ check("delete choice survives etc wipe", test_delete_choice_survives_etc_wipe)
 def test_keep_preserves_data_but_cleans_runtime():
     with tmpdir() as root:
         var = d(root + "/@appdata/com.yu.yuzip")
-        dest = d(root + "/cmd")  # 包内 cmd 目录的父目录不是应用系统目录
+        dest = d(root + "/cmd") # 包内 cmd 的父目录非应用系统目录。
         touch(var + "/passwords.json")
         touch(var + "/info.log")
         touch(var + "/app.pid")
@@ -150,7 +136,7 @@ check("appdest fallback vault cleaned", test_appdest_fallback_vault_cleaned)
 
 def test_init_writes_remaining_dirs_when_first_unwritable():
     with tmpdir() as root:
-        etc_file = touch(root + "/etc_blocked")  # 不是目录，mkdir -p 会失败
+        etc_file = touch(root + "/etc_blocked") # 非目录，mkdir -p 会失败。
         var = d(root + "/@appdata/com.yu.yuzip")
         tmp = d(root + "/@apptemp/com.yu.yuzip")
         run(INIT, wizard_uninstall_action="delete", TRIM_PKGETC=etc_file,
@@ -166,15 +152,19 @@ check("init writes remaining dirs when first unwritable",
 
 
 def test_missing_env_defaults_no_root_cleanup():
-    """脚本静态保护：目录变量缺失时有 cmd-main 同款默认值，且不会落到 /。"""
-    for path in (INIT, CALLBACK):
-        text = open(path, encoding="utf-8").read()
-        assert "set -u" in text
-    cb = open(CALLBACK, encoding="utf-8").read()
-    assert 'PKGVAR="${TRIM_PKGVAR:-/tmp/YuZip-var}"' in cb
-    assert 'APPDEST="${TRIM_APPDEST:-$SELF_DIR}"' in cb
-    assert '"${TRIM_PKGTMP:-}"' in cb and "$APPDEST" in cb
-    return "缺失环境变量有安全默认值"
+    """最小环境真实执行回调：set -u 下不崩，且变量缺失也不会清空当前目录。"""
+    with tmpdir() as root:
+        cbdir = os.path.join(root, "cmd")
+        d(cbdir)
+        cb = os.path.join(cbdir, "uninstall_callback")
+        shutil.copy(CALLBACK, cb)
+        sentinel = os.path.join(root, "keep.txt")
+        with open(sentinel, "w", encoding="utf-8") as fh:
+            fh.write("keep")
+        # 最小 env → 默认 keep、SELF_DIR=root；${TRIM_*} 缺 :- 默认值会在 set -u 下失败。
+        run(cb)
+        assert os.path.exists(sentinel), "缺失环境变量导致误删了非应用目录内容"
+    return "缺失环境变量: set -u 下不崩且不误删"
 
 
 check("missing env defaults", test_missing_env_defaults_no_root_cleanup)

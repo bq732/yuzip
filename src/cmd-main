@@ -2,7 +2,7 @@
 # YuZip 服务控制（fnOS cmd/main：start / stop / status / restart）
 set -u
 
-# fnOS 注入这些变量；未注入时给安全默认值，避免写到 /。
+# 未注入时给安全默认值，避免写到 /。
 TRIM_APPDEST="${TRIM_APPDEST:-$(cd "$(dirname "$0")/.." && pwd)}"
 TRIM_PKGVAR="${TRIM_PKGVAR:-/tmp/YuZip-var}"
 export TRIM_APPDEST TRIM_PKGVAR
@@ -10,7 +10,7 @@ mkdir -p "$TRIM_PKGVAR" 2>/dev/null
 
 LOG_FILE="${TRIM_PKGVAR}/info.log"
 PID_FILE="${TRIM_PKGVAR}/app.pid"
-LOG_MAX_BYTES=$((10 * 1024 * 1024))   # 日志超过 10 MB 时轮转，避免长期运行撑满数据分区
+LOG_MAX_BYTES=$((10 * 1024 * 1024))   # 超 10 MB 轮转，防撑满数据分区
 
 PID=""
 if [ -f "$PID_FILE" ]; then
@@ -23,12 +23,12 @@ running() {
 
 start() {
   if running; then
-    echo "YuZip 已在运行（进程号 $PID）"
+    echo "YuZip 已在运行（进程号 ${PID}）"
     return 0
   fi
-  # 用包内 Python，并让动态链接器找到随包 libpython。
+  # 让动态链接器找到随包 libpython。
   export LD_LIBRARY_PATH="$TRIM_APPDEST/runtime/lib:${LD_LIBRARY_PATH:-}"
-  # 强制 UTF-8，保证中文文件名与编码正确。
+  # 强制 UTF-8 保证中文文件名正确。
   export PYTHONUTF8=1
   export PYTHONDONTWRITEBYTECODE=1
   export PYTHONUNBUFFERED=1
@@ -38,7 +38,7 @@ start() {
     return 1
   fi
   cd "$TRIM_APPDEST" || return 1
-  # 启动时判一次日志大小，运行中零开销。
+  # 启动时判一次，运行中零开销。
   if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)" -gt "$LOG_MAX_BYTES" ]; then
     mv -f "$LOG_FILE" "$LOG_FILE.1"
   fi
@@ -51,7 +51,7 @@ start() {
     rm -f "$PID_FILE"
     return 1
   fi
-  echo "YuZip 已启动（进程号 $PID）"
+  echo "YuZip 已启动（进程号 ${PID}）"
   return 0
 }
 
@@ -75,7 +75,7 @@ stop() {
 
 status() {
   if running; then
-    echo "YuZip 正在运行（进程号 $PID）"
+    echo "YuZip 正在运行（进程号 ${PID}）"
     return 0
   fi
   rm -f "$PID_FILE"

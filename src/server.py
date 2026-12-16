@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""YuZip 后端：fnOS 网关后的 Unix-socket HTTP 服务，仅用标准库。
-
-压缩交给内置 7zzs；旧式编码文件名的 ZIP 走 zipfile，以便按代码页修复乱码。
-"""
+"""YuZip 后端：fnOS 网关后的 Unix-socket HTTP 服务，仅用标准库；旧式编码名的 ZIP 走 zipfile 以便按代码页修复乱码。"""
 
 import bisect
 import collections
@@ -34,17 +31,17 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler
 
-_CACHE_LOCK = threading.RLock()  # 保护共享缓存的读写与淘汰
-_EVP_AES = None           # libcrypto EVP 函数集（首次使用时初始化）
+_CACHE_LOCK = threading.RLock()
+_EVP_AES = None
 _EVP_AES_FAILED = False   # 初始化失败后不再重试，避免每次解密都去 dlopen
 
-# 下列魔数集中定义，避免散落在各处难以调参。
-LOG_CHUNK = 1 << 16            # 子进程输出读取块大小 64 KiB
-LOG_TAIL = 8                   # 进度百分比跨块时保留的尾巴长度
-LOG_BUFFER_MAX = 65536         # 日志缓冲区上限，超限截断
-LOG_KEEP_TAIL = 4096           # 截断后保留的尾部长度
-POLL_TICK = 0.5                # 子进程/管道轮询间隔上限（秒）
-ZIP_PREFIX_SCAN = 16 * 1024 * 1024  # MP4 头伪装 ZIP 时扫描 PK 魔数的上限
+# 魔数集中定义，避免散落各难以调参。
+LOG_CHUNK = 1 << 16
+LOG_TAIL = 8
+LOG_BUFFER_MAX = 65536
+LOG_KEEP_TAIL = 4096
+POLL_TICK = 0.5
+ZIP_PREFIX_SCAN = 16 * 1024 * 1024
 PROGRESS_RE = re.compile(rb"(\d{1,3})\s*%")  # 进度百分比正则（预编译，避免每块重编译）
 
 APP_NAME = "com.yu.yuzip"
@@ -60,10 +57,8 @@ API_SOCKET = "/var/run/trim_open_gateway_apiscope.socket"
 VOL_RE = re.compile(r"^/vol\d+(/|$)")
 VOL_ROOT_RE = re.compile(r"^/vol\d+$")
 
-# 职责模块已按职责拆分到 yuzip_server/ 目录；按固定顺序合并进本模块命名空间。
-# 使用 exec 合并而非普通 import：网关与回归脚本仍以单一 server 模块取用全部符号，
-# 且测试会在模块级重绑 SEVENZ/VAULT_FILE/check_acl 等全局，只有共用同一份
-# globals() 才能保证重绑对拆分后的函数同样生效。
+# 拆分到 yuzip_server/ 后按固定顺序 exec 合并（而非 import）：网关与回归脚本仍以单一 server 模块取符号，
+# 且测试在模块级重绑 SEVENZ/VAULT_FILE/check_acl，只有共用同一份 globals() 才能让重绑生效。
 _FRAGMENT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "yuzip_server")
 _FRAGMENTS = (
     "core.py",

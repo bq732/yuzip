@@ -4,18 +4,18 @@ function rememberJob(id) {
   if (seenJobs.size > SEEN_JOBS_MAX) seenJobs.delete(seenJobs.values().next().value);
 }
 const seenJobs = new Set();
-let jobsInFlight = false;     // 上一个任务请求未回来时跳过本次轮询。
-let monitorTimer = null;      // 面板打开时轮询任务列表（setTimeout 链，空闲退避）
+let jobsInFlight = false;     
+let monitorTimer = null;      
 let monitorRunning = false;
-// 活跃任务轮询间隔（ms）：调小到 600ms 让进度条更跟手；空闲仍退避到 5s，后台页钳到 3s。
+
 const POLL_ACTIVE_MS = 600;
 let monitorDelay = POLL_ACTIVE_MS;
-// 首次同步只对齐状态，不重放历史提示。
+
 let firstTaskSync = true;
 
 function describe(j) {
-  // 进行中的任务还没有 result，不能落到末尾的“完成”兜底，
-  // 否则状态明明是“进行中”，详情却显示“完成”，容易被误读为已结束。
+  // 进行中任务无 result，不能落到“完成”兜底，否则被误读为已结束
+  
   if (!j.done) return j.stage || '';
   const r = j.result || {};
   if (j.cancelled) return '已停止';
@@ -26,13 +26,13 @@ function describe(j) {
   if (r.dest) {
     const enc = r.filenameEncoding ? `，文件名按 ${r.filenameEncoding.toUpperCase()} 还原` : '';
     const main = `已解压 ${r.files != null ? r.files + ' 个文件' : '内容'}到 ${r.dest}${enc}`;
-    // note 为补充说明，跟在主句后。
+    
     return r.note ? `${main}；${r.note}` : main;
   }
   if (r.output) {
     const parts = [`已生成 ${r.output}`];
     if (r.volumes) parts.push(`共 ${r.volumes} 个分卷`);
-    // 同名被改名时带此说明。
+    
     const main = parts.join('，');
     return r.note ? `${main}；${r.note}` : main;
   }
@@ -109,7 +109,7 @@ function taskRow(j, expanded) {
     if (expanded) { const pre = row.querySelector('.task-console'); if (pre) pre.scrollTop = pre.scrollHeight; }
   };
   actions.appendChild(logToggle);
-  // 复制时才取完整日志（轮询只回末尾）。
+  // 轮询只回末尾日志，复制时才取完整
   const copy = document.createElement('button');
   copy.className = 'ghost'; copy.type = 'button';
   copy.textContent = '复制输出';
@@ -118,7 +118,7 @@ function taskRow(j, expanded) {
     try {
       const r = await api('/api/job/log?id=' + encodeURIComponent(j.id));
       if (r && Array.isArray(r.log) && r.log.length) text = r.log.join('\n');
-    } catch (e) { /* 取不到完整日志时退回当前行已渲染的内容 */ }
+    } catch (e) {  }
     if (!text) {
       const pre = row.querySelector('.task-console');
       text = (pre ? pre.textContent : '') || j.error || '';
@@ -161,7 +161,7 @@ function taskRow(j, expanded) {
   return row;
 }
 
-// 复用行时只更新会变化的部分，保留展开态、滚动位与按钮焦点。
+// 只更新变化部分，保留展开态/滚动位/焦点
 function updateTaskRow(row, j) {
   const st = jobStatus(j);
   row.className = 'task-row ' + st.cls + (row.classList.contains('expanded') ? ' expanded' : '');
@@ -210,7 +210,7 @@ function updateTaskRow(row, j) {
 }
 
 async function refreshTasks() {
-  if (jobsInFlight) return null;   // 上一请求未回，跳过本次避免乱序与重复处理。
+  if (jobsInFlight) return null;   // 上一请求未回则跳过，避免乱序与重复处理
   jobsInFlight = true;
   try {
     const r = await api('/api/jobs', 'GET', null, 20000);
@@ -222,7 +222,7 @@ async function refreshTasks() {
     $('tasks-empty').hidden = jobs.length > 0;
     const qi = $('queue-info');
     if (qi) {
-      // heavy 上限用户设，light 由后端按核数定。
+      
       const parts = [];
       if (r.max) parts.push('任务 ' + r.max);
       if (r.lightMax) parts.push('单任务线程 ' + r.lightMax);
@@ -230,7 +230,7 @@ async function refreshTasks() {
         ? `· ${parts.join('/')}${r.queued ? ' · 排队 ' + r.queued : ''}`
         : '';
     }
-    // 「运行 x」并入并行任务数那一行的提示，标题旁只留上限与排队数。
+    
     const ph = $('parallel-hint');
     if (ph) {
       const activeCount = (r.running || 0) + (r.lightRunning || 0);
@@ -238,15 +238,15 @@ async function refreshTasks() {
     }
     const pl = $('parallel-limit');
     if (pl && r.max && Number(pl.value) !== r.max) {
-      // 只在下拉存在该选项时赋值，否则会变成空串并被后端当成 0。
+      // 仅下拉存在该选项时赋值，否则空串被后端当成 0
       if ([...pl.options].some(o => Number(o.value) === r.max)) pl.value = String(r.max);
     }
     const list = $('task-list');
-    // 后端只留 JOB_MAX 个任务，同步清理参数。
+    // 后端只留 JOB_MAX 个任务，同步清理参数
     const liveIds = new Set(jobs.map(j => j.id));
     for (const key of jobParams.keys()) if (!liveIds.has(key)) jobParams.delete(key);
 
-    // 按 id 复用任务行，避免每秒重建导致点击落空与掉帧。
+    // 按 id 复用行，避免每秒重建导致点击落空/掉帧
     const existing = new Map([...list.children].map(r => [r.dataset.id, r]));
     const keep = new Set();
     for (const j of jobs) {
@@ -259,21 +259,25 @@ async function refreshTasks() {
 
     for (const j of jobs) {
       if (j.done && !seenJobs.has(j.id)) {
-        // 首次同步只登记不提示：jobParams 仅在内存，重开后为空；本会话仍在
-        // jobParams 里的任务不可能是历史，避免秒级任务首刷前完成被误吞提示。
+        // jobParams 仅内存，本会话其中的任务非历史，避免首刷前完成被误吞提示
+        
         if (firstTaskSync && !jobParams.has(j.id)) { rememberJob(j.id); continue; }
         if (j.needPassword && !j.ok && jobParams.has(j.id)) {
           const params = jobParams.get(j.id);
           const payload = params.payload;
-          // 进入分支即登记，避免弹框打开时每秒轮询重复排队。
+          // 进入即登记，避免弹框打开时每秒轮询重复排队
           rememberJob(j.id);
-          // 缓存密码已失效，先清掉再弹框。
-          clearSessionPassword();
+          // 仅当缓存密码属于本任务包才清，否则会清空用户另一个包的密码
+          
+          const bindTarget = retryTarget(params);
+          const bindPath = (bindTarget.payload && bindTarget.payload.path) || '';
+          if (!sessionPasswordPath || sessionPasswordPath === bindPath) clearSessionPassword();
           askPassword(j.error, (pwd, encoding) => {
-            // 批量任务的重试只重提失败的那一个包，不能把整批 paths 再提交一次。
-            const { endpoint, payload: retryPayload, title } = retryTarget(params);
-            const taskPath = (retryPayload && retryPayload.path) || $('open-path').value.trim();
-            setSessionPassword(pwd, encoding, taskPath);
+            // 重试只重提失败的那一个包，不重提整批 paths
+            const { endpoint, payload: retryPayload, title } = bindTarget;
+            const taskPath = (retryPayload && retryPayload.path) || currentExtractPath();
+            
+            if (!sessionPasswordPath || sessionPasswordPath === taskPath) setSessionPassword(pwd, encoding, taskPath);
             if (endpoint && retryPayload) {
               startJob(endpoint, withPassword(retryPayload, pwd, encoding), title);
             }
@@ -291,23 +295,23 @@ async function refreshTasks() {
         }
       }
     }
-    firstTaskSync = false;   // 之后完成的任务才需要提示
+    firstTaskSync = false;   
     return jobs;
   } catch (e) {
     setStatus(false, '任务监测连接失败: ' + e.message, 'jobs');
-    return null;   // 未知状态，调用方据此不要停表。
+    return null;   
   } finally {
     jobsInFlight = false;
   }
 }
 
-// 批量解压的每个子任务都带完整 paths，重试时必须拆成单包任务，
-// 否则一次密码错误会重新提交整批（未出错的包也被迫重跑）。
+// 重试须拆成单包，否则一次密码错误会重提整批（未出错包也重跑）
+
 function retryTarget(params) {
   const payload = params.payload || {};
   if (params.endpoint === '/api/batch-extract' && Array.isArray(payload.paths)) {
-    // 优先用提交时记录的确切路径（retryPath）：同批次里可能有同名文件（不同目录），
-    // 按 basename 反查会选错包。老任务没有 retryPath 时才退回标题反查 / 首个包。
+    // 优先用 retryPath：同名文件(不同目录)按 basename 反查会选错包
+    
     let path = params.retryPath;
     if (!path) {
       const wanted = String(params.title || '').replace(/^解压\s*/, '').trim();
@@ -326,16 +330,17 @@ function retryPasswordJob(id) {
   if (!params) { toast('无法重试：该任务的参数已不在当前会话中'); return; }
   askPassword('重新输入该任务的密码', (pwd, encoding) => {
     const { endpoint, payload: retryPayload, title } = retryTarget(params);
-    const taskPath = (retryPayload && retryPayload.path) || $('open-path').value.trim();
-    setSessionPassword(pwd, encoding, taskPath);
+    const taskPath = (retryPayload && retryPayload.path) || currentExtractPath();
+    // 不覆盖用户为另一个包设置的会话密码
+    if (!sessionPasswordPath || sessionPasswordPath === taskPath) setSessionPassword(pwd, encoding, taskPath);
     startJob(endpoint, withPassword(retryPayload, pwd, encoding), title);
   }, passwordModeForEndpoint(params.endpoint), null);
 }
 
-// 体积超限任务的处置：服务端按任务 id 保存参数并重新提交，前端重开后仍可处理，不依赖 jobParams。
-// mode: 'ask'=弹确认框（按钮触发）、'continue'=直接继续（自动弹框的确认回调）、'cancel'=直接取消。
+// 服务端按 id 存参数，前端重开后仍可处理，不依赖 jobParams
+
 async function resolveSizeConfirm(id, action) {
-  rememberJob(id);   // 立即登记，避免轮询在请求返回前重复弹窗
+  rememberJob(id);   // 立即登记，避免请求返回前轮询重复弹窗
   try {
     const r = await api('/api/resolve-confirm', 'POST', { id, action });
     if (action === 'continued' && r.id) { rememberJob(r.id); startMonitor(); }
@@ -346,14 +351,14 @@ async function resolveSizeConfirm(id, action) {
   }
 }
 function retrySizeConfirm(id, message) {
-  // "查看并确认"按钮：再次弹框，用户选择继续或取消。
+  
   showConfirm(message || '该任务解压体积超过上限，是否继续解压？',
     () => resolveSizeConfirm(id, 'continued'),
     () => resolveSizeConfirm(id, 'cancelled'));
 }
 
 function anyActiveJobs(jobs) {
-  if (!jobs) return true;   // 状态未知（请求失败/被跳过）时不要停表。
+  if (!jobs) return true;   
   return jobs.some(j => !j.done);
 }
 function stopMonitor() {
@@ -364,7 +369,7 @@ function scheduleMonitor(delay) {
   clearTimeout(monitorTimer);
   monitorTimer = setTimeout(monitorTick, delay);
 }
-// 有任务时 1 秒一刷；全空闲或后台时逐级退避到 5 秒，别一直空转。
+// 空闲/后台逐级退避到5s，别一直空转
 async function monitorTick() {
   monitorTimer = null;
   if (!monitorRunning) return;
@@ -383,7 +388,7 @@ async function monitorTick() {
 }
 function startMonitor() {
   if (monitorRunning) {
-    // 已有表在跑：新任务要尽快反映，把退避中的定时器拨回活跃间隔。
+    // 新任务要尽快反映，把退避定时器拨回活跃间隔
     monitorDelay = POLL_ACTIVE_MS;
     if (monitorTimer != null) scheduleMonitor(POLL_ACTIVE_MS);
     return;
@@ -399,15 +404,15 @@ async function startJob(endpoint, payload, title) {
   try {
     const r = await api(endpoint, 'POST', Object.assign({}, payload, { title }));
     if (r.id) jobParams.set(r.id, { endpoint, payload, title });
-    // 批量提交返回 ids[]：逐个登记，失败重试时才能按 id 找回参数。
+    // 逐个登记 ids[]，失败重试才能按 id 找回参数
     if (Array.isArray(r.ids)) for (const id of r.ids) jobParams.set(id, { endpoint, payload, title });
-    startMonitor();  // 内部首次 refreshTasks，勿再重复轮询。
+    startMonitor();  // 内部会首次 refreshTasks，勿再重复轮询
     return r.id || (Array.isArray(r.ids) && r.ids[0]) || null;
   } catch (e) {
     if (e.needPassword) {
-      clearSessionPassword();   // 缓存密码已失效，先清掉再弹框。
+      clearSessionPassword();   
       askPassword(e.message, (pwd, encoding) => {
-        // 启动失败要密码的任务绑定其包路径。
+        
         setSessionPassword(pwd, encoding, (payload && payload.path) || '');
         startJob(endpoint, withPassword(payload, pwd, encoding), title);
       }, passwordModeForEndpoint(endpoint));
@@ -418,18 +423,18 @@ async function startJob(endpoint, payload, title) {
   }
 }
 
-// 事件绑定
-// webview 可能恢复上次勾选状态，而恢复不触发 change。
-// 启动时四个冲突选项统一复位为未勾选，让用户明确选择覆盖或改名。
-for (const id of ['overwrite', 'auto-rename', 'ar-overwrite', 'ar-auto-rename']) $(id).checked = false;
-// 覆盖与自动重命名互斥。
+
+// webview 恢复勾选不触发 change，故主动复位：覆盖默认关，自动重命名默认开。
+for (const id of ['overwrite', 'ar-overwrite']) $(id).checked = false;
+for (const id of ['auto-rename', 'ar-auto-rename']) $(id).checked = true;
+
 $('overwrite').addEventListener('change', (e) => {
   if (e.target.checked) $('auto-rename').checked = false;
 });
 $('auto-rename').addEventListener('change', (e) => {
   if (e.target.checked) $('overwrite').checked = false;
 });
-// 压缩页同理：覆盖或改名二选一。
+
 $('ar-overwrite').addEventListener('change', (e) => {
   if (e.target.checked) $('ar-auto-rename').checked = false;
 });
@@ -440,11 +445,11 @@ $('ar-auto-rename').addEventListener('change', (e) => {
 $('btn-list').onclick = () => onExtractPrimary();
 $('codepage').onchange = () => {
   const paths = extractSelection();
-  // 批量多选时改编码不能走单路径 /api/list；清空列表让用户重新批量解压即可。
+  // 批量改编码不能走单路径 /api/list，清空列表让用户重新批量解压
   if (paths.length >= 2) {
     if (listing) { listing = null; renderListing(); }
-    if ($('list-card')) $('list-card').hidden = true;
+    syncListCardMode();
     return;
   }
-  if ($('open-path').value.trim()) doList();
+  if (paths.length === 1) doList();
 };

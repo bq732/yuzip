@@ -73,8 +73,7 @@ EXTRACT_MAX_RATIO = int(os.environ.get("YUZIP_EXTRACT_MAX_RATIO", "2000"))
 # 解压前预留的磁盘空间：可用空间须大于「解压体积 + 该预留」才放行。
 EXTRACT_FREE_MARGIN = int(os.environ.get("YUZIP_EXTRACT_FREE_MARGIN", str(512 * 1024 ** 2)))
 
-# 任务并行
-# 最多并行 get_parallel() 个 heavy 任务，其余排队；上限可持久化。
+# 任务并行：最多 get_parallel() 个 heavy 任务，其余排队，上限可持久化。
 DEFAULT_PARALLEL = 3
 PARALLEL_MIN, PARALLEL_MAX = 1, 16
 # 持久化在运行数据目录（TRIM_PKGVAR 由 fnOS 注入）。
@@ -85,22 +84,20 @@ PARALLEL_LOCK = threading.Lock()
 # 内存缓存一份，避免 /api/jobs 每秒轮询都读盘。
 _PARALLEL_CACHE = None
 
-# 并发槽位
-# heavy：7z/xz 等自带多线程的进程（含自动/多线程解压），多开只增抢核，用界面配置的上限。
-# light：zip/tar.gz 与单线程解压，按核数放宽。
+# 并发槽位：heavy（7z/xz 等自带多线程）用界面配置上限，多开只增抢核；light（单线程）按核数放宽。
 LIGHT_MAX = 16          # light 上限，防止核数很多时一次起太多进程
-LIGHT_TASK_MB = 160     # 单个 light 任务的经验内存峰值
+LIGHT_TASK_MB = 160
 HEAVY_FMTS = frozenset((
     "7z", "xz", "txz", "tar.xz", "bz2", "tbz2", "tar.bz2",
     "zst", "zstd", "tzst", "tar.zst",
 ))
 
-_JOB_QUEUE = collections.deque()   # (任务号, 函数, 参数, 槽位类别)
-_RUNNING = 0           # heavy 占用数
-_RUNNING_LIGHT = 0     # light 占用数
+_JOB_QUEUE = collections.deque()
+_RUNNING = 0
+_RUNNING_LIGHT = 0
 _MEM_CACHE = None      # (monotonic, 可用内存 MB)，避免轮询反复读 /proc
 # 下列缓存用 OrderedDict 实现真 LRU：命中 move_to_end，超限淘汰最久未用项。均在 _CACHE_LOCK 下访问。
-_FORMAT_CACHE = collections.OrderedDict()  # 路径 -> ((大小, mtime_ns), 格式)
+_FORMAT_CACHE = collections.OrderedDict()
 _FORMAT_CACHE_MAX = 256  # 缓存上限，防止长期运行后无限增长
 # 前缀探测要读尾部 64 KiB，按 (大小, mtime_ns) 缓存。
 _ZIP_PREFIX_CACHE = collections.OrderedDict()
@@ -108,8 +105,7 @@ _ZIP_PREFIX_CACHE_MAX = 256
 # RAR 前缀探测要扫描最多 4 MiB，同样按 (大小, mtime_ns) 缓存。
 _RAR_PREFIX_CACHE = collections.OrderedDict()
 _RAR_PREFIX_CACHE_MAX = 256
-# ZIP 名称是否需代码页修复：按 (realpath, 大小, mtime_ns) 缓存判定，
-# 避免同一次解压在列目录、体积守卫、代码页探测里反复全量扫中央目录。
+# ZIP 是否需代码页修复按 (realpath, 大小, mtime_ns) 缓存，避免同一次解压在列目录、体积守卫、代码页探测里反复全量扫中央目录。
 _CODEPAGE_CACHE = collections.OrderedDict()
 _CODEPAGE_CACHE_MAX = 128
 
@@ -206,8 +202,7 @@ def job_slot_kind(fn, params):
     """按格式/线程数判断槽位类别：heavy 自身多线程占满核，light 单线程可多开。不嗅探文件。"""
     name = getattr(fn, "__name__", "")
     if name == "do_extract":
-        # 解压的 -mmt 来自用户线程选择：显式 1 线程才可多开；自动/多线程会吃满核，
-        # 必须跟着解压包一起限制并发，否则多个 light 解压各占全核导致超订阅。
+        # -mmt 来自用户线程选择：显式 1 线程才可多开，自动/多线程会吃满核，必须随解压包一起限并发，否则多个 light 解压各占全核导致超订阅。
         return "light" if parse_threads(params.get("threads")) == 1 else "heavy"
     if name != "do_archive":
         return "light"

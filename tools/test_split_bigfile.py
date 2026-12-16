@@ -1,15 +1,20 @@
-"""分卷大文件解压回归：Bug A（合并临时文件被当成解压产物）/ Bug B（tar 流用首卷而非合并归档）。
-
-需要真实 7-Zip：YUZIP_7Z=/tmp/7zmac/7zz python3 test_split_bigfile.py
-"""
+"""分卷大文件解压回归（Bug A 合并临时文件误当产物 / Bug B tar 流用首卷）；需 YUZIP_7Z。"""
 import os, sys, tempfile, shutil, collections, subprocess, gzip, re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, os.pardir, "src"))
 os.environ["YUZIP_DEV_NO_ACL"] = "1"
+# 运行数据须在 import server 前隔离，否则写入真实库/日志。
+_var = tempfile.mkdtemp(prefix="yuzip-test-var-")
+os.environ["TRIM_PKGVAR"] = _var
+os.environ["YUZIP_TEMP_JOURNAL"] = os.path.join(_var, "tempfiles.journal")
+os.environ["YUZIP_VAULT"] = os.path.join(_var, "passwords.json")
+os.environ["YUZIP_PARALLEL_FILE"] = os.path.join(_var, "parallel.json")
 import server
 
-SEVENZ = os.environ.get("YUZIP_7Z", "/tmp/7zmac/7zz")
+SEVENZ = os.environ.get("YUZIP_7Z") or next(
+    (p for p in (shutil.which(n) for n in ("7zz", "7zzs", "7z", "7za")) if p),
+    "/tmp/7zmac/7zz")
 if not os.path.exists(SEVENZ):
     sys.exit("set YUZIP_7Z to a 7-Zip executable (7zz)")
 server.SEVENZ = SEVENZ
@@ -59,7 +64,7 @@ try:
     with open(os.path.join(src, "hello.txt"), "w") as f:
         f.write("hello split\n")
 
-    # ---------- Bug A: 7z 数字分卷解压，产物不含合并临时文件 ----------
+    # Bug A: 7z 数字分卷产物不含合并临时文件
     r = run7z("a", "-t7z", "-v30k", os.path.join(root, "split.7z"),
               os.path.join(src, "*"))
     check("create 7z split volumes", r.returncode == 0, r.stdout.decode("utf-8", "replace"))
@@ -69,20 +74,21 @@ try:
     j = job()
     dest_a = os.path.join(root, "dest_a")
     result = server.do_extract(j, {"path": vol1, "dest": dest_a})
-    # 智能布局会把松散归档放进以包名为名的文件夹，实际产物目录以 result["dest"] 为准。
+    # 智能布局产物目录以 result["dest"] 为准。
     final_a = result.get("dest") or dest_a
-    # 只应有 hello.txt 与 sub/payload.bin 两个真实产物；合并临时文件不应计入。
+    # 真实产物仅 2 个，合并临时文件不计。
     check("Bug A: files count excludes merge temp", result.get("files") == 2,
           "files=%r note=%r" % (result.get("files"), result.get("note")))
     check("Bug A: extracted content intact",
           open(os.path.join(final_a, "sub", "payload.bin"), "rb").read() == payload)
-    # 7z 数字分卷首卷可被 7-Zip 直读：不再合并、不生成 GB 级临时包。
+    # 7z 首卷可被直读：不合并、不生成 GB 级临时包。
     leftovers = [p for p in j["tempfiles"] if os.path.basename(p).startswith("YuZip-split-")]
     check("Bug A: 7z split read directly (no merge temp)", len(leftovers) == 0, j["tempfiles"])
-    check("Bug A: no temp leftover on disk",
-          not any(os.path.exists(p) for p in leftovers), leftovers)
+    # 列表为空时断言恒真，须扫磁盘确认无残留。
+    on_disk = [n for n in os.listdir(root) if n.startswith("YuZip-split-")]
+    check("Bug A: no temp leftover on disk", not on_disk, on_disk)
 
-    # ---------- Bug B: tar.gz 裸分卷解压走完整合并归档 ----------
+    # Bug B: tar.gz 裸分卷走完整合并归档
     tar_path = os.path.join(root, "bundle.tar")
     tgz_path = os.path.join(root, "bundle.tar.gz")
     r = run7z("a", "-ttar", tar_path, os.path.join(src, "*"))
@@ -95,7 +101,7 @@ try:
     j2 = job()
     dest_b = os.path.join(root, "dest_b")
     result2 = server.do_extract(j2, {"path": tgz_path + ".001", "dest": dest_b})
-    # 同上，智能布局的实际产物目录以 result["dest"] 为准。
+    # 产物目录以 result["dest"] 为准。
     final_b = result2.get("dest") or dest_b
     out_b = os.path.join(final_b, "sub", "payload.bin")
     check("Bug B: tar.gz split extracted payload intact",

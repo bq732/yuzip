@@ -1,8 +1,6 @@
 # —— 职责：HTTP 服务：Handler 路由、UnixServer、启动清理与 main ——
-# 静态资源缓存：前端 app.js/style.css/index.html 每次开页都读盘并全量重下，NAS
-# 网络下拖慢首屏。按 (mtime_ns, size) 缓存内容，配合 If-Modified-Since 返回
-# 304，让浏览器复用副本；文件一变缓存键随之变化，自动读新内容。
-_STATIC_CACHE = {}   # target -> (mtime_ns, size, etag, mime, data)
+# 静态资源缓存：开页即读盘并全量重下在 NAS 下拖慢首屏；按 (mtime_ns, size) 缓存内容、配 If-Modified-Since 回 304，文件一变缓存键随之变化。
+_STATIC_CACHE = {}
 
 def _static_file(target):
     """返回 (mtime_ns, size, etag, mime, data) 或 None（读取失败）。"""
@@ -35,8 +33,7 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):
-        # UnixStreamServer 用字符串作为 client_address，而
-        # address_string() 无法对字符串做索引。
+        # UnixStreamServer 用字符串作 client_address，而 address_string() 无法对字符串做索引。
         client = str(self.client_address) if self.client_address else "-"
         log("%s - %s" % (client, fmt % args))
 
@@ -50,8 +47,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _uid(self):
         uid = self.headers.get("X-Trim-Userid", "")
-        # 仅本地开发显式关闭 ACL 时补默认 uid，让纯浏览器直连（无网关注入 header）
-        # 能走通 full chain；有 token（生产）时忽略开发开关，避免绕过网关身份注入。
+        # 仅本地开发关 ACL 时补默认 uid 让纯浏览器直连能走通 full chain；有 token（生产）时忽略开发开关，避免绕过网关身份注入。
         if not uid and _dev_no_acl():
             return "1000"
         return uid
@@ -217,11 +213,9 @@ class Handler(BaseHTTPRequestHandler):
                 params = dict(data)
                 params["path"] = path_item
                 params["uid"] = data["uid"]  # 保持与通用 /api/extract 一致的 int uid
-                # 批量解压强制自动重命名：同名文件夹整套另存为 X_1，
-                # 说明由 _smart_layout 写进 job["_smart_note"] 并拼进任务状态。
+                # 批量解压强制自动重命名：同名文件夹整套另存为 X_1，说明由 _smart_layout 写进 job["_smart_note"] 并拼进任务状态。
                 params["autoRename"] = True
-                # 每个子任务用各自压缩包文件名作标题，与单个解压「解压 xxx.zip」一致，
-                # 队列里就能直接看出是哪一包，而不是统一显示「批量解压 N 个」。
+                # 每个子任务用各自压缩包文件名作标题，与单个解压「解压 xxx.zip」一致，队列里一眼看出是哪一包。
                 file_title = "解压 " + os.path.basename(str(path_item))
                 jid = new_job("extract", file_title, uid, params)
                 submit_job(jid, do_extract, params)
@@ -271,9 +265,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/resolve-confirm":
-            # 体积超限任务的用户处置：continue=带 sizeConfirmed 重新提交原任务；
-            # cancel=把旧任务标记为已取消。参数取自服务端保存的 job["params"]，
-            # 因此前端刷新后（后端仍在）依然可以处理，不依赖前端内存里的 jobParams。
+            # 体积超限任务的处置：continue=带 sizeConfirmed 重提原任务，cancel=标记已取消；参数取自服务端 job["params"]，前端刷新后仍可处理。
             jid = data.get("id", "")
             action = data.get("action") or "continue"
             with JOBS_LOCK:
@@ -285,8 +277,7 @@ class Handler(BaseHTTPRequestHandler):
             if not job or not is_pending or params is None:
                 error(self, 400, "该任务当前不接受确认处理")
                 return
-            # 兼容两种写法：前端 app.js 发送 "cancelled"，历史接口/测试用 "cancel"。
-            # 二者都表示取消；其余值（continue/continued/缺省）才走继续解压分支。
+            # 兼容两种写法：前端发 "cancelled"、历史接口/测试用 "cancel"，二者都表示取消；其余值才走继续解压分支。
             if action in ("cancel", "cancelled"):
                 with JOBS_LOCK:
                     job.update(confirmResolved="cancelled", cancelled=True,
@@ -294,8 +285,7 @@ class Handler(BaseHTTPRequestHandler):
                                needConfirm=False)
                 json_response(self, 200, {"ok": True, "action": "cancelled"})
                 return
-            # continue：清掉待确认标记，带 sizeConfirmed 重新入队。
-            # job["kind"] 为 "extract"/"archive"，统一去掉 "/"、"api/" 前缀再查路由。
+            # continue：清掉待确认标记，带 sizeConfirmed 重新入队；job["kind"] 为 extract/archive，去掉 /、api/ 前缀再查路由。
             _kind = job["kind"].lstrip("/")
             if _kind.startswith("api/"):
                 _kind = _kind[4:]
@@ -418,11 +408,9 @@ class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
     allow_reuse_address = True
 
-# 启动时清理上次崩溃遗留的临时文件，只跑一次。
-# 只扫系统临时目录的本应用前缀，避免误伤用户目录里的同名文件。
+# 启动时只跑一次，清理上次崩溃遗留的临时文件；只扫系统临时目录的本应用前缀，避免误伤用户目录同名文件。
 STALE_TEMP_SECONDS = 3600
-# 保留 YuZip-tar-/YuZip-sfx-：新版虽不再生成这两类临时文件，但旧版本崩溃遗留的
-# 目录仍需清扫，删掉前缀会让这些遗留永远残留。
+# 保留 YuZip-tar-/YuZip-sfx- 前缀：新版不再生成，但旧版本崩溃遗留的目录仍需清扫，删掉前缀会让它们永远残留。
 _STALE_TEMP_PREFIXES = ("YuZip-split-", "YuZip-tar-", "YuZip-sfx-", ".YuZip-stream-",
                         ".YuZip-bak-", ".YuZip-over-", ".YuZip-aes-")
 
@@ -445,10 +433,7 @@ def sweep_stale_tempfiles():
     _sweep_journal(cutoff)
 
 def _sweep_journal(cutoff):
-    """处理日志里的用户目录临时产物（.YuZip-over-/.YuZip-aes-）。
-
-    .YuZip-bak- 不入日志：回滚失败时备份要留给用户人工检查，不能被清扫自动删掉。
-    """
+    """处理日志里的用户目录临时产物（.YuZip-over-/.YuZip-aes-）；.YuZip-bak- 不入日志——回滚失败时备份要留给用户人工检查，不能被清扫删掉。"""
     try:
         with _TEMP_JOURNAL_LOCK, open(TEMP_JOURNAL, "r", encoding="utf-8") as fh:
             lines = fh.readlines()
@@ -520,8 +505,7 @@ def main():
     server = UnixServer(SOCKET_PATH, Handler)
     os.chmod(SOCKET_PATH, SOCKET_MODE)
     log("serving %s on %s (www=%s, socket mode=%o)" % (GATEWAY_PREFIX, SOCKET_PATH, WWW_DIR, SOCKET_MODE))
-    # fnOS 的 stop 发 SIGTERM（cmd-main 等待 5 秒后才 SIGKILL）：转成 KeyboardInterrupt
-    # 走既有的优雅退出路径，给运行中任务几秒收尾时间。
+    # fnOS stop 发 SIGTERM（cmd-main 等 5 秒才 SIGKILL）：转成 KeyboardInterrupt 走既有优雅退出，给运行中任务几秒收尾。
     def _on_sigterm(signum, frame):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, _on_sigterm)

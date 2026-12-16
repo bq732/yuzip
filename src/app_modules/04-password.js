@@ -2,29 +2,46 @@
 function passwordModeForEndpoint(endpoint) {
   return endpoint && String(endpoint).indexOf('archive') >= 0 ? 'archive' : 'extract';
 }
-// 用新密码覆盖 payload，保留其余字段。
+
+// 清除键只在允许清空（设置密码）且输入框有内容时出现
+let pwdClearAllowed = false;
+function syncPwdClear() {
+  const clearBtn = $('pwd-clear'), input = $('pwd-input');
+  if (clearBtn && input) clearBtn.hidden = !pwdClearAllowed || !input.value;
+}
 function withPassword(payload, pwd, encoding) {
   return Object.assign({}, payload, {
     password: pwd, passwordEncoding: encoding || ''
   });
 }
-async function askPassword(desc, onOk, mode, onCancel) {
-  // 已有输入框时排队等待。
-  if (pending) { pendingQueue.push({ desc, onOk, mode, onCancel }); return; }
+// opts.prefill 预填已有密码，opts.canClear 允许清空后确定（回到无密码）
+async function askPassword(desc, onOk, mode, onCancel, opts) {
+  
+  if (pending) { pendingQueue.push({ desc, onOk, mode, onCancel, opts }); return; }
   pending = onOk;
   pending._mode = mode || 'extract';
   pending._onCancel = onCancel || null;
+  pending._opts = opts || null;
   const archiveMode = pending._mode === 'archive';
-  $('pwd-title').textContent = archiveMode ? '设置压缩密码' : '密码设置';
+  // 「提前设置密码」与「包里要密码」是两件事：前者留空即不带密码，后者必须输入
+  const settingPwd = archiveMode || !!(opts && opts.canClear);
+  $('pwd-title').textContent = archiveMode ? '设置压缩密码' : (settingPwd ? '设置解压密码' : '输入密码');
   $('pwd-input').placeholder = archiveMode ? '压缩密码' : '解压密码';
-  $('pwd-desc').textContent = desc || (archiveMode ? '设置压缩密码；留空则不加密。' : '该压缩包已加密，请输入解压密码。');
+  $('pwd-desc').textContent = desc || (archiveMode ? '留空则不加密。'
+    : (settingPwd ? '留空则不使用密码。' : '该压缩包已加密，请输入解压密码。'));
   $('pwd-ok').textContent = archiveMode ? '应用' : '确定';
-  // 压缩回填已配置的密码与编码，解压每次留空。
-  $('pwd-input').value = archiveMode ? (archivePwd || '') : '';
+  
+  // 复用弹窗时先收起清除键，下面按内容再决定是否显示
+  const clearBtn = $('pwd-clear');
+  if (clearBtn) clearBtn.hidden = true;
+  const prefill = archiveMode ? (archivePwd || '') : ((opts && opts.prefill) || '');
+  $('pwd-input').value = prefill;
+  pwdClearAllowed = !!(archiveMode || (opts && opts.canClear));
+  syncPwdClear();
   const pwdEnc = $('pwd-encoding');
   const caps = archiveMode ? archiveCaps() : null;
   if (pwdEnc) {
-    // 解压重置为自动；压缩按格式决定能否自定义编码。
+    
     pwdEnc.value = archiveMode ? (archivePwdEnc || '') : '';
     const encDisabled = archiveMode ? !caps.passwordEncoding : false;
     setMuted(pwdEnc, encDisabled,
@@ -32,25 +49,27 @@ async function askPassword(desc, onOk, mode, onCancel) {
   }
   const pwdEncHint = $('pwd-encoding-hint');
   if (pwdEncHint) {
-    pwdEncHint.textContent = archiveMode && !caps.passwordEncoding
-      ? '非 ZIP 格式的密码固定按 UTF-8 处理，无需选择编码。'
-      : '自研 AES 写入器，密码必须使用创建压缩包时使用的编码。';
-    // 与设置页 syncArchiveFormatOptions 同语义：编码可选时无需提示。
+    pwdEncHint.textContent = !archiveMode
+      ? '按打包时的编码选择，常见 GBK / UTF-8。'
+      : caps.passwordEncoding
+        ? '自研 AES 写入器，密码必须使用创建压缩包时使用的编码。'
+        : '非 ZIP 格式的密码固定按 UTF-8 处理，无需选择编码。';
+    
     pwdEncHint.hidden = !!(archiveMode && caps && caps.passwordEncoding);
   }
-  // 两种弹窗都显示「存入密码库」，勾选即按当前时间存。
+  
   const saveWrap = $('pwd-save-wrap');
   if (saveWrap) {
     saveWrap.hidden = false;
     $('pwd-save').checked = false;
   }
-  // 先开弹窗再异步拉密码库：右键直进解压页时库未加载，避免网络延迟卡住弹框。
+  // 先开弹窗再拉库，避免网络延迟卡住弹框
   openModal('pwd-modal', '#pwd-input');
   const wrap = $('pwd-saved-wrap'), sel = $('pwd-saved');
   sel.innerHTML = '';
   wrap.hidden = true;
   loadVault().then(() => {
-    // 弹框可能已被关闭/复用，回调里校验是否仍属于本次请求。
+    // 回调需校验弹框仍属本次请求（可能已关闭/复用）
     if (pending !== onOk || !sel.isConnected) return;
     sel.innerHTML = '';
     if (vault.length) {
@@ -75,39 +94,45 @@ function closePrompt() {
   if (canceled && canceled._onCancel) canceled._onCancel();
   drainPasswordQueue();
 }
-// 仅在当前没有弹框占用时取下一项，避免回调同步新开弹框时丢队。
+// 无弹框占用时才取下一项，避免同步新开弹框时丢队
 function drainPasswordQueue() {
   if (pending) return;
   const next = pendingQueue.shift();
-  if (next) askPassword(next.desc, next.onOk, next.mode, next.onCancel);
+  if (next) askPassword(next.desc, next.onOk, next.mode, next.onCancel, next.opts);
 }
 $('pwd-cancel').onclick = closePrompt;
 $('pwd-input').onkeydown = (e) => { if (e.key === 'Enter') $('pwd-ok').click(); };
+$('pwd-input').addEventListener('input', syncPwdClear);
+$('pwd-clear').onclick = () => {
+  $('pwd-input').value = '';
+  $('pwd-saved').value = '';
+  syncPwdClear();
+  $('pwd-input').focus();
+};
 $('pwd-saved').onchange = () => {
   const v = $('pwd-saved').value;
-  if (v) $('pwd-input').value = v;
+  if (v) { $('pwd-input').value = v; syncPwdClear(); }
 };
 $('pwd-ok').onclick = () => {
   const pwd = $('pwd-input').value;
-  // 压缩可留空，解压必填。
-  if (!pwd && !(pending && pending._mode === 'archive')) { toast('请输入密码'); return; }
+  
+  const canEmpty = !!pending && (pending._mode === 'archive'
+    || !!(pending._opts && pending._opts.canClear));
+  if (!pwd && !canEmpty) { toast('请输入密码'); return; }
   const encoding = $('pwd-encoding') ? $('pwd-encoding').value : '';
   const saveToVault = $('pwd-save-wrap') && !$('pwd-save-wrap').hidden && $('pwd-save').checked;
   const fn = pending;
   closeModal('pwd-modal'); pending = null;
   if (fn) fn(pwd, encoding, saveToVault);
-  // 落库：备注为时间戳，后端按密码去重。
+  
   if (saveToVault && pwd) {
-    // 提示不回显密码明文。
+    
     savePassword(pwd, vaultTimeLabel()).then((r) => {
       if (r && r.existed) toast('该密码已在密码库中');
       else if (r && r.ok) toast('已存入密码库');
     });
   }
   if (saveToVault && pwd) invalidateVault();
-  // fn 可能已同步开了新输入框，drain 内部会检查 pending，不会抢占。
+  // drain 内会查 pending，避免抢占同步新开的输入框
   drainPasswordQueue();
 };
-
-// 密码库
-// 失效后下次按需重拉；并发中的旧请求仍会在完成后重置 promise。

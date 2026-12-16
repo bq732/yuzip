@@ -13,11 +13,7 @@ def sweep_jobs():
                 JOBS.pop(jid, None)
 
 def _seal_job_params(params):
-    """把提交参数里明文密码换成密文再存入 job，避免明文在 job 内存驻留 1 小时。
-
-    体积超限确认后需要原密码重新提交，故不能简单丢弃；用密码库同一把密钥加密，
-    仅服务端可读，且绝不进入 job_view（响应里从不含 params）。
-    """
+    """把提交参数里明文密码换成密文再存入 job，避免明文在 job 内存驻留 1 小时；体积超限确认后需原密码重提，故不能丢弃，且绝不进入 job_view。"""
     if not params:
         return None
     sealed = dict(params)
@@ -44,11 +40,9 @@ def new_job(kind, title="", uid=None, params=None):
             "id": jid, "kind": kind, "title": title or kind, "done": False, "ok": False,
             "progress": 0, "stage": "", "log": collections.deque(maxlen=300), "error": None, "result": None,
             "proc": None, "procs": [], "cancelled": False,
-            "queued": True, "started": time.time(), "finished": None,  # queued→False，worker 启动时改为 False
+            "queued": True, "started": time.time(), "finished": None,
             "uid": str(uid) if uid is not None else None,
-            # 保留提交参数：体积超限确认后可据此重新提交。参数存在服务端，
-            # 前端重开（仅刷新 Web、后端仍在）后依然能处理，不依赖前端内存里的 jobParams。
-            # 密码封存为密文，避免明文长期驻留内存。
+            # 保留提交参数供体积超限确认后重提：参数存在服务端，前端刷新（后端仍在）后依然能处理，不依赖前端 jobParams；密码封存为密文，避免明文长期驻留内存。
             "params": _seal_job_params(params),
         }
     sweep_jobs()
@@ -75,8 +69,7 @@ def job_view(jid, uid=None):
             "needPassword": job.get("needPassword", False),
             # 体积超限时置位，界面据此弹确认框让用户决定是否继续解压。
             "needConfirm": job.get("needConfirm", False),
-            # 超限任务是否已被用户处理（确认继续或取消）。处理后前端不再弹框/标"待确认"，
-            # 可据此显示"已确认继续解压"/"已取消"等终态，避免僵尸状态。
+            # 超限任务是否已被用户处理（继续或取消）：处理后前端不再弹框/标"待确认"，可显示终态，避免僵尸状态。
             "confirmResolved": job.get("confirmResolved", None),
         }
 
@@ -94,7 +87,7 @@ def worker(jid, fn, params):
         job = JOBS.get(jid)
     if job is None:
         return
-    _job_update(job, queued=False)   # 已占用槽位，真正开始运行
+    _job_update(job, queued=False)
     # 排队中被取消则不起子进程，覆盖「已出队未开始」竞态。
     if job.get("cancelled"):
         _job_update(job, error="任务已取消", done=True, finished=time.time(),
@@ -137,10 +130,7 @@ def pump_jobs():
         pump_jobs_locked()
 
 def pump_jobs_locked():
-    """按类别启动任务，调用方须持有 PARALLEL_LOCK。
-
-    扫整队挑第一个能进槽的任务而非 popleft，heavy 占满时后面的 light 仍能启动。
-    """
+    """按类别启动任务，调用方须持有 PARALLEL_LOCK；扫整队挑第一个能进槽的任务而非 popleft，heavy 占满时后面的 light 仍能启动。"""
     global _RUNNING, _RUNNING_LIGHT
     heavy_limit = get_parallel()
     started = True
@@ -161,7 +151,7 @@ def pump_jobs_locked():
             _JOB_QUEUE.remove(item)
             started = True
             _spawn_worker(jid, fn, params, kind)
-            break   # 计数已变，重新扫描
+            break
 
 def _spawn_worker(jid, fn, params, kind):
     def run():
@@ -174,7 +164,7 @@ def _spawn_worker(jid, fn, params, kind):
                     _RUNNING -= 1
                 else:
                     _RUNNING_LIGHT -= 1
-                pump_jobs_locked()   # 释放槽位后拉起下一个
+                pump_jobs_locked()
     threading.Thread(target=run, daemon=True).start()
 
 def job_queue_info():
@@ -183,9 +173,8 @@ def job_queue_info():
                 "queued": len(_JOB_QUEUE),
                 "lightMax": light_limit(_RUNNING), "lightRunning": _RUNNING_LIGHT}
 
-# 操作
 
 # MP4 头伪装 ZIP 时，从文件头往后有界扫描 PK 魔数的上限（16 MiB）。
-MP4_ZIP_SCAN_LIMIT = ZIP_PREFIX_SCAN  # 统一取上面的命名常量
+MP4_ZIP_SCAN_LIMIT = ZIP_PREFIX_SCAN
 
 

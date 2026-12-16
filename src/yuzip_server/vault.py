@@ -12,8 +12,7 @@ def mask_secrets(argv):
             out.append(arg)
     return " ".join(out)
 
-# 密码库
-# 按网关用户分别存储，权限 0600，绝不以明文回传浏览器。
+# 密码库：按网关用户分别存储，权限 0600，绝不以明文回传浏览器。
 
 VAULT_FILE = os.environ.get("YUZIP_VAULT", os.path.join(
     os.environ.get("TRIM_PKGVAR") or APPDEST,
@@ -37,8 +36,7 @@ def _vault_key_bytes():
             if len(key) < 32:
                 raise ValueError("短密钥")
         except (OSError, ValueError):
-            # 旧 key 文件可能残留（损坏/过短）：O_EXCL 会因已存在而抛 FileExistsError，
-            # 必须先删掉再原子重建，否则每次启动都在这里崩溃。
+            # 旧 key 文件可能残留（损坏/过短）：O_EXCL 会因已存在抛 FileExistsError，必须先删掉再原子重建，否则每次启动都在这里崩溃。
             log("vault key 文件缺失或已损坏，正在重建")
             key = os.urandom(32)
             directory = os.path.dirname(VAULT_KEY_FILE)
@@ -56,9 +54,8 @@ def _vault_key_bytes():
         _VAULT_KEY = key
     return key
 
-# 用户目录临时产物日志：.YuZip-over-/.YuZip-aes- 等建在输出/解压目录里，
-# /tmp 扫清扫不到；进程崩溃时 job["tempfiles"] 随进程消失，落一条日志到运行数据目录，
-# 启动清扫时按文件 mtime 兜底删除。每行一个路径（不含换行的常规路径）。
+# 用户目录临时产物日志：.YuZip-over-/.YuZip-aes- 建在输出/解压目录里，/tmp 扫不到；
+# 崩溃时 job["tempfiles"] 随进程消失，故落日志到运行数据目录，启动清扫按 mtime 兜底删除。
 TEMP_JOURNAL = os.environ.get("YUZIP_TEMP_JOURNAL", os.path.join(
     os.environ.get("TRIM_PKGVAR") or tempfile.gettempdir(),
     "tempfiles.journal"))
@@ -193,7 +190,6 @@ def vault_list(uid):
 
 def vault_remember(uid, password, label=""):
     """保存一次密码；已存在则原样保留该条目，不覆盖用户自定义的备注。"""
-    # 密码原样保存，首尾空格可能是密码的一部分。
     password = password if password is not None else ""
     if not password:
         return False
@@ -218,7 +214,6 @@ def vault_remember(uid, password, label=""):
 
 def vault_update(uid, entry_id, password, label):
     """按条目 id 修改密码或备注；密码不能为空，且改后不能与别的条目重复。"""
-    # 同 vault_remember：密码不裁剪。
     password = password if password is not None else ""
     if not password:
         return False

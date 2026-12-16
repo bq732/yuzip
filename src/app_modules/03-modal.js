@@ -7,7 +7,7 @@ function toast(msg) {
   toastTimer = setTimeout(() => { el.hidden = true; }, 4200);
 }
 
-// 弹窗焦点与滚动管理：记录触发元素、锁背景滚动、关闭后归还焦点。
+
 const MODAL_IDS = ['alert-modal', 'pwd-modal', 'vault-edit-modal', 'browse-modal', 'size-confirm-modal'];
 let modalTrigger = null;
 function anyModalOpen() {
@@ -31,7 +31,7 @@ function closeModal(id) {
   $(id).hidden = true;
   restoreModalFocus();
 }
-// ESC 关闭当前弹窗；Tab 在弹窗内循环（焦点陷阱）。
+
 document.addEventListener('keydown', (e) => {
   const open = MODAL_IDS.filter(id => !$(id).hidden);
   if (!open.length) return;
@@ -54,7 +54,7 @@ document.addEventListener('keydown', (e) => {
   else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
 });
 
-// iframe 里 Clipboard API 常被禁用，回退 textarea。
+// iframe 中 Clipboard API 常被禁用，故回退 textarea
 function copyText(text) {
   if (navigator.clipboard && navigator.clipboard.writeText) {
     return navigator.clipboard.writeText(text).catch(() => legacyCopy(text));

@@ -1,5 +1,5 @@
 #!/bin/bash
 
-### This script is called before the user installs the application.
+# 安装前调用。
 
 exit 0

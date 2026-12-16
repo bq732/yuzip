@@ -1,35 +1,30 @@
-# ---- build output (regenerate with ./build.sh) ----
+# 构建产物（./build.sh 再生成）
 dist/
 stage-x86/
 stage-arm/
 
-# ---- third-party downloads (fetched by build.sh --deps-only) ----
+# 第三方下载（build.sh --deps-only）
 workdir/deps/
 workdir/*.tar.xz
 workdir/fnpack
 workdir/extract*/
-workdir/x64extract/
-workdir/armextract/
-workdir/zxdump/
-workdir/sdk/
-workdir/t/
-workdir/debs/
-workdir/trimjs-web-app.tgz
 
-# ---- local scratch ----
+# 本地临时文件
 /tmp/
 *.log
 *.pid
 src/passwords.json.key
+src/passwords.json
+tempfiles.journal
 
-# ---- python ----
+# Python
 __pycache__/
 *.py[cod]
 *.egg-info/
 .venv/
 venv/
 
-# ---- macOS ----
+# macOS
 .DS_Store
 ._*
 .AppleDouble
@@ -40,7 +35,7 @@ Icon?
 .Trashes
 .fseventsd
 
-# ---- editors / OS misc ----
+# 编辑器 / 系统杂项
 .idea/
 .vscode/
 *.swp

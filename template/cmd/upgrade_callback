@@ -1,5 +1,5 @@
 #!/bin/bash
 
-### This script is called after the user upgrades the application.
+# 升级后调用。
 
 exit 0

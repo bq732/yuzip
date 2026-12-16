@@ -146,11 +146,7 @@ def _write_zip(fh_path, entries, codec, level, job, total):
                              cd_size, cd_start, 0))
 
 def zip_archive_aes(job, sources, out, password, encoding="gbk", level=6):
-    """用 WinZip AES-256 写加密 ZIP，密码按指定编码派生密钥。
-
-    7-Zip 的 -p 只按 UTF-8 派生，与老工具互操作只能自写：
-    method=99 + 0x9901(strength=3)，每成员 salt16+verifier2+AES-CTR+HMAC-SHA1(10)。
-    """
+    """用 WinZip AES-256 写加密 ZIP，密码按指定编码派生密钥；7-Zip 的 -p 只按 UTF-8 派生，与老工具互操作只能自写：method=99 + 0x9901(strength=3)，每成员 salt16+verifier2+AES-CTR+HMAC-SHA1(10)。"""
     import struct
 
     try:
@@ -203,8 +199,7 @@ def zip_archive_aes(job, sources, out, password, encoding="gbk", level=6):
                 salt = os.urandom(16)
                 derived = hashlib.pbkdf2_hmac("sha1", pwbytes, salt, 1000, 66)
                 key, mac, verifier = derived[:32], derived[32:64], derived[64:66]
-                # 本地头 method=99；compress_size 先占位，写完回填。
-                # uncompressed_size 是真实大小。
+                # 本地头 method=99；compress_size 先占位、写完回填，uncompressed_size 是真实大小。
                 fh.write(struct.pack("<4s5H3L2H", b"PK\x03\x04", 20, 0x801, 99, dtime, ddate,
                                      0, 0, st.st_size, len(name), len(aes_extra))
                          + name + aes_extra + salt + verifier)

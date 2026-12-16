@@ -1,16 +1,16 @@
 // —— 职责：密码库读取、渲染与增删改 ——
 function invalidateVault() { vaultLoaded = false; vaultPromise = null; }
-// 改动密码库后统一失效并重拉。
+
 function reloadVault() { invalidateVault(); return loadVault(); }
 function loadVault() {
   if (vaultLoaded) return Promise.resolve();
-  if (vaultPromise) return vaultPromise;   // 已在拉取：并发调用等同一个请求。
+  if (vaultPromise) return vaultPromise;   
   vaultPromise = api('/api/vault', 'POST', { action: 'list' }).then((r) => {
     vault = r.items || [];
     renderVault();
     vaultLoaded = true;
   }).catch((e) => {
-    vaultLoaded = false;   // 失败重置以便重试。
+    vaultLoaded = false;   
     toast('密码库读取失败: ' + e.message);
   }).finally(() => {
     vaultPromise = null;
@@ -55,7 +55,7 @@ function renderVault() {
     box.appendChild(row);
   }
 }
-// 当前时间作备注，便于按保存时间分辨。
+
 function vaultTimeLabel() {
   const d = new Date();
   const pad = (n) => String(n).padStart(2, '0');
@@ -68,7 +68,7 @@ async function savePassword(password, label) {
     await reloadVault();
     return r;
   } catch (e) {
-    toast('保存密码失败: ' + e.message);   // 失败要提示，不清空用户输入。
+    toast('保存密码失败: ' + e.message);   
     return null;
   }
 }
@@ -99,9 +99,7 @@ $('btn-vault-add').onclick = async () => {
   if (!pw) { toast('请输入密码'); return; }
   if (await savePassword(pw, $('vault-label').value.trim())) {
     toast('已保存到密码库');
-    // 仅成功时清空，失败保留用户输入便于重试。
+    
     $('vault-pass').value = ''; $('vault-label').value = '';
   }
 };
-
-// 控件置灰时同步样式与提示。

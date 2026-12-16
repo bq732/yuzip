@@ -17,7 +17,7 @@ jobs:
         with:
           python-version: '3.12'
 
-      # 7z CLI 由构建脚本固定版本；CI 用同一版本并校验 sha256，避免供应链漂移。
+      # 7z 版本与 build.sh 一致并校验 sha256，防供应链漂移。
       - name: 下载并校验 7-Zip 26.06 (x64)
         run: |
           set -euo pipefail
@@ -27,32 +27,31 @@ jobs:
           mkdir -p /tmp/7zmac
           tar -xJf /tmp/7z2606-linux-x64.tar.xz -C /tmp/7zmac 7zzs
           chmod +x /tmp/7zmac/7zzs
-          # 测试默认找 /tmp/7zmac/7zz；CI 里统一指向 7zzs。
+          # 测试默认找 7zz；CI 统一指向 7zzs。
           echo "YUZIP_7Z=/tmp/7zmac/7zzs" >> "$GITHUB_ENV"
 
       - name: 语法检查（Python）
-        run: python3 -m py_compile src/server.py src/yuzip_server/*.py tools/tests-regress.py tools/test_resolve_confirm.py tools/test_split_bigfile.py tools/test_split_merge.py tools/tests-uninstall.py tools/test_split_integrity.py tools/build_appjs.py
+        run: python3 -m py_compile src/server.py src/yuzip_server/*.py tools/tests-regress.py tools/test_resolve_confirm.py tools/test_split_bigfile.py tools/test_split_merge.py tools/tests-uninstall.py tools/test_split_integrity.py tools/build_appjs.py tools/trim_python.py
 
       - name: 前端语法检查（Node）
         run: node --check src/app.js
 
-      # 后端按职责拆包、前端按分片拼接后，校验合并契约：分片齐全无重复、
-      # exec 合并符号完整、app.js 重拼逐字节一致、build.sh 带上 yuzip_server/。
+      # 校验合并契约：分片齐全、exec 符号完整、app.js 逐字节一致、build.sh 带 yuzip_server/。
       - name: 拆包完整性校验
         run: python3 tools/test_split_integrity.py
 
-      # 生成的 app.js 必须与分片拼接结果一致，防止有人直接改生成物导致漂移。
+      # app.js 须与分片一致，防直接改生成物导致漂移。
       - name: app.js 生成一致性校验
         run: |
           cp src/app.js /tmp/app.js.before
           python3 tools/build_appjs.py
           cmp -s src/app.js /tmp/app.js.before || { echo "app.js 与分片拼接结果不一致"; exit 1; }
 
-      # 单一事实来源防护：manifest 是权威，zh-CN/en-US 的 changelog/desc 必须与之一致。
+      # manifest 为权威，i18n 的 changelog/desc 须与之一致。
       - name: 校验 manifest 与 i18n 同步
         run: |
           python3 - <<'PY'
-          import configparser, re, sys
+          import configparser, sys
 
           def manifest_kv(path):
               out = {}
@@ -79,26 +78,32 @@ jobs:
               errors.append('manifest.change_log != zh-CN.changelog')
           if set(zh) != set(en):
               errors.append('zh-CN 与 en-US 的键不一致')
-          # 文档与测试自述的回归计数必须一致，防止再出现 210/212 漂移。
-          def digits(s):
-              m2 = re.search(r'(\d+)\s*(?:项|pass|regression)', s)
-              return m2.group(1) if m2 else None
-          nums = {digits(m.get('change_log', '')),
-                  digits(zh.get('changelog', '')),
-                  digits(en.get('changelog', ''))}
-          if None in nums or len(nums) != 1:
-              errors.append('回归计数不一致：%s' % sorted(map(str, nums)))
+          # 回归数不写入用户可见文案（manifest/i18n 只作描述），由下方 EXPECTED_REGRESS 守护。
           if errors:
               print('\n'.join(errors), file=sys.stderr)
               sys.exit(1)
-          print('manifest/i18n 同步校验通过（回归 %s 项）' % nums.pop())
+          print('manifest/i18n 同步校验通过')
           PY
 
-      - name: 回归测试（210 项）
+      # 唯一计数来源：tests-regress.py 增删用例时同步这里与 README「期望 N pass」。
+      - name: 回归测试
         env:
           YUZIP_DEV_NO_ACL: '1'
+          EXPECTED_REGRESS: '217'
           YUZIP_TMP: /tmp/yuzip-ci
-        run: python3 tools/tests-regress.py
+        run: |
+          set -euo pipefail
+          python3 tools/tests-regress.py | tee /tmp/regress.out
+          # pass+skip 须等于 EXPECTED_REGRESS；跳过属环境缺依赖的合法结果，不算失败。
+          declared="$EXPECTED_REGRESS"
+          summary=$(grep -oE '^[0-9]+ pass, [0-9]+ fail, [0-9]+ skip' /tmp/regress.out | tail -1)
+          pass=$(echo "$summary" | awk '{print $1}')
+          fail=$(echo "$summary" | awk '{print $3}')
+          skip=$(echo "$summary" | awk '{print $5}')
+          [ -n "$summary" ] || { echo "未找到回归汇总行"; exit 1; }
+          [ "$fail" = "0" ] || { echo "回归有 ${fail} 项失败"; exit 1; }
+          total=$((pass + skip))
+          [ "$declared" = "$total" ] || { echo "期望 ${declared} 项，实际 pass+skip=${total}"; exit 1; }
 
       - name: 定向测试
         env:
@@ -110,3 +115,4 @@ jobs:
           python3 tools/test_split_merge.py
           python3 tools/test_split_bigfile.py
           python3 tools/tests-uninstall.py
+          python3 tools/test_trim_python.py

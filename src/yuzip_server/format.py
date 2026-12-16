@@ -98,20 +98,13 @@ SUFFIX_FORMATS = (
 )
 
 def _strip_volume_suffix(path):
-    """name.7z.001 → name.7z：剥掉 .001/.002 这类数字分卷尾缀。
-
-    分卷首卷的魔数可能读不满（切片极小或非标准工具切分），此时要靠内层真
-    后缀（.7z/.zip/.rar…）兜底识别；只剥 3 位数字尾缀，避免误伤 .mp4 之类。
-    """
+    """name.7z.001 → name.7z：只剥 3 位数字分卷尾缀（避免误伤 .mp4），首卷魔数读不满时靠内层真后缀兜底识别。"""
     if len(path) >= 4 and path[-4] == "." and path[-3:].isdigit():
         return path[:-4]
     return path
 
 def format_from_suffix(path):
-    """魔数识别失败时按扩展名推断压缩包类型；认不出返回空串。
-
-    分卷（.001/.002…）按剥掉分卷尾缀后的内层后缀判断，例如 .7z.001 → 7z。
-    """
+    """魔数识别失败时按扩展名推断压缩包类型，认不出返回空串；分卷按剥掉尾缀后的内层后缀判断（.7z.001 → 7z）。"""
     lower = _strip_volume_suffix(path.lower())
     for suffix, fmt in SUFFIX_FORMATS:
         if lower.endswith(suffix):
@@ -141,11 +134,7 @@ def sevenz_type_for(fmt):
     }.get(fmt, "")
 
 def _detect_format_uncached(path):
-    """真正执行魔数嗅探（无缓存版本）。
-
-    先做 O(1) 头部魔数判断，绝大多数归档在此即可确定；带前缀的自解压/伪装包
-    才落到读尾部或扫描大段的前缀探测，避免每个文件都无谓地付这份代价。
-    """
+    """真正执行魔数嗅探（无缓存）：先做 O(1) 头部判断，带前缀的自解压/伪装包才落到读尾部或扫描前缀，避免每个文件都付这份代价。"""
     head = _head_bytes(path, 512)
     if not head:
         return ""
@@ -169,8 +158,7 @@ def _detect_format_uncached(path):
         return "zstd"
     if head.startswith(b"MSCF"):
         return "cab"
-    # 头部魔数认不出：可能是带长前缀的自解压 ZIP / EXE 外壳 RAR。
-    # ZIP 即使前面拼了很长的前缀仍是 ZIP（见 zip_prefix_offset）。
+    # 头部魔数认不出：可能是带长前缀的自解压 ZIP / EXE 外壳 RAR——ZIP 即使前面拼了很长前缀仍是 ZIP（见 zip_prefix_offset）。
     if zip_prefix_offset(path) >= 0:
         return "zip"
     rar_offset = rar_prefix_offset(path)

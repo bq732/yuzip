@@ -1,24 +1,23 @@
 #!/bin/bash
-# 卸载前：记下向导的「保留/删除数据」选择再停服。
-# 部分版本卸载后不再注入该变量，故写入多个候选目录防丢失。
+# 卸载前记下向导选择再停服；部分版本不注入变量，故多目录写入防丢失。
 set -u
 
-# keep=保留，delete=彻底删除；缺省保留。
+# keep=保留，delete=删除；缺省保留。
 ACTION="${wizard_uninstall_action:-keep}"
 [ "$ACTION" = "delete" ] || ACTION="keep"
 
-# 每个候选目录都写一遍，平台可能在回调前清空其中一处。
+# 每个候选都写，平台可能在回调前清空其一。
 MARK_NAME=".YuZip-uninstall-action"
 for d in "${TRIM_PKGETC:-}" "${TRIM_PKGVAR:-}" "${TRIM_PKGTMP:-}"; do
   [ -n "$d" ] || continue
   if mkdir -p "$d" 2>/dev/null && printf '%s\n' "$ACTION" > "$d/$MARK_NAME" 2>/dev/null; then
     continue
   fi
-  # 写不进去也不留旧标记。
+  # 写不进也不留旧标记。
   rm -f "$d/$MARK_NAME" 2>/dev/null || true
 done
 
-# 先停服，避免进程仍在写数据。
+# 先停服，避免进程仍写数据。
 if [ -x "${TRIM_APPDEST:-}/cmd/main" ]; then
   "${TRIM_APPDEST}/cmd/main" stop >/dev/null 2>&1 || true
 fi

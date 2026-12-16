@@ -6,7 +6,7 @@ function setMuted(control, disabled, title) {
   control.title = title || '';
 }
 
-// 配置
+
 const FALLBACK_CONFIG = {
   codepages: [
     { value: '', label: '自动 / UTF-8（默认）' }, { value: 'gbk', label: 'GBK / CP936（简体中文）' },
@@ -23,13 +23,13 @@ async function loadConfig() {
     cfg = await api('/api/config');
     setStatus(true);
   } catch (e) {
-    // 首次拉取失败给降级默认值，下拉不至于永久空白。
+    // 拉取失败给降级默认值，避免下拉永久空白
     cfg = Object.assign({}, FALLBACK_CONFIG);
-    // 此时任务页可能未渲染（conn-status 不存在），用 toast 保证用户一定看得到。
+    // 任务页可能未渲染，用 toast 保证提示可见
     setStatus(false, '配置加载失败，已使用默认值: ' + e.message);
     toast('配置加载失败，已使用默认值: ' + e.message);
   }
-  // 保留已推断出的代码页，避免重建下拉时冲掉。
+  // 保留已推断代码页，避免重建下拉时冲掉
   const guessed = $('codepage') ? $('codepage').value : '';
   const buildCodepages = (sel) => {
     if (!sel) return;
@@ -47,7 +47,7 @@ async function loadConfig() {
     const o = document.createElement('option'); o.value = f; o.textContent = f; fmt.appendChild(o);
   }
   $('archive-fmt').title = '仅解压：' + cfg.extractOnly.join(', ');
-  // 进压缩页按默认格式置灰并同步自定义分卷输入行。
+  
   applyVolumePreset();
   syncArchiveFormatOptions();
 }
@@ -55,35 +55,50 @@ async function loadConfig() {
 function initFromUrl() {
   const p = new URLSearchParams(location.search).get('path');
   if (p) {
-    $('open-path').value = p;
+    // 同样只进 chip，输入框留空，避免把长路径摊在界面上
+    addExtractPicked([p]);
     showTab('extract');
-    invalidateListing();   // 同步已选文件 chip 与入口按钮。
-    $('path-hint').dataset.source = 'file-manager';  // 文件管理器来源标记（invalidate 之后）。
+    invalidateListing();   
+    $('path-hint').dataset.source = 'file-manager';  
     syncExtractMode();
     doList();
   }
 }
 
-// 主动设密码：绑定当前包（未打开则待绑定），
-// 密码仅内存，勾选存入才落库。
+
+
 $('btn-set-password').onclick = () => {
-  const currentPath = $('open-path').value.trim();
-  askPassword('可输入密码，或选择密码库中的密码；不需要密码的压缩包会忽略。',
+  const currentPath = currentExtractPath();
+  askPassword('',
     (pwd, encoding) => {
+      if (!pwd) {
+        const had = !!sessionPassword;
+        clearSessionPassword();
+        if (had) toast('已清除密码');
+        return;
+      }
       setSessionPassword(pwd, encoding, currentPath);
       toast('密码已设置');
-    });
+    }, 'extract', null, { prefill: sessionPassword, canClear: true });
 };
-function updatePasswordHint() {
-  const hint = $('password-hint');
-  if (!hint) return;
-  if (!sessionPassword) { hint.textContent = '未设置：加密包会在需要时提示'; return; }
-  hint.textContent = '密码已设置';
+function updatePasswordButton() {
+  const btn = $('btn-set-password');
+  if (!btn) return;
+  btn.textContent = sessionPassword ? '已设置（点此修改）' : '设置密码…';
+  btn.classList.toggle('is-set', !!sessionPassword);
 }
 
-// 通用提示弹窗
+// 多条提示排队，避免后一条覆盖前一条的回调
 let alertOnClose = null;
+const alertQueue = [];
 function showAlert(title, message, onClose) {
+  if (alertOnClose || !$('alert-modal').hidden) {
+    alertQueue.push({ title, message, onClose });
+    return;
+  }
+  showAlertNow(title, message, onClose);
+}
+function showAlertNow(title, message, onClose) {
   $('alert-title').textContent = title || '提示';
   $('alert-message').textContent = message || '';
   alertOnClose = onClose || null;
@@ -93,11 +108,13 @@ $('alert-ok').onclick = () => {
   closeModal('alert-modal');
   const cb = alertOnClose; alertOnClose = null;
   if (cb) cb();
+  const next = alertQueue.shift();
+  if (next) showAlertNow(next.title, next.message, next.onClose);
 };
 
-// 体积超限确认弹窗：继续 / 取消两个回调，点遮罩或 ESC 视为取消。
-// 多个任务同时超限时按到达顺序排队，避免后到的覆盖前一个的回调、
-// 用户点“继续”却把另一个任务确认掉（串任务）。
+
+// 按到达顺序排队，避免后到者覆盖回调导致串任务
+
 const confirmQueue = [];
 let confirmCurrent = null;
 
@@ -107,7 +124,7 @@ function showConfirm(message, onOk, onCancel) {
 }
 
 function pumpConfirm() {
-  if (confirmCurrent) return;          // 已有一个在显示，等它收尾
+  if (confirmCurrent) return;          
   const next = confirmQueue.shift();
   if (!next) return;
   confirmCurrent = next;
@@ -119,12 +136,13 @@ function settleConfirm(which) {
   const cur = confirmCurrent;
   confirmCurrent = null;
   closeModal('size-confirm-modal');
-  if (cur && cur[which]) cur[which]();
-  // 无论回调是否抛错都要推进队列，否则后续任务永远等不到确认。
-  pumpConfirm();
+  // 回调无论是否抛错都要推进队列，否则后续任务永远等不到确认
+  try {
+    if (cur && cur[which]) cur[which]();
+  } finally {
+    pumpConfirm();
+  }
 }
 
 $('size-confirm-ok').onclick = () => settleConfirm('onOk');
 $('size-confirm-cancel').onclick = () => settleConfirm('onCancel');
-
-// 改路径即换包，清旧密码与旧列表，避免成员串包。

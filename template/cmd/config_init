@@ -1,5 +1,5 @@
 #!/bin/bash
 
-### This script is called before the user change environment variables in application setting page.
+# 设置页改环境变量前调用。
 
 exit 0

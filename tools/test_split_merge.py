@@ -4,6 +4,12 @@ import os, sys, tempfile, shutil
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, os.pardir, "src"))
 os.environ["YUZIP_DEV_NO_ACL"] = "1"
+# 运行数据须在 import server 前隔离，否则写入真实库/日志。
+_var = tempfile.mkdtemp(prefix="yuzip-test-var-")
+os.environ["TRIM_PKGVAR"] = _var
+os.environ["YUZIP_TEMP_JOURNAL"] = os.path.join(_var, "tempfiles.journal")
+os.environ["YUZIP_VAULT"] = os.path.join(_var, "passwords.json")
+os.environ["YUZIP_PARALLEL_FILE"] = os.path.join(_var, "parallel.json")
 import server
 
 PASS = []
@@ -20,7 +26,7 @@ try:
     dest_dir = os.path.join(root, "dest")
     os.makedirs(vol_dir)
     os.makedirs(dest_dir)
-    # 造两个分卷 .001/.002，内容为归档魔数+数据；合并后应等于二者拼接。
+    # 造 .001/.002 分卷（魔数+数据）。
     part1 = os.path.join(vol_dir, "data.zip.001")
     part2 = os.path.join(vol_dir, "data.zip.002")
     with open(part1, "wb") as f:
@@ -29,9 +35,7 @@ try:
         f.write(b"B" * 2048)
     expected = b"PK\x03\x04" + b"A" * 1024 + b"B" * 2048
 
-    # 让 tempfile.gettempdir 指向一个「很小」的目录不易模拟；改为直接验证
-    # preferred_dir 优先级：monkeypatch split_volume_parts 保持真实，检查合并
-    # 产物落在 dest_dir 而非 vol_dir / 系统临时目录。
+    # 小 tmpfs 难模拟，改为直接验证合并落在 dest_dir。
 
     job = {"cancelled": False, "tempfiles": [], "log": []}
     merged = server.materialize_split_archive(part1, job, preferred_dir=dest_dir)
@@ -42,17 +46,17 @@ try:
     check("merged content correct", data == expected, len(data))
     check("merged registered for cleanup", merged in job["tempfiles"], job["tempfiles"])
 
-    # 无 preferred_dir 时回退到分卷目录。
+    # 无 preferred_dir 回退分卷目录。
     job2 = {"cancelled": False, "tempfiles": [], "log": []}
     merged2 = server.materialize_split_archive(part1, job2)
     check("no preferred -> vol dir", os.path.dirname(merged2) == vol_dir, merged2)
 
-    # preferred_dir 不存在时跳过，仍用分卷目录。
+    # preferred_dir 不存在则跳过。
     job3 = {"cancelled": False, "tempfiles": [], "log": []}
     merged3 = server.materialize_split_archive(part1, job3, preferred_dir=os.path.join(root, "missing"))
     check("missing preferred skipped", os.path.dirname(merged3) == vol_dir, merged3)
 
-    # 取消任务时不残留半成文件。
+    # 取消时不残留半成文件。
     job4 = {"cancelled": True, "tempfiles": [], "log": []}
     try:
         server.materialize_split_archive(part1, job4, preferred_dir=dest_dir)

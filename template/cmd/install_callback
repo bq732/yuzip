@@ -1,5 +1,5 @@
 #!/bin/bash
 
-### This script is called after the user installs the application.
+# 安装后调用。
 
 exit 0

@@ -1,7 +1,5 @@
 #!/bin/bash
-# 用户在应用设置里改授权目录后由 fnOS 调用。
-# 环境变量是进程启动时的快照，运行中的后端感知不到变化；把最新的授权路径
-# 落盘到 accessible_paths，后端 acl.py 按 mtime 读取，改授权无需重启即生效。
+# 改授权目录后由 fnOS 调用；环境变量是启动快照，故落盘 accessible_paths 供 acl.py 按 mtime 读取，免重启生效。
 set -u
 
 VAR_DIR="${TRIM_PKGVAR:-/tmp/YuZip-var}"

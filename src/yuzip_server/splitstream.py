@@ -28,7 +28,7 @@ def _zip_prefix_offset_uncached(path):
             if size < 22:
                 return -1
             # 第一优先：从 EOCD 反推 ZIP 起点，能精确定位长前缀或自解压包。
-            tail = min(size, 65557)  # 64 KiB + EOCD 大小
+            tail = min(size, 65557)
             f.seek(size - tail)
             data = f.read()
             idx = data.rfind(b"PK\x05\x06")
@@ -41,15 +41,12 @@ def _zip_prefix_offset_uncached(path):
                         f.seek(prefix)
                         if f.read(4) in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
                             return prefix
-            # 回退：MP4/MOV/HEIC 等 ISO BMFF 头伪装（如 .mp4 实为 ZIP）。
-            # 这类文件把 ZIP 藏在伪造的 ftyp/free box 之后，EOCD 的偏移
-            # 也可能被改写，EOCD 反推会失败；此时从头部有界扫描 PK 本地头。
-            # 先确认尾部确有 EOCD，避免普通 MP4 里的偶然 PK 字节被误判成 ZIP。
+            # 回退：MP4/MOV/HEIC 等 ISO BMFF 头伪装（如 .mp4 实为 ZIP）把 ZIP 藏在伪造 ftyp/free box 之后、
+            # EOCD 偏移也可能被改写，EOCD 反推会失败，此时从头部有界扫描 PK 本地头；先确认尾部确有 EOCD，避免普通 MP4 里的偶然 PK 字节被误判成 ZIP。
             f.seek(0)
             head = f.read(64)
             if len(head) >= 12 and head[4:8] == b"ftyp" and b"PK\x05\x06" in data:
-                # 从头重新扫描：上面读 head 已把指针推到偏移 64，
-                # 不重置会错过紧随 ftyp/free 之后的 PK 本地头。
+                # 从头重新扫描：上面读 head 已把指针推到偏移 64，不重置会错过紧随 ftyp/free 之后的 PK 本地头。
                 f.seek(0)
                 limit = min(size, MP4_ZIP_SCAN_LIMIT)
                 block = 1024 * 1024
@@ -79,7 +76,7 @@ def split_volume_parts(path):
     """返回 .001/.002… 分卷的有序路径；非数字分卷返回 None，缺号抛错。"""
     if not re.search(r"\.\d{3}$", path):
         return None
-    base = path[:-4]                      # 去掉末尾的 .001
+    base = path[:-4]
     directory = os.path.dirname(path) or "."
     stem = os.path.basename(base)
     try:
@@ -105,10 +102,7 @@ def split_volume_parts(path):
     return [parts[n] for n in expected]
 
 class SplitReader:
-    """把 .001/.002… 数字分卷当成一个连续可读的文件对象，供 zipfile 直接读。
-
-    只保留一个打开的分卷句柄，seek 时按各卷长度换算偏移，不产生任何磁盘中转。
-    """
+    """把 .001/.002… 数字分卷当成一个连续可读的文件对象，供 zipfile 直接读；只保留一个打开的分卷句柄，seek 时按各卷长度换算偏移，不产生磁盘中转。"""
 
     def __init__(self, parts):
         self.parts = parts
@@ -198,12 +192,7 @@ class SplitReader:
 
 @contextlib.contextmanager
 def _zip_source(path):
-    """把「分卷 / 单文件」统一成一个可 seek 的文件对象。
-
-    数字分卷用 SplitReader 顺序读（ZipFile 只需要 seek/read/tell），
-    普通文件直接打开——两者对 zipfile 而言完全等价，因此上层不必分支。
-    分卷不合并也能读（中央目录可能在末卷），Python 侧不再拼 GB 级临时包。
-    """
+    """把「分卷 / 单文件」统一成一个可 seek 的文件对象：数字分卷用 SplitReader 顺序读，普通文件直接打开，二者对 zipfile 等价；分卷不合并也能读（中央目录可能在末卷）。"""
     parts = split_volume_parts(path)
     if parts:
         reader = SplitReader(parts)
@@ -218,11 +207,7 @@ def _zip_source(path):
 
 @contextlib.contextmanager
 def zip_open_stream(path):
-    """打开 ZIP，同时给出底层可 seek 的文件对象。
-
-    分卷与单文件在这里已经归一，是全项目**唯一**构造 zipfile.ZipFile 的地方；
-    AES 自行解析局部头需要底层文件对象，所以它返回 (zf, src)。
-    """
+    """打开 ZIP 同时给出底层可 seek 的文件对象；分卷与单文件已归一，是全项目唯一构造 zipfile.ZipFile 的地方；AES 自行解析局部头需要底层对象，故返回 (zf, src)。"""
     with _zip_source(path) as src:
         with zipfile.ZipFile(src) as zf:
             yield zf, src
@@ -249,18 +234,11 @@ def discard_stream_dummy(dummy):
 
 
 def materialize_split_archive(path, job, preferred_dir=None):
-    """把数字分卷按序拼成临时归档，绕开 7-Zip 的续卷查找；临时文件由任务结束时清理。
-
-    临时归档可达数 GiB，必须放到有足够空间的位置。优先用 preferred_dir
-    （解压目标盘所在目录）：目标盘既然容得下解压结果，就必然容得下压缩的分卷
-    归档。其次是分卷所在目录，最后才回退系统临时目录（NAS 上常是容量很小的
-    tmpfs）。任一候选只读/无权限/空间不足都自动换下一个，全部失败才报错。
-    """
+    """把数字分卷按序拼成临时归档，绕开 7-Zip 的续卷查找，临时文件由任务结束时清理；优先放解压目标盘（容得下结果就容得下压缩分卷），其次分卷目录，最后系统临时目录（NAS 上常是极小 tmpfs），只读/无权限/空间不足自动换下一个。"""
     parts = split_volume_parts(path)
     if not parts:
         return path
-    # 合并阶段也报告进度：按已拷贝字节 / 全部分卷总字节写 job["progress"]（0→20%）。
-    # 解压阶段从 20% 起，run7z 的百分比映射覆盖 20-100。
+    # 合并阶段也报告进度：按已拷贝/总字节写 job["progress"]（0→20%）；解压阶段从 20% 起，run7z 百分比映射覆盖 20-100。
     try:
         total_bytes = sum(os.path.getsize(p) for p in parts)
     except OSError:
@@ -295,9 +273,8 @@ def materialize_split_archive(path, job, preferred_dir=None):
                             if total_bytes:
                                 _job_progress(job, int(min(20, merged_bytes * 20 / total_bytes)))
             _job_append(job, "tempfiles", tmp)
-            # 临时归档可能落在用户解压目录（preferred_dir=dest），进程崩溃时
-            # job["tempfiles"] 随进程消失，启动清扫只扫系统临时目录 + journal。
-            # 登记到 journal，确保崩溃遗留也能在下次启动按 mtime 清理。
+            # 临时归档可能落在用户解压目录（preferred_dir=dest），进程崩溃时 job["tempfiles"] 随进程消失、
+            # 启动清扫只扫系统临时目录 + journal，故登记到 journal 确保崩溃遗留也能按 mtime 清理。
             _temp_journal_add(tmp)
             log("合并 %d 个分卷到临时归档（位于 %s）" % (len(parts), parent))
             return tmp
@@ -377,8 +354,7 @@ def _rar_prefix_offset_uncached(path):
                     break
                 data = prev_tail + chunk
                 base = pos - len(prev_tail)
-                # 4.x 与 5.x 签名长度不同，取所有签名里最靠前的命中，
-                # 否则可能定位到一个靠后的假偏移。
+                # 4.x 与 5.x 签名长度不同，取所有签名里最靠前的命中，否则可能定位到靠后的假偏移。
                 hits = [base + data.find(sig) for sig in RAR_SIGNATURES if data.find(sig) >= 0]
                 if hits:
                     return min(hits)
@@ -389,12 +365,7 @@ def _rar_prefix_offset_uncached(path):
     return -1
 
 def sfx_archive_path(path, job):
-    """统一处理 ZIP / RAR 自解压包：返回 7-Zip 能直接识别的归档路径和类型。
-
-    带前缀的伪装包（自解压头、伪装成 MP4 等）直接读原文件：7-Zip 会自行补偿
-    归档内部偏移，配合强制类型 -t zip/-t rar/-t rar5 即可识别，无需复制整包剥前缀。
-    探测只用于确认格式，强制类型经 forced_type 传到列表守卫与解压命令。
-    """
+    """统一处理 ZIP/RAR 自解压包：返回 7-Zip 能直接识别的归档路径和类型；带前缀的伪装包直接读原文件、由 7-Zip 自行补偿偏移并配 -t zip/-t rar/-t rar5，无需复制整包剥前缀。"""
     fmt = detect_format(path)
     if fmt == "zip":
         if zip_prefix_offset(path) > 0:

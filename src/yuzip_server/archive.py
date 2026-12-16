@@ -1,7 +1,7 @@
 # —— 职责：压缩：输出名分配、格式能力、do_archive ——
 
 
-_libzstd = None           # 已加载的 libzstd 函数集（仅 zstd 格式首次使用时初始化）
+_libzstd = None
 _LIBZSTD_FAILED = False   # 加载失败后不再重试，避免每次压缩都去 dlopen
 _ZSTD_LIB_NAMES = (
     None,                                  # 当前进程（可能已静态链接 libzstd）
@@ -57,7 +57,7 @@ def _first_volume(out):
     first = out + ".001"
     return first if os.path.exists(first) else out
 
-# 进程内已占用的输出名（绝对路径）。所有任务都在本进程执行，内存集合足够。
+# 进程内已占用的输出名（绝对路径）；所有任务都在本进程执行，内存集合足够。
 _CLAIMED_OUTPUTS = set()
 
 def _claim_output(out):
@@ -75,14 +75,9 @@ def _release_claim(key):
             _CLAIMED_OUTPUTS.discard(key)
 
 def _resolve_out_conflict(out, overwrite, auto_rename, job=None):
-    """处理输出文件（含旧分卷）已存在的情况。
-
-    未勾覆盖直接拒绝，绝不悄悄替换用户文件；勾了自动重命名则换名并返回说明。
-    同时原子占用输出名，防止并发任务互覆盖。
-    """
+    """处理输出文件（含旧分卷）已存在：未勾覆盖直接拒绝、绝不悄悄替换；勾自动重命名则顺延，并原子占用输出名防并发互覆。"""
     if auto_rename:
-        # 改名只针对主文件名，分卷后缀由 7-Zip 拼接。
-        # 磁盘上已有同名（含分卷）或被并发任务占用都要顺延。
+        # 改名只针对主文件名（分卷后缀由 7-Zip 拼接）；磁盘已有同名（含分卷）或被并发占用都要顺延。
         candidate = out
         number = 0
         while True:
@@ -124,8 +119,7 @@ def archive_format_capabilities(fmt):
     base = (fmt or '').strip().lower()
     zip_like = ('zip', 'jar', 'whl', 'apk', 'epub', 'docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp')
     volume_formats = ('7z', 'tar.gz', 'tgz', 'tar.bz2', 'tbz2', 'tar.xz', 'txz') + zip_like
-    # 7-Zip 对 tar/gzip/bzip2/xz 的 -p 静默忽略（压出来仍是明文），
-    # 仅 7z（-mhe=on 连名加密）与 ZIP（自研 AES）真加密。
+    # 7-Zip 对 tar/gzip/bzip2/xz 的 -p 静默忽略（仍是明文），只有 7z（-mhe=on 连名加密）与 ZIP（自研 AES）真加密。
     return {'volume': base in volume_formats,
             'archiveCodepage': base in zip_like,
             'password': base in ('7z', 'zip'),
@@ -145,17 +139,12 @@ def _output_names(out):
     return directory, names
 
 def _promote_output(temp, final):
-    """把临时名归档及分卷换成正式名。
-
-    a 命令只往已有归档追加、旧内容会残留，故先写临时名再整体替换，中途失败旧包完好；
-    新包分卷更少时清掉多出的旧分卷。
-    """
+    """把临时名归档及分卷换成正式名：a 命令会往旧归档追加残留旧内容，故先写临时名再整体替换，中途失败旧包完好，新包分卷更少时清掉多余旧分卷。"""
     directory = os.path.dirname(final) or "."
     tbase = os.path.basename(temp)
     fbase = os.path.basename(final)
     _, tnames = _output_names(temp)
-    # 替换前先备份所有旧分卷；任一分卷替换失败就整体回滚，
-    # 避免留下半新半旧的包（核对数据一致性比省几次 rename 更重要）。
+    # 替换前先备份所有旧分卷，任一分卷失败即整体回滚：宁可多几次 rename，也不留下半新半旧的包。
     _, old_names = _output_names(final)
     backups = {}
     for name in old_names:
@@ -240,8 +229,7 @@ def _do_archive_impl(job, params):
         out = safe_path(os.path.join(out, archive_default_name(sources, fmt)))
     if acl_denied(os.path.dirname(out) or out, uid, "write"):
         raise ValueError("当前用户没有写入输出目录的权限")
-    # 输出冲突先改名再决定覆盖；须早于 _preexisting 记录，
-    # 否则新名字会被当旧文件保护起来。
+    # 输出冲突先改名再决定覆盖，须早于 _preexisting 记录，否则新名字会被当旧文件保护起来。
     auto_rename = bool(params.get("autoRename"))
     overwrite = bool(params.get("overwrite"))
     out, note = _resolve_out_conflict(out, overwrite, auto_rename, job)
@@ -324,8 +312,7 @@ def _do_archive_impl(job, params):
         "rar", "rar5", "lzh", "lha", "arj",
     }
     base_fmt = fmt.lower()
-    # 7-Zip 对 tar/tar.gz/xz/zstd 等的 -p 静默忽略，压出来仍是明文；
-    # 指定了密码就明确报错，别让用户误以为已加密。
+    # 7-Zip 对 tar/tar.gz/xz/zstd 的 -p 静默忽略，压出来仍是明文；指定了密码就明确报错，别让用户误以为已加密。
     if password and base_fmt not in ("7z", "zip"):
         raise ValueError("当前格式（%s）不支持加密：7-Zip 会忽略密码并生成明文归档；"
                          "请改用 7z（连同文件名一起加密）或 zip" % base_fmt)
@@ -344,27 +331,20 @@ def _do_archive_impl(job, params):
         raise ValueError("密码编码目前仅支持 ZIP 格式（7-Zip 的密码固定按 UTF-8 处理）；"
                          "请改用 ZIP，或将「密码编码」保持为 UTF-8")
     if password and base_fmt == "zip":
-        # ZIP 加密一律走自研 AES 写入器（7-Zip 的 zip+-p 报 E_INVALIDARG），
-        # 自研写入器顺带解决密码编码问题。
+        # ZIP 加密一律走自研 AES 写入器（7-Zip 的 zip+-p 报 E_INVALIDARG），顺带解决密码编码问题。
         if volume and volume not in ("0", "0b", "0k", "0m", "0g"):
             raise ValueError("加密 ZIP 暂不支持分卷；如需分卷请使用 7z 格式")
         return _finish(zip_archive_aes(job, sources, out, password, pwd_encoding or "utf-8", level))
     if base_fmt in create_only:
         raise ValueError("7-Zip 可解压 %s，但没有开源压缩器可创建该格式；请用 7z/zip/tar.* 代替。" % fmt)
-    # xz/bz2/gz 是单流单文件格式，7-Zip 对目录或多个源会直接报退出码 2，
-    # 界面上的报错读不出原因，这里提前给出可操作的提示。
+    # xz/bz2/gz 是单流单文件格式，对目录/多源会直接退出码 2；界面读不出原因，这里提前给出可操作提示。
     if base_fmt in ("xz", "bz2", "gz") and (len(sources) > 1 or os.path.isdir(sources[0])):
         raise ValueError("%s 只能压缩单个文件；目录或多个文件请改用 tar.%s" % (fmt, base_fmt))
 
     def _tar_stream_pipeline(srcs, p2cmd, out_path, fmt_name, method, label):
-        """把 7-Zip 的 tar 流（-so）经管道送进压缩器写出 out_path。
-
-        两段进程都登记在 job["procs"] 上，取消/超时会一起停掉；
-        占位符在 finally 里清理，/dev/null 是设备节点、绝不能删。
-        """
+        """把 7-Zip 的 tar 流（-so）经管道送进压缩器写出 out_path：两个进程都登记到 job["procs"] 以便一起取消，/dev/null 占位符绝不能删。"""
         stream_dir = tempfile.gettempdir()
-        # -so 下首个非开关参数只是「归档名」，内容全部走 stdout，不会落盘；
-        # 用 /dev/null 当占位，连一个空文件都不在临时目录里出现。
+        # -so 下首个非开关参数只是「归档名」，内容全走 stdout 不落盘；用 /dev/null 占位，连空文件都不留。
         dummy = stream_dummy()
         try:
             p1 = subprocess.Popen([SEVENZ, "a", "-ttar", "-so", "-y", "-bb0", dummy] + srcs,
@@ -378,8 +358,7 @@ def _do_archive_impl(job, params):
             # 保留两端，这样取消操作也会停止 tar 生产者。
             _job_update(job, procs=[p1, p2])
             try:
-                # parse_percent：压缩阶段也把 -bsp1 百分比写进 job["progress"]，
-                # 同时让停滞超时随输出持续续期。
+                # parse_percent：压缩阶段也把 -bsp1 百分比写进 job["progress"]，并让停滞超时随输出续期。
                 all_log = _pump_pipeline(job, [p1, p2], stream=p2.stdout,
                                          log=job["log"], collect=True, parse_percent=True)
             except RuntimeError:
@@ -402,11 +381,7 @@ def _do_archive_impl(job, params):
 
 
     def _zstd_compress_stream(infile, outfile, level, threads, progress_cb=None):
-        """用 libzstd 把 infile 流式压缩为 zstd 帧写入 outfile（不依赖外部 zstd 命令）。
-
-        返回 (消费字节数, 输出字节数)。进度回调由调用方按字节数映射百分比；
-        多线程由 libzstd 的 ZSTD_c_nbWorkers 完成，单线程库会忽略该参数。
-        """
+        """用 libzstd 把 infile 流式压缩成 zstd 帧写入 outfile（不依赖外部 zstd 命令），返回 (消费字节数, 输出字节数)，多线程由 ZSTD_c_nbWorkers 承担。"""
         lib = _load_libzstd()
         if lib is None:
             raise RuntimeError("系统既没有 libzstd 动态库也没有 zstd 命令，无法创建 zstd 归档")
@@ -415,9 +390,9 @@ def _do_archive_impl(job, params):
             raise RuntimeError("libzstd 无法创建压缩上下文")
         try:
             # ZSTD_CCtx_setParameter 返回的是错误码，0 表示成功。
-            if lib.ZSTD_isError(lib.ZSTD_CCtx_setParameter(ctx, 100, level)):  # ZSTD_c_compressionLevel
+            if lib.ZSTD_isError(lib.ZSTD_CCtx_setParameter(ctx, 100, level)):
                 raise RuntimeError("libzstd 不接受压缩级别 %d" % level)
-            if threads and lib.ZSTD_isError(lib.ZSTD_CCtx_setParameter(ctx, 400, threads)):  # ZSTD_c_nbWorkers
+            if threads and lib.ZSTD_isError(lib.ZSTD_CCtx_setParameter(ctx, 400, threads)):
                 log("libzstd 不支持多线程，回退单线程压缩")
             in_cap = lib.ZSTD_CStreamInSize()
             out_cap = lib.ZSTD_CStreamOutSize()
@@ -443,7 +418,7 @@ def _do_archive_impl(job, params):
                     inp = _InBuf(ctypes.cast(inbuf, ctypes.c_void_p), len(chunk), 0)
                 while True:
                     outp = _OutBuf(ctypes.cast(outbuf, ctypes.c_void_p), out_cap, 0)
-                    directive = 2 if eof else 0  # ZSTD_e_end / ZSTD_e_continue
+                    directive = 2 if eof else 0
                     ret = lib.ZSTD_compressStream2(ctx, ctypes.byref(outp), ctypes.byref(inp), directive)
                     if lib.ZSTD_isError(ret):
                         raise RuntimeError("libzstd 压缩失败：%s" % lib.ZSTD_getErrorName(ret).decode("utf-8", "replace"))
@@ -466,14 +441,12 @@ def _do_archive_impl(job, params):
         finally:
             lib.ZSTD_freeCCtx(ctx)
 
-    # 7-Zip CLI 无法创建 .zst（E_NOTIMPL）：优先用进程内 libzstd 流式压缩，
-    # 彻底去掉对外部 zstd 二进制的硬依赖；仅在系统完全没有 libzstd 时退回 zstd 命令。
+    # 7-Zip CLI 无法创建 .zst（E_NOTIMPL）：优先用进程内 libzstd 流式压缩，去掉对外部 zstd 的硬依赖，完全没有 libzstd 时才退回 zstd 命令。
     if base_fmt in ("zst", "zstd", "tar.zst", "tzst"):
         level_z = max(1, min(19, level))
         multi = len(sources) > 1 or os.path.isdir(sources[0])
         if _load_libzstd() is not None and not volume:
-            # tar.zst / tzst：先把多个源经 7zz 打成 tar 流（-so），再喂给 libzstd；
-            # zst / zstd：只接受单文件，直接流式压缩该文件。
+            # tar.zst/tzst：多个源先经 7zz 打成 tar 流（-so）再喂 libzstd；zst/zstd 只接受单文件，直接流式压缩该文件。
             stream_dir = tempfile.gettempdir()
             dummy = stream_dummy()
             try:
@@ -491,8 +464,7 @@ def _do_archive_impl(job, params):
                         total = os.path.getsize(sources[0]) if not multi else 0
 
                         def _progress(n):
-                            # 进程内压缩是 Python 循环，无法靠子进程输出续期停滞超时；
-                            # 在每个数据块上主动轮询取消，点停止能立刻中断。
+                            # 进程内压缩是 Python 循环，无法靠子进程输出续期停滞超时；在每个数据块上主动轮询取消，点停止能立刻中断。
                             if job.get("cancelled"):
                                 raise RuntimeError("任务已取消")
                             if total:
@@ -526,8 +498,7 @@ def _do_archive_impl(job, params):
             sources, [zstd_bin, "-q", "-f", zlevel, zthreads, "-o", out],
             out, fmt, "tar-zstd-pipe", "tar.zst")
     if base_fmt in tar_map:
-        # -mx 属压缩器阶段，放错位置会被静默忽略。
-        # -bsp1：-si 流式压缩默认无进度，长任务静默会被停滞超时误杀。
+        # -mx 属压缩器阶段，放错位置会被静默忽略；-bsp1 让 -si 流式压缩有进度，避免长任务静默被停滞超时误杀。
         cmd2 = ([SEVENZ, "a", "-t%s" % tar_map[base_fmt], "-si", "-y", "-bsp1",
                  "-mx=%d" % level] + (["-mmt=%d" % threads] if threads else ["-mmt=on"])
                 + vol_args + ["--", out])
@@ -535,8 +506,7 @@ def _do_archive_impl(job, params):
 
     type_map = {"gz": "gzip", "bz2": "bzip2", "xz": "xz", "7z": "7z", "zip": "zip", "tar": "tar"}
     ztype = type_map.get(base_fmt, base_fmt)
-    # -bsp1：非终端 stdout 下 7-Zip 默认不输出进度，长任务会长时间静默而被
-    # 停滞超时误判；强制走 stdout 后 run7z 能持续续期并显示进度。
+    # -bsp1：非终端 stdout 下 7-Zip 默认不输出进度，长任务会被停滞超时误判；强制走 stdout 后 run7z 能续期并显示进度。
     args = ["a", "-t%s" % ztype, "-bsp1"] + common + vol_args + ["--", out] + sources
     try:
         rc, out_log = run7z(args, job=job)
@@ -549,4 +519,3 @@ def _do_archive_impl(job, params):
     return _finish({"output": out, "format": fmt, "method": "7zzs",
                     "volumes": count_volumes(out), "outputLog": out_log[-4000:]})
 
-# HTTP 处理器

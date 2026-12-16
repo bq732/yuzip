@@ -1,5 +1,5 @@
 #!/bin/bash
 
-### This script is called before the user upgrades the application.
+# 升级前调用。
 
 exit 0

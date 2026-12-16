@@ -1,19 +1,9 @@
 # —— 职责：子进程执行：进度累计、run7z、管道泵 ——
-# 7z 单次调用允许的最长「无输出」时间（秒）。这是停滞超时而非墙钟超时：
-# 分卷压缩大包动辄数小时，但只要 7-Zip 还在吐进度就持续续期，
-# 只有真正卡死（损坏归档、无响应挂载）才触发，避免正常大任务被误杀。
+# 7z 单次调用允许的最长「无输出」时间（秒）：这是停滞超时而非墙钟超时——分卷压缩大包动辄数小时，只要还在吐进度就续期，只有真卡死（损坏归档、无响应挂载）才触发。
 RUN7Z_TIMEOUT = int(os.environ.get("YUZIP_RUN_TIMEOUT", "3600"))
 
 class _ProgressLogAccumulator:
-    """把 7-Zip -bsp1 的二进制输出块累积成 job.progress 百分比 + 完整日志行。
-
-    run7z 的进度分支与 _pump_pipeline 的 parse_percent 分支逻辑完全一致
-    （退格刷新取末段、\\d{1,3}% 正则、8 字节尾巴防截断、logbuf 65536 封顶），
-    集中到这里避免两处各维护一份、改一处漏一处。
-
-    feed() 返回本次解析出的最终日志行列表（可能含空串，由调用方决定是否记入日志）；
-    flush() 在流结束后吐出最后一段无换行文本。str 块（text=True 的 tar 流）统一转 bytes。
-    """
+    """把 7-Zip -bsp1 的二进制输出块累积成 job.progress 百分比 + 完整日志行；run7z 与 _pump_pipeline 的解析逻辑完全一致（退格刷新取末段、\\d{1,3}% 正则、8 字节尾巴防截断、logbuf 封顶），集中此处避免两处各维护一份。"""
     def __init__(self, job=None, progress_base=0, progress_span=100):
         self.job = job
         self.base = progress_base
@@ -67,9 +57,8 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
     cmd = [SEVENZ, args[0], "-y"] + args[1:]
     log("run: %s" % mask_secrets(cmd))
     timeout = timeout if timeout is not None else RUN7Z_TIMEOUT
-    # capture_log=False 时整块读取：逐行解析在 2 万条目时占 57% 耗时。
-    # 仍用 Popen 而非 subprocess.run：要注册 job["proc"] 供 /api/cancel 终止，
-    # 并在等待期间轮询 cancelled，避免解压预扫（l -slt）阶段点停止无响应。
+    # capture_log=False 时整块读取（逐行解析在 2 万条目时占 57% 耗时）；仍用 Popen 而非 subprocess.run：
+    # 要注册 job["proc"] 供 /api/cancel 终止，并在等待期间轮询 cancelled，避免预扫阶段点停止无响应。
     if job is None or not capture_log:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True,
@@ -113,8 +102,7 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
         if job is not None and job.get("cancelled"):
             raise RuntimeError("任务已取消")
         return proc.returncode, "".join(chunks)
-    # -bsp1 进度用退格覆盖刷新、无换行，故按二进制块读取：正则从块中取百分比
-    # （块间保留尾部防截断），日志按 \n 还原并截掉退格段，避免进度污染日志。
+    # -bsp1 进度用退格覆盖刷新、无换行，故按二进制块读取：正则从块中取百分比（块间保留尾部防截断），日志按 \n 还原并截掉退格段，避免进度污染日志。
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, bufsize=0)
     _job_update(job, proc=proc)
@@ -146,8 +134,7 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
             remaining = last[0] + timeout - time.monotonic()
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(cmd, timeout)
-            # 取消自检：/api/cancel 读进程表与这里写 job["proc"] 之间有窄竞态，
-            # 轮询兜底保证 cancelled 置位后至多 0.5 秒内杀掉子进程。
+            # 取消自检：/api/cancel 读进程表与这里写 job["proc"] 之间有窄竞态，轮询兜底保证 cancelled 置位后至多 0.5 秒内杀掉子进程。
             if job.get("cancelled"):
                 proc.kill()
                 proc.wait()
@@ -178,19 +165,7 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
 def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
                    collect=False, deadline=None, parse_percent=False,
                    progress_base=0, progress_span=100):
-    """多进程管道的带 deadline 等待（与 run7z 同款超时防护）。
-
-    - stream: 要逐行读取的 stdout（通常是管道最后一个进程的 stdout）；None 表示仅等待进程。
-    - log: 可选列表（一般为 job["log"]），仅非空行追加进去。
-    - collect: 是否收集全部行并以 "\\n" 拼接返回。
-    - parse_percent=True：按二进制块读流，正则解析 -bsp1 的百分比写 job["progress"]
-      （映射到 progress_base..progress_base+progress_span），日志按退格符取最终显示文本。
-      与 run7z 的进度分支一致：7-Zip 的进度用退格符覆盖刷新、无换行，逐行读会积压到退出。
-    - 超时是「停滞超时」：只要管道还在吐输出就续期，正常长任务（大包分卷压缩）
-      不会被墙钟误杀；只有连续 timeout 秒无任何输出才判定卡死。
-    - 任一环节超时都 kill 全部 procs 并回收，清理 job 的 proc/procs 状态，
-      抛不带 argv（明文密码）的 RuntimeError。
-    """
+    """多进程管道的带 deadline 等待（与 run7z 同款停滞超时：只要还在吐输出就续期，连续无输出才判卡死；任一环超时都 kill 全部 procs 并回收，抛不含 argv 的 RuntimeError）。"""
     timeout = timeout if timeout is not None else RUN7Z_TIMEOUT
     # deadline 显式传入时退化为绝对时限（保持原有调用方语义），不随输出续期。
     fixed_deadline = deadline
@@ -236,9 +211,7 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
         if stream is not None:
             q = _queue.Queue()
             if parse_percent:
-                # 二进制块读，避免 \x08 刷新的进度积压到退出。
-                # 管道若以 text=True 打开（tar 流式压缩），读到的仍是 str；
-                # 这里统一转成 bytes，后续按字节解析进度才不会类型混用。
+                # 二进制块读，避免 \x08 刷新的进度积压到退出；管道若以 text=True 打开（tar 流式压缩）读到的仍是 str，这里统一转成 bytes 才不会类型混用。
                 def _reader():
                     try:
                         while True:
