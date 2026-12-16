@@ -1529,9 +1529,9 @@ def _extract_once(job, params):
     return result, params, job.pop("_last_new_files", [])
 
 
-def _extract_attempt_trial(job, params, path, uid, cand):
+def _extract_attempt_trial(job, params, path, uid, cand, settings=None):
     """只跳过明确错误的密码，磁盘、权限、体积等异常原样上报。"""
-    if candidate_password_ok(job, path, cand, uid) is False:
+    if candidate_password_ok(job, path, cand, uid, settings=settings) is False:
         return None
     try:
         return _extract_once(job, _candidate_params(params, cand))
@@ -1539,15 +1539,40 @@ def _extract_attempt_trial(job, params, path, uid, cand):
         return None
 
 
-def _extract_with_auto_password(job, params, settings, nested=False):
-    """执行一次解压；密码缺失/错误时按设置自动尝试候选密码（仅 UTF-8）。
+def _set_task_password(job, password, encoding, source):
+    """记录任务级「当前输入」密码（仅内存瞬态，任务结束由 do_extract 清理）。"""
+    job["_task_password"] = password or ""
+    job["_task_passwordEncoding"] = _normalize_password_encoding(encoding)
+    job["_task_passwordSource"] = source
 
-    顶层：先初始密码 -> 自动尝试密码库/当前输入（UTF-8）-> 仍失败抛 PasswordRequired 由前端弹窗。
-    内层包（nested=True）：先初始外层密码 -> 自动候选（含密码库，UTF-8）-> 全部失败后阻塞等待前端输入密码（可跳过该包）。
+
+def _task_password_candidate(job):
+    """任务级当前输入候选：初始来自顶层请求密码，内层弹窗成功后更新供同级/更深层复用。"""
+    pwd = job.get("_task_password") or ""
+    if not pwd:
+        return None
+    return {"password": pwd,
+            "encoding": job.get("_task_passwordEncoding") or "utf-8",
+            "source": job.get("_task_passwordSource") or "input"}
+
+
+def _extract_with_auto_password(job, params, settings, nested=False):
+    """执行一次解压；密码缺失/错误时按设置自动尝试候选密码。
+
+    顶层：先初始密码 -> 自动尝试密码库/当前输入 -> 仍失败抛 PasswordRequired 由前端弹窗。
+    内层包（nested=True）：先初始外层密码 -> 任务当前输入（关闭开关也试一次）-> 自动候选（含密码库）-> 全部失败后阻塞等待前端输入密码（可跳过该包）。
     返回 (result, effective_params, new_files)。
     """
+    if not nested:
+        _set_task_password(job, params.get("password"),
+                           params.get("passwordEncoding"), "input")
     try:
-        return _extract_once(job, params)
+        got = _extract_once(job, params)
+        if not nested:
+            remember_verified_password(params.get("uid"), params.get("path"),
+                                       params.get("password"), params.get("passwordEncoding"),
+                                       settings=settings, job=job)
+        return got
     except PasswordRequired as first_exc:
         auto_on = auto_password_enabled(settings)
         if not auto_on and not nested:
@@ -1557,22 +1582,27 @@ def _extract_with_auto_password(job, params, settings, nested=False):
         except Exception:
             raise first_exc from None
         uid = params.get("uid")
-        candidates = _retry_passwords(uid, path, params, settings)
+        candidates = _retry_passwords(uid, path, params, settings,
+                                      extra=_task_password_candidate(job), job=job)
         if candidates:
-            _job_log(job, ("内层包" if nested else "") +
-                     "密码不可用，开始自动尝试密码候选（共 %d 个）" % len(candidates))
+            if auto_on:
+                _job_log(job, ("内层包" if nested else "") +
+                         "密码不可用，开始自动尝试密码候选（共 %d 个）" % len(candidates))
+            else:
+                _job_log(job, "内层包密码与已试密码不同，尝试一次任务当前输入密码")
         for idx, cand in enumerate(candidates):
             if job.get("cancelled"):
                 raise RuntimeError("任务已取消")
-            _job_update(job, stage="正在尝试自动匹配的密码（%d/%d）" % (idx + 1, len(candidates)))
-            got = _extract_attempt_trial(job, params, path, uid, cand)
+            _job_update(job, stage="正在尝试候选密码（%d/%d）" % (idx + 1, len(candidates)))
+            got = _extract_attempt_trial(job, params, path, uid, cand, settings=settings)
             if got is None:
                 continue
             result, trial, new_files = got
             if result.get("partial") or not result.get("files"):
                 return got
-            auto_password_cache_put(uid, path, cand)
-            label = auto_password_source_label(cand["source"])
+            auto_password_cache_put(uid, path, cand, settings=settings, job=job)
+            label = auto_password_source_label(cand["source"], uid=uid,
+                                               password=cand.get("password"))
             enc_label = "" if (cand.get("encoding") or "utf-8") == "utf-8" else cand.get("encoding")
             _job_update(job, stage="已自动匹配密码")
             _job_log(job, ("内层包" if nested else "") + "已自动匹配密码（来源：%s%s）" % (
@@ -1584,7 +1614,10 @@ def _extract_with_auto_password(job, params, settings, nested=False):
             raise first_exc
 
         # 内层包：所有自动尝试失败后，才弹窗等待用户输入（可取消跳过该包）。
-        reason = "密码自动尝试未成功" if candidates else "该内层包已加密"
+        if candidates:
+            reason = "密码自动尝试未成功" if auto_on else "密码不正确，请重新输入"
+        else:
+            reason = "该内层包已加密"
         while True:
             if job.get("cancelled"):
                 raise RuntimeError("任务已取消")
@@ -1594,12 +1627,13 @@ def _extract_with_auto_password(job, params, settings, nested=False):
             pwd = answer.get("password") or ""
             enc = (answer.get("passwordEncoding") or "").strip() or "utf-8"
             cand = {"password": pwd, "encoding": enc, "source": "manual"}
-            got = _extract_attempt_trial(job, params, path, uid, cand)
+            got = _extract_attempt_trial(job, params, path, uid, cand, settings=settings)
             if got is not None:
                 result, trial, new_files = got
                 if result.get("partial") or not result.get("files"):
                     return got
-                auto_password_cache_put(uid, path, cand)
+                auto_password_cache_put(uid, path, cand, settings=settings, job=job)
+                _set_task_password(job, pwd, enc, "manual")
                 enc_label = "" if (cand.get("encoding") or "utf-8") == "utf-8" else cand.get("encoding")
                 _job_update(job, stage="已匹配内层包密码")
                 _job_log(job, "内层包已用手动密码解开（手动输入%s）" % (
@@ -1614,10 +1648,15 @@ def do_extract(job, params):
     """解压入口：自动密码、失败清理与可选嵌套/清理/删原包后处理。"""
     settings = get_settings(params.get("uid"))
     original = _original_identity(params.get("path")) if settings.get("deleteOriginal") else None
-    result, eff_params, new_files = _extract_with_auto_password(job, params, settings)
-    if result and not params.get("_nested"):
-        _apply_post_extract_options(job, eff_params, result, new_files, settings, original)
-    return result
+    try:
+        result, eff_params, new_files = _extract_with_auto_password(job, params, settings)
+        if result and not params.get("_nested"):
+            _apply_post_extract_options(job, eff_params, result, new_files, settings, original)
+        return result
+    finally:
+        for _key in ("_task_password", "_task_passwordEncoding", "_task_passwordSource",
+                     "_pwd_cache"):
+            job.pop(_key, None)
 
 
 def _zip_has_aes_entries(path):

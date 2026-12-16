@@ -1,4 +1,4 @@
-"""可选功能回归：设置、密码库自动尝试（UTF-8）、嵌套递归、清理中间包、成功后删原包、内层密码弹窗、默认入口关联配置。
+"""可选功能回归：设置、自动尝试密码（当前输入按设定编码，密码库 UTF-8）、嵌套递归、清理中间包、成功后删原包、内层密码弹窗、默认入口关联配置。
 
 运行方式与 tests-regress.py 一致：
     YUZIP_7Z=/path/to/7zzs python3 tools/tests-features.py
@@ -90,7 +90,8 @@ def list_files(root):
 
 
 def settings(uid=None, **kw):
-    base = {"autoPassword": True, "autoStartFromOpen": True,
+    base = {"autoPassword": True, "autoPasswordCache": False, "autoPasswordCacheTtl": 60,
+            "autoStartFromOpen": True,
             "recursiveExtract": False, "recursiveDepth": 3, "recursiveLimit": 200,
             "detectHiddenArchives": False, "cleanupNested": False, "keepHiddenCarriers": False,
             "deleteOriginal": False}
@@ -155,11 +156,14 @@ server._AUTO_PWD_CACHE.clear()
 def _default_settings_off():
     s = server.get_settings()
     for key in ("autoPassword", "autoStartFromOpen", "recursiveExtract",
-                "detectHiddenArchives", "cleanupNested", "keepHiddenCarriers", "deleteOriginal"):
+                "detectHiddenArchives", "keepHiddenCarriers", "deleteOriginal"):
         assert s[key] is False, (key, s)
+    # 下级行为选项默认开启，仅在上层开关开启时生效
+    assert s["autoPasswordCache"] is True and s["autoPasswordCacheTtl"] == 60, s
+    assert s["cleanupNested"] is True, s
     assert s["recursiveDepth"] == 3, s
     assert s["recursiveLimit"] == 200, s
-    return "all optional switches default off"
+    return "main switches default off; cache/cleanup sub-options default on"
 check("optional settings default off", _default_settings_off)
 
 
@@ -189,27 +193,36 @@ def _settings_ui_autosave_contract():
     assert re.findall(r'data-tab="([^"]+)"', html) == ["extract", "create", "tasks", "settings"]
     assert 'id="panel-vault"' not in html
     panel = html.split('id="panel-settings"', 1)[1].split('</main>', 1)[0]
-    assert re.findall(r"<h2>([^<]+)</h2>", panel) == ["密码库", "自动解压与密码", "嵌套与清理"]
+    assert re.findall(r"<h2>([^<]+)</h2>", panel) == ["密码库", "自动解压与密码", "清理与嵌套"]
     for vault_id in ("vault-pass", "vault-label", "btn-vault-add", "vault-list"):
         assert panel.count('id="%s"' % vault_id) == 1, vault_id
     assert 'id="btn-save-settings"' not in html, "设置页不应保留手动保存按钮"
     assert "识别并解压内层隐写包" in panel
-    assert panel.index('id="set-cleanup-nested"') < panel.index('id="set-keep-carriers"') < panel.index('id="set-delete-original"')
+    assert "缓存已匹配密码" in panel
+    # 自动解压与密码：自动开始解压在自动尝试密码前面；缓存选项包裹在可隐藏容器内
+    assert panel.index('id="set-auto-start"') < panel.index('id="set-auto-password"')
+    assert 'id="auto-password-cache-options"' in panel
+    # 清理与嵌套：删除原包在最上面；递归选项包裹在可隐藏容器内；隐写包在清理前
+    assert panel.index('id="set-delete-original"') < panel.index('id="set-recursive"')
+    assert 'id="recursive-options"' in panel
+    assert panel.index('id="set-hidden-archives"') < panel.index('id="set-keep-carriers"') < panel.index('id="set-cleanup-nested"')
     assert "修改后自动保存" in html, html[html.find("panel-settings"):html.find("panel-settings")+500]
-    for el_id in ("set-auto-password", "set-auto-start", "set-recursive",
+    for el_id in ("set-auto-password", "set-auto-password-cache", "set-auto-password-cache-ttl",
+                  "set-auto-start", "set-recursive",
                   "set-hidden-archives", "set-recursive-depth", "set-recursive-limit",
                   "set-cleanup-nested", "set-keep-carriers", "set-delete-original"):
         assert ('id="%s"' % el_id) in html, el_id
     feat = open(os.path.join(ROOT_SRC, "app_modules", "06-features.js"), encoding="utf-8").read()
     assert "addEventListener('change', onSettingsChanged)" in feat
     assert "document.querySelectorAll('#panel-settings .settings-list input, #panel-settings .settings-list select')" in feat
+    assert "cacheOptions.hidden = !autoPwd" in feat and "recursiveOptions.hidden = !recursive" in feat
     assert "btn-save-settings" not in feat
     return "no save button; change auto-saves all setting controls"
 check("settings UI auto-save on change", _settings_ui_autosave_contract)
 
 
-# ---------- 自动密码（仅 UTF-8） ----------
-def _candidates_utf8_only():
+# ---------- 自动密码：当前输入按设定编码、密码库 UTF-8 ----------
+def _candidate_encoding():
     server.vault_remember(3100, "密码甲", "a")
     server.vault_remember(3100, "密码乙", "b")
     s = settings(autoPassword=True)
@@ -217,11 +230,128 @@ def _candidates_utf8_only():
     assert [(c["password"], c["encoding"], c["source"]) for c in cands] == [
         ("输入密码", "utf-8", "input"), ("密码甲", "utf-8", "vault"), ("密码乙", "utf-8", "vault")
     ], cands
+    gbk = server.password_candidates(3100, "输入密码", "GBK", s)
+    assert [(c["password"], c["encoding"], c["source"]) for c in gbk] == [
+        ("输入密码", "gbk", "input"), ("密码甲", "utf-8", "vault"), ("密码乙", "utf-8", "vault")
+    ], gbk
     off = settings(autoPassword=False)
     assert server.password_candidates(3100, "输入密码", "", off) == []
-    assert server.password_candidates(None, "abc", "", s) == [{"password": "abc", "encoding": "utf-8", "source": "input"}]
-    return "UTF-8 input + vault candidate order"
-check("password candidates: input + vault (UTF-8)", _candidates_utf8_only)
+    assert server.password_candidates(None, "abc", "utf-8", s) == [
+        {"password": "abc", "encoding": "utf-8", "source": "input"}]
+    return "input follows selected encoding; vault stays UTF-8"
+check("password candidates: input encoding + vault (UTF-8)", _candidate_encoding)
+
+
+def _retry_extra_auto_off():
+    """关闭自动尝试时，任务当前输入（extra）仍会被尝试一次；已试过的字节不重试。"""
+    off = settings(uid=3103, autoPassword=False)
+    params = {"password": "外层密码", "passwordEncoding": ""}
+    got = server._retry_passwords(3103, "/nonexistent/x.zip", params, off,
+                                  extra={"password": "当前输入", "encoding": "gbk", "source": "input"})
+    assert [(c["password"], c["encoding"], c["source"]) for c in got] == [
+        ("当前输入", "gbk", "input")], got
+    assert server._retry_passwords(3103, "/nonexistent/x.zip", params, off) == []
+    dup = server._retry_passwords(3103, "/nonexistent/x.zip", params, off,
+                                  extra={"password": "外层密码", "encoding": "utf-8", "source": "input"})
+    assert dup == [], dup
+    on = settings(uid=3103, autoPassword=True)
+    server.vault_remember(3103, "库密码", "v")
+    both = server._retry_passwords(3103, "/nonexistent/x.zip", {"password": "", "passwordEncoding": ""}, on,
+                                   extra={"password": "当前输入", "encoding": "gbk", "source": "input"})
+    assert [(c["password"], c["encoding"]) for c in both][:2] == [
+        ("当前输入", "gbk"), ("库密码", "utf-8")], both
+    return "auto off still tries task current input once"
+check("retry candidates: task current input even when auto off", _retry_extra_auto_off)
+
+
+def _vault_changes_keep_auto_cache():
+    """密码库增删改不影响已匹配缓存；只有关闭缓存或自动尝试开关时才清空。"""
+    uid = 3104
+    p = make_zip(ROOT + "/cache_keep.zip", [("a.txt", b"a")])
+    s = settings(uid=uid, autoPassword=True, autoPasswordCache=True)
+    server._AUTO_PWD_CACHE.clear()
+    server.vault_remember(uid, "old-vault-pwd", "旧密码")
+    server.auto_password_cache_put(uid, p, {"password": "old-vault-pwd", "encoding": "utf-8", "source": "vault"},
+                                   settings=s)
+    assert server.auto_password_cache_get(uid, p, settings=s)["password"] == "old-vault-pwd"
+    entry = [it for it in server.vault_list(uid) if it.get("password") == "old-vault-pwd"][0]
+    server.vault_forget(uid, entry["id"])
+    assert server.auto_password_cache_get(uid, p, settings=s)["password"] == "old-vault-pwd"
+    server.vault_remember(uid, "pwd-a", "A")
+    entry = [it for it in server.vault_list(uid) if it.get("password") == "pwd-a"][0]
+    assert server.vault_update(uid, entry["id"], "pwd-b", "B")
+    assert server.auto_password_cache_get(uid, p, settings=s)["password"] == "old-vault-pwd"
+    server.update_settings({"autoPasswordCache": False}, uid=uid)
+    assert server.auto_password_cache_get(uid, p, settings=server.get_settings(uid)) is None
+    return "vault changes keep cache; switch off clears it"
+check("vault changes keep auto-password cache", _vault_changes_keep_auto_cache)
+
+
+def _cache_scope_and_labels():
+    """任务缓存只属于当前任务；跨任务缓存默认关闭、需显式开启；来源标签区分密码库与缓存。"""
+    uid = 3105
+    p = make_zip(ROOT + "/cache_scope.zip", [("a.txt", b"a")])
+    cand = {"password": "cached-only-pwd", "encoding": "utf-8", "source": "input"}
+    off = settings(uid=uid, autoPassword=True, autoPasswordCache=False)
+    server._AUTO_PWD_CACHE.clear()
+    j1, j2 = job(), job()
+    server.auto_password_cache_put(uid, p, cand, settings=off, job=j1)
+    # 当前任务内可见；其他任务、无 job 都不可见
+    assert server.auto_password_cache_get(uid, p, settings=off, job=j1)["password"] == "cached-only-pwd"
+    assert server.auto_password_cache_get(uid, p, settings=off, job=j2) is None
+    assert server.auto_password_cache_get(uid, p, settings=off) is None
+    # 关闭跨任务缓存时不写全局缓存
+    server.auto_password_cache_put(uid, p, cand, settings=off)
+    assert server.auto_password_cache_get(uid, p, settings=off) is None
+    # 开启后写入全局缓存，候选命中来源标记为 cache
+    on = settings(uid=uid, autoPassword=True, autoPasswordCache=True, autoPasswordCacheTtl=15)
+    server.auto_password_cache_put(uid, p, cand, settings=on)
+    assert server.auto_password_cache_get(uid, p, settings=on)["password"] == "cached-only-pwd"
+    assert server.auto_password_cache_get(3999, p, settings=on) is None
+    cands = server._retry_passwords(uid, p, {"password": "", "passwordEncoding": ""}, on)
+    assert cands and cands[0]["password"] == "cached-only-pwd" and cands[0]["source"] == "cache", cands
+    # 不在密码库 -> “缓存”；仍在密码库 -> “密码库”
+    assert server.auto_password_source_label("cache", uid=uid, password="cached-only-pwd") == "缓存"
+    server.vault_remember(uid, "cached-only-pwd", "库内")
+    assert server.auto_password_source_label("cache", uid=uid, password="cached-only-pwd") == "密码库"
+    # 关闭缓存开关会清掉该用户跨任务缓存
+    server.update_settings({"autoPasswordCache": False}, uid=uid)
+    assert server.auto_password_cache_get(uid, p, settings=server.get_settings(uid)) is None
+    # 重新开启缓存后，关闭自动尝试密码也会清掉缓存
+    s_on = settings(uid=uid, autoPassword=True, autoPasswordCache=True)
+    server.auto_password_cache_put(uid, p, cand, settings=s_on)
+    assert server.auto_password_cache_get(uid, p, settings=s_on)["password"] == "cached-only-pwd"
+    server.update_settings({"autoPassword": False}, uid=uid)
+    assert server.auto_password_cache_get(uid, p, settings=s_on) is None
+    return "task cache isolated; global cache opt-in; labels distinguish vault/cache"
+check("cache scope, opt-in switch and source labels", _cache_scope_and_labels)
+
+
+def _preview_password_cached():
+    """预览时手动输入的密码验证成功后应写入缓存；无密码再打开时来源标注“缓存”，入库后标注“密码库”。"""
+    uid = 3106
+    z = ROOT + "/preview_cache.7z"
+    subprocess.run([server.SEVENZ, "a", "-t7z", "-ppreview-pass", "-mhe=on", z,
+                    ROOT + "/src/hello.txt"],
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    assert os.path.exists(z)
+    s = settings(uid=uid, autoPassword=True, autoPasswordCache=True)
+    server._AUTO_PWD_CACHE.clear()
+    res, label = server.auto_list_with_password(
+        job(), {"path": z, "uid": uid, "password": "preview-pass", "passwordEncoding": ""})
+    assert label == "" and res.get("entries"), res.get("count")
+    cached = server.auto_password_cache_get(uid, z, settings=s)
+    assert cached and cached["password"] == "preview-pass", cached
+    res2, label2 = server.auto_list_with_password(job(), {"path": z, "uid": uid})
+    assert label2 == "缓存" and res2.get("autoPassword", {}).get("source") == "缓存", (
+        label2, res2.get("autoPassword"))
+    server.vault_remember(uid, "preview-pass", "库")
+    server.auto_password_cache_put(uid, z, {"password": "preview-pass", "encoding": "utf-8", "source": "vault"},
+                                   settings=s)
+    res3, label3 = server.auto_list_with_password(job(), {"path": z, "uid": uid})
+    assert label3 == "密码库", (label3, res3.get("autoPassword"))
+    return "manual preview password cached; cache/vault labels correct"
+check("preview password cached and labelled", _preview_password_cached)
 
 
 def _auto_vault_wrong_input():
@@ -397,6 +527,95 @@ def _nested_manual_password_prompt():
     assert os.path.exists(outer), "deleteOriginal=false 应保留原包"
     return "manual inner password re-prompt and unlock ok"
 check("nested prompt: wrong then correct manual password", _nested_manual_password_prompt)
+
+
+def _nested_plain_outer_preset_password():
+    """外层无密码 + 提前设置密码 + 关闭自动尝试：内层同密码同编码直接解开，不需要弹窗。"""
+    d = ROOT + "/nest_plain_preset"
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    inner = d + "/inner_enc.zip"
+    server.do_archive(job(), {"sources": [ROOT + "/src/hello.txt"], "output": inner,
+                              "fmt": "zip", "password": "preset-inner-pass"})
+    outer = d + "/outer.zip"
+    with zipfile.ZipFile(outer, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("top.txt", b"top")
+        zf.write(inner, "inner_enc.zip")
+    settings(uid=5032, autoPassword=False, recursiveExtract=True,
+             recursiveDepth=3, cleanupNested=False, deleteOriginal=False)
+    server._AUTO_PWD_CACHE.clear()
+    out = fresh_dir(ROOT + "/out_nest_plain_preset")
+    j, box, waits = run_extract_with_prompts(
+        {"path": outer, "dest": out, "uid": 5032,
+         "password": "preset-inner-pass", "passwordEncoding": ""}, [])
+    assert box["ok"], box
+    assert not waits, waits
+    r = box["result"]
+    assert r.get("nestedCount") == 1, r
+    assert any(f.endswith("hello.txt") for f in list_files(out)), list_files(out)
+    return "outer without password reuses preset current input when auto off"
+check("nested: plain outer reuses preset current input (auto off)", _nested_plain_outer_preset_password)
+
+
+def _nested_sibling_reuses_manual_password():
+    """关闭自动尝试：手动输入一次内层密码后，同级同密码内层包自动复用，不再弹窗。"""
+    d = ROOT + "/nest_siblings"
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    enc = []
+    for name in ("a_enc.zip", "b_enc.zip"):
+        p = d + "/" + name
+        server.do_archive(job(), {"sources": [ROOT + "/src/hello.txt"], "output": p,
+                                  "fmt": "zip", "password": "sibling-secret"})
+        enc.append(p)
+    outer = d + "/outer.zip"
+    with zipfile.ZipFile(outer, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("top.txt", b"top")
+        for p in enc:
+            zf.write(p, os.path.basename(p))
+    settings(uid=5033, autoPassword=False, recursiveExtract=True,
+             recursiveDepth=3, cleanupNested=False, deleteOriginal=False)
+    server._AUTO_PWD_CACHE.clear()
+    out = fresh_dir(ROOT + "/out_nest_siblings")
+    j, box, waits = run_extract_with_prompts(
+        {"path": outer, "dest": out, "uid": 5033}, [("ok", "sibling-secret", "")])
+    assert box["ok"], box
+    assert len(waits) == 1, len(waits)
+    r = box["result"]
+    assert r.get("nestedCount") == 2, r
+    files = list_files(out)
+    assert sum(f.endswith("hello.txt") for f in files) >= 2, files
+    return "manual inner password reused for sibling archive"
+check("nested: manual inner password reused by sibling", _nested_sibling_reuses_manual_password)
+
+
+def _nested_task_current_input_gbk():
+    """外层由密码库自动匹配，内层为 GBK 编码密码：任务当前输入（含设定编码）应作为候选解开。"""
+    d = ROOT + "/nest_task_gbk"
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    inner_pwd = "某不知名网友分享"
+    inner = d + "/inner_gbk.zip"
+    server.do_archive(job(), {"sources": [ROOT + "/src/hello.txt"], "output": inner,
+                              "fmt": "zip", "password": inner_pwd, "passwordEncoding": "gbk"})
+    outer = d + "/outer.7z"
+    server.do_archive(job(), {"sources": [inner], "output": outer,
+                              "fmt": "7z", "password": "outer-extra-pass"})
+    server.vault_remember(5031, "outer-extra-pass", "外层")
+    settings(uid=5031, autoPassword=True, recursiveExtract=True, recursiveDepth=3,
+             cleanupNested=False, deleteOriginal=False)
+    server._AUTO_PWD_CACHE.clear()
+    out = fresh_dir(ROOT + "/out_nest_task_gbk")
+    j, box, waits = run_extract_with_prompts(
+        {"path": outer, "dest": out, "uid": 5031,
+         "password": inner_pwd, "passwordEncoding": "gbk"}, [])
+    assert box["ok"], box
+    assert not waits, waits
+    r = box["result"]
+    assert r.get("nestedCount") == 1, r
+    assert any(f.endswith("hello.txt") for f in list_files(out)), list_files(out)
+    return "task current input (GBK) unlocks inner after outer vault match"
+check("nested: task current input with GBK encoding", _nested_task_current_input_gbk)
 
 
 def _nested_skip_keeps_original():
@@ -674,7 +893,7 @@ check("7z SFX: long stub, boundary, misleading extensions and false signature", 
 
 
 def _sfx_password(header, fallback=False):
-    settings(autoPassword=True)
+    settings(autoPassword=True, autoPasswordCache=True)
     name = "sfx-" + ("fallback" if fallback else "header" if header else "data")
     path = _make_sfx(name, header)
     if fallback:

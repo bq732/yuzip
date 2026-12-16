@@ -197,43 +197,55 @@
           <small>修改后自动保存，新任务立即生效</small>
         </div>
         <div class="settings-list">
-          <label class="check"><input type="checkbox" id="set-auto-password" autocomplete="off"> 自动尝试密码</label>
-          <p class="hint">先尝试当前密码，再按顺序尝试密码库中的密码。全部失败后提示输入，可手动选择其他编码。</p>
-          <p class="hint warn">自动尝试使用 UTF-8。密码越多，等待时间越长。</p>
           <label class="check"><input type="checkbox" id="set-auto-start" autocomplete="off"> 从文件管理器打开后自动开始解压</label>
           <p class="hint">确认格式并列出内容后开始解压。仅凭扩展名尝试打开时只预览。</p>
+          <label class="check"><input type="checkbox" id="set-auto-password" autocomplete="off"> 自动尝试密码</label>
+          <p class="hint">先尝试当前密码（按设置的编码），再按顺序尝试密码库中的密码。全部失败后提示输入，可手动选择其他编码。</p>
+          <p class="hint warn">密码库条目按 UTF-8 尝试。密码越多，等待时间越长。</p>
+          <div id="auto-password-cache-options" hidden>
+            <label class="check"><input type="checkbox" id="set-auto-password-cache" autocomplete="off"> 缓存已匹配密码</label>
+            <p class="hint">开启后，匹配或手动验证成功的密码会在内存中按压缩包记住一段时间，再次打开或解压同一文件时优先尝试；关闭本开关或「自动尝试密码」时立即失效。关闭时缓存只在当前解压任务内生效。</p>
+            <label class="inline-field" for="set-auto-password-cache-ttl">缓存有效期
+              <select id="set-auto-password-cache-ttl">
+                <option value="5">5 分钟</option><option value="15">15 分钟</option><option value="30">30 分钟</option>
+                <option value="60">1 小时</option><option value="360">6 小时</option><option value="1440">24 小时</option>
+              </select>
+            </label>
+          </div>
         </div>
       </section>
 
       <section class="card">
         <div class="card-head">
-          <div class="head-main"><h2>嵌套与清理</h2></div>
+          <div class="head-main"><h2>清理与嵌套</h2></div>
           <small>仅处理外层包里新解出的归档</small>
         </div>
         <div class="settings-list">
-          <label class="check"><input type="checkbox" id="set-recursive" autocomplete="off"> 自动递归解压内层压缩包</label>
-          <p class="hint">解出内层 zip/7z/rar/tar 等归档后继续解压；不会拆开 docx/xlsx/pptx/apk/jar 等 ZIP 容器。</p>
-          <label class="check"><input type="checkbox" id="set-hidden-archives" autocomplete="off" aria-describedby="hidden-archives-hint"> 识别并解压内层隐写包</label>
-          <p class="hint" id="hidden-archives-hint">按内容检查图片、音视频和无后缀等文件。扫描大量文件时可能较慢。</p>
-          <label class="inline-field" for="set-recursive-depth">最大嵌套层数
-            <select id="set-recursive-depth">
-              <option value="1">1 层</option><option value="2">2 层</option><option value="3">3 层</option>
-              <option value="4">4 层</option><option value="5">5 层</option><option value="6">6 层</option>
-              <option value="7">7 层</option><option value="8">8 层</option>
-            </select>
-          </label>
-          <label class="inline-field" for="set-recursive-limit">最多处理的内层压缩包数
-            <input type="number" id="set-recursive-limit" min="1" max="10000" step="1" value="200" required inputmode="numeric" autocomplete="off" aria-describedby="recursive-limit-hint">
-          </label>
-          <p class="hint" id="recursive-limit-hint">每个任务可处理 1–10000 个，默认 200 个。各层合计，普通文件不计入。超出时保留剩余压缩包和原包。</p>
-          <label class="check"><input type="checkbox" id="set-cleanup-nested" autocomplete="off"> 成功后清理中间压缩包</label>
-          <p class="hint">仅在该包及其所有内层包都解压成功后清理。失败、跳过或超限时保留。</p>
-          <div id="hidden-carrier-options" hidden>
-            <label class="check"><input type="checkbox" id="set-keep-carriers" autocomplete="off" aria-describedby="keep-carriers-hint"> 保留隐写载体</label>
-            <p class="hint" id="keep-carriers-hint">开启清理时，默认也会删除成功解压的隐写载体。勾选后保留这些文件，普通中间包仍会清理。</p>
-          </div>
           <label class="check"><input type="checkbox" id="set-delete-original" autocomplete="off"> 全部成功后删除原始压缩包</label>
           <p class="hint">只有外层和全部内层都成功、没有跳过文件、没有待确认/失败项时才删除原始文件；失败、取消或部分成功时始终保留原包。</p>
+          <label class="check"><input type="checkbox" id="set-recursive" autocomplete="off"> 自动递归解压内层压缩包</label>
+          <p class="hint">解出内层 zip/7z/rar/tar 等归档后继续解压；不会拆开 docx/xlsx/pptx/apk/jar 等 ZIP 容器。</p>
+          <div id="recursive-options" hidden>
+            <label class="inline-field" for="set-recursive-depth">最大嵌套层数
+              <select id="set-recursive-depth">
+                <option value="1">1 层</option><option value="2">2 层</option><option value="3">3 层</option>
+                <option value="4">4 层</option><option value="5">5 层</option><option value="6">6 层</option>
+                <option value="7">7 层</option><option value="8">8 层</option>
+              </select>
+            </label>
+            <label class="inline-field" for="set-recursive-limit">最多处理的内层压缩包数
+              <input type="number" id="set-recursive-limit" min="1" max="10000" step="1" value="200" required inputmode="numeric" autocomplete="off" aria-describedby="recursive-limit-hint">
+            </label>
+            <p class="hint" id="recursive-limit-hint">每个任务可处理 1–10000 个，默认 200 个。各层合计，普通文件不计入。超出时保留剩余压缩包和原包。</p>
+            <label class="check"><input type="checkbox" id="set-hidden-archives" autocomplete="off" aria-describedby="hidden-archives-hint"> 识别并解压内层隐写包</label>
+            <p class="hint" id="hidden-archives-hint">按内容检查图片、音视频和无后缀等文件。扫描大量文件时可能较慢。</p>
+            <div id="hidden-carrier-options" hidden>
+              <label class="check"><input type="checkbox" id="set-keep-carriers" autocomplete="off" aria-describedby="keep-carriers-hint"> 保留隐写载体</label>
+              <p class="hint" id="keep-carriers-hint">勾选后，清理中间压缩包时保留已成功解压的隐写载体；不勾选则随中间包一起清理，普通中间包不受影响。</p>
+            </div>
+            <label class="check"><input type="checkbox" id="set-cleanup-nested" autocomplete="off"> 成功后清理中间压缩包</label>
+            <p class="hint">仅在该包及其所有内层包都解压成功后清理。失败、跳过或超限时保留。</p>
+          </div>
         </div>
       </section>
 

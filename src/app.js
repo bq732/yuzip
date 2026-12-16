@@ -667,12 +667,14 @@ function consumeAutoStartAfterList(path, result) {
 
 const SETTING_DEFAULTS = {
   autoPassword: false,
+  autoPasswordCache: true,
+  autoPasswordCacheTtl: 60,
   autoStartFromOpen: false,
   recursiveExtract: false,
   detectHiddenArchives: false,
   recursiveDepth: 3,
   recursiveLimit: 200,
-  cleanupNested: false,
+  cleanupNested: true,
   keepHiddenCarriers: false,
   deleteOriginal: false,
 };
@@ -680,26 +682,37 @@ function currentSettings() {
   return Object.assign({}, SETTING_DEFAULTS, (cfg && cfg.settings) || {});
 }
 function syncFeatureOptionState() {
+  const autoPwd = $('set-auto-password') && $('set-auto-password').checked;
+  const cacheOptions = $('auto-password-cache-options');
+  if (cacheOptions) cacheOptions.hidden = !autoPwd;
   const recursive = $('set-recursive') && $('set-recursive').checked;
-  for (const id of ['set-hidden-archives', 'set-recursive-depth', 'set-recursive-limit', 'set-cleanup-nested']) {
-    const el = $(id);
-    if (el) setMuted(el, !recursive, recursive ? '' : '开启「自动递归解压内层压缩包」后可调');
-  }
-  const showCarriers = recursive && $('set-hidden-archives').checked;
-  $('hidden-carrier-options').hidden = !showCarriers;
-  const cleanup = $('set-cleanup-nested').checked;
-  setMuted($('set-keep-carriers'), !showCarriers || !cleanup, cleanup ? '' : '开启「成功后清理中间压缩包」后可调');
+  const recursiveOptions = $('recursive-options');
+  if (recursiveOptions) recursiveOptions.hidden = !recursive;
+  const showCarriers = recursive && $('set-hidden-archives') && $('set-hidden-archives').checked;
+  const carrierOptions = $('hidden-carrier-options');
+  if (carrierOptions) carrierOptions.hidden = !showCarriers;
 }
 function renderSettingsForm() {
   const s = currentSettings();
   const setChecked = (id, value) => { const el = $(id); if (el) el.checked = !!value; };
   setChecked('set-auto-password', s.autoPassword);
+  setChecked('set-auto-password-cache', s.autoPasswordCache);
   setChecked('set-auto-start', s.autoStartFromOpen);
   setChecked('set-recursive', s.recursiveExtract);
   setChecked('set-hidden-archives', s.detectHiddenArchives);
   setChecked('set-cleanup-nested', s.cleanupNested);
   setChecked('set-keep-carriers', s.keepHiddenCarriers);
   setChecked('set-delete-original', s.deleteOriginal);
+  const cacheTtl = $('set-auto-password-cache-ttl');
+  if (cacheTtl) {
+    const val = String(Math.max(1, Math.min(1440, Number(s.autoPasswordCacheTtl) || 60)));
+    if (![...cacheTtl.options].some(o => o.value === val)) {
+      const opt = document.createElement('option');
+      opt.value = val; opt.textContent = val + ' 分钟';
+      cacheTtl.appendChild(opt);
+    }
+    cacheTtl.value = val;
+  }
   const limit = $('set-recursive-limit');
   if (limit) limit.value = limit.defaultValue = s.recursiveLimit;
   const depth = $('set-recursive-depth');
@@ -712,6 +725,8 @@ function renderSettingsForm() {
 function collectSettingsPatch() {
   return {
     autoPassword: !!($('set-auto-password') && $('set-auto-password').checked),
+    autoPasswordCache: !!($('set-auto-password-cache') && $('set-auto-password-cache').checked),
+    autoPasswordCacheTtl: Number($('set-auto-password-cache-ttl') && $('set-auto-password-cache-ttl').value) || 60,
     autoStartFromOpen: !!($('set-auto-start') && $('set-auto-start').checked),
     recursiveExtract: !!($('set-recursive') && $('set-recursive').checked),
     detectHiddenArchives: $('set-hidden-archives').checked,
