@@ -54,7 +54,8 @@ async function doList(password, passwordEncoding) {
       // 先清失效缓存再弹框，避免输错后无法重输
       clearSessionPassword();
       askPassword(e.message, (pwd, encoding) => {
-        if (seq === listSeq && $('open-path').value.trim() === path) doList(pwd, encoding);
+        if (seq === listSeq && currentExtractPath() === path) doList(pwd, encoding);
+        else clearAutoStartPending();
       }, 'extract', clearAutoStartPending);
       return;
     }

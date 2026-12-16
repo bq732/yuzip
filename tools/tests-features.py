@@ -1,7 +1,7 @@
 """可选功能回归：设置、密码库自动尝试（UTF-8）、嵌套递归、清理中间包、成功后删原包、内层密码弹窗、默认入口关联配置。
 
 运行方式与 tests-regress.py 一致：
-    YUZIP_7Z=/path/to/7zz python3 tools/tests-features.py
+    YUZIP_7Z=/path/to/7zzs python3 tools/tests-features.py
 测试根目录用 YUZIP_FEATURE_TMP 或 YUZIP_TMP 覆盖。
 """
 import collections
@@ -26,7 +26,7 @@ if not os.environ.get("TRIM_API_TOKEN"):
     os.environ["YUZIP_DEV_NO_ACL"] = "1"
 import server as server  # noqa: E402
 
-server.SEVENZ = os.environ.get("YUZIP_7Z", "/tmp/7zmac/7zz")
+server.SEVENZ = os.environ.get("YUZIP_7Z", "/tmp/7zmac/7zzs")
 if not os.path.exists(server.SEVENZ):
     sys.exit("set YUZIP_7Z to a 7-Zip executable")
 

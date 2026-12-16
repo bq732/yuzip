@@ -1,6 +1,15 @@
 #!/bin/bash
-# 从 src/ 构建 YuZip FPK 包：[--clean|--deps-only]
-# 环境变量 YUZIP_ARCHS=x86|arm|"x86 arm"，默认两个架构都构建。
+# 从 src/ 构建 YuZip 的 FPK 安装包。
+#
+#   ./build.sh             构建 x86_64 + aarch64 两个包到 dist/
+#   ./build.sh --clean     先清理 dist/ 里的旧产物
+#   ./build.sh --deps-only 只下载/解压第三方二进制依赖
+#
+# 可选环境变量：
+#   YUZIP_ARCHS=x86        只构建指定架构（空格分隔，如 "x86" 或 "x86 arm"；默认两个都构建）
+#
+# 依赖：bash、curl、tar、xz、python3，以及 fnOS 的
+# `fnpack` 工具（获取方式见 README）。
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -47,6 +56,9 @@ if [ "${1:-}" != "--deps-only" ]; then
   [ -x "$FNPACK" ] || die "fnpack not found at $FNPACK (set FNPACK=/path/to/fnpack)"
 fi
 
+ARCHS="${YUZIP_ARCHS:-x86 arm}"
+[[ "$ARCHS" =~ ^[[:blank:]]*(x86|arm)([[:blank:]]+(x86|arm))*[[:blank:]]*$ ]] || die "YUZIP_ARCHS expects x86 or arm"
+ARCHS=${ARCHS//$'\t'/ }
 if [ "${1:-}" = "--clean" ]; then
   log "removing dist/"
   rm -f dist/com.yu.yuzip-*.fpk
@@ -56,10 +68,15 @@ mkdir -p dist "$DEPS"
 fetch_sevenz() {
   local arch=$1
   local out=$DEPS/7z-${SEVENZ_VER}-${arch}
-  if [ -s "$out/7zzs" ]; then echo "$out"; return 0; fi
   local tarball=$DEPS/7z-${SEVENZ_VER}-${arch}.tar.xz
   local sha=$SHA_7Z_X64
   [ "$arch" = arm64 ] && sha=$SHA_7Z_ARM64
+  if [ "$SEVENZ_VER" != 26.06 ]; then
+    local key=YUZIP_7Z_SHA256_X64
+    [ "$arch" = arm64 ] && key=YUZIP_7Z_SHA256_ARM64
+    sha=${!key:-}
+    [[ "$sha" =~ ^[a-f0-9]{64}$ ]] || die "set $key for 7-Zip $SEVENZ_VER"
+  fi
   if [ ! -s "$tarball" ]; then
     log "downloading 7-Zip ${SEVENZ_VER} (${arch})"
     curl -fsSL --retry 3 -o "$tarball.part" \
@@ -67,8 +84,8 @@ fetch_sevenz() {
       || curl -fsSL --retry 3 -o "$tarball.part" \
         "https://www.7-zip.org/a/7z$(echo $SEVENZ_VER | tr -d .)-linux-${arch}.tar.xz"
     mv "$tarball.part" "$tarball"
-    verify_sha "$tarball" "$sha"
   fi
+  verify_sha "$tarball" "$sha"
   [ -s "$out/7zzs" ] || { mkdir -p "$out"; tar -xJf "$tarball" -C "$out" 7zzs License.txt; }
   [ -s "$out/7zzs" ] || die "7zzs missing in $tarball"
   echo "$out"
@@ -81,8 +98,8 @@ fetch_sdk() {
     curl -fsSL --retry 3 -o "$tgz.part" \
       "https://registry.npmjs.org/${SDK_PKG}/-/${SDK_PKG##*/}-${SDK_VER}.tgz"
     mv "$tgz.part" "$tgz"
-    verify_sha "$tgz" "$SHA_TRIMJS"
   fi
+  verify_sha "$tgz" "$SHA_TRIMJS"
   [ -s "$out/package/dist/index.js" ] || { mkdir -p "$out"; tar -xzf "$tgz" -C "$out"; }
   [ -s "$out/package/dist/index.js" ] || die "SDK bundle missing in $tgz"
   echo "$out/package/dist/index.js"
@@ -94,7 +111,6 @@ fetch_python() {
   local tarball=$DEPS/python/cpython-${PYSTANDALONE_VER}+${PYSTANDALONE_TAG}-${arch}-unknown-linux-gnu-install_only_stripped.tar.gz
   local raw=$DEPS/python/raw-${arch}
   local trimmed=$DEPS/python/trim-${arch}
-  if [ -s "$trimmed/bin/python3.12" ]; then echo "$trimmed"; return 0; fi
   local sha=$SHA_PY_X64
   [ "$arch" = aarch64 ] && sha=$SHA_PY_ARM64
   if [ ! -s "$tarball" ]; then
@@ -103,8 +119,8 @@ fetch_python() {
     curl -fsSL --retry 3 -o "$tarball.part" \
       "https://github.com/astral-sh/python-build-standalone/releases/download/${PYSTANDALONE_TAG}/$(basename "$tarball")"
     mv "$tarball.part" "$tarball"
-    verify_sha "$tarball" "$sha"
   fi
+  verify_sha "$tarball" "$sha"
   if [ ! -s "$trimmed/bin/python3.12" ]; then
     mkdir -p "$raw"
     tar -xzf "$tarball" -C "$raw" --strip-components=1
@@ -114,7 +130,6 @@ fetch_python() {
   echo "$trimmed"
 }
 
-ARCHS="${YUZIP_ARCHS:-x86 arm}"
 SEVENZ_X64="" PY_X64="" SEVENZ_ARM64="" PY_ARM64=""
 case " $ARCHS " in *" x86 "*) SEVENZ_X64=$(fetch_sevenz x64); PY_X64=$(fetch_python x86_64) ;; esac
 case " $ARCHS " in *" arm "*) SEVENZ_ARM64=$(fetch_sevenz arm64); PY_ARM64=$(fetch_python aarch64) ;; esac
@@ -122,14 +137,13 @@ TRIMJS=$(fetch_sdk)
 log "dependencies ready"
 
 if [ "${1:-}" = "--deps-only" ]; then
-  echo "7zzs x64:   $SEVENZ_X64/7zzs"
-  echo "7zzs arm64: $SEVENZ_ARM64/7zzs"
+  [ -z "$SEVENZ_X64" ] || echo "7zzs x64:   $SEVENZ_X64/7zzs"
+  [ -z "$SEVENZ_ARM64" ] || echo "7zzs arm64: $SEVENZ_ARM64/7zzs"
   echo "trimjs:     $TRIMJS"
-  echo "python x64: $PY_X64"
-  echo "python arm: $PY_ARM64"
+  [ -z "$PY_X64" ] || echo "python x64: $PY_X64"
+  [ -z "$PY_ARM64" ] || echo "python arm: $PY_ARM64"
   exit 0
 fi
-[ -x "$FNPACK" ] || die "fnpack not found at $FNPACK (set FNPACK=/path/to/fnpack)"
 
 # 打包前校验 app.js 与分片一致，防直接改生成物导致漂移（同 CI）。
 log "checking app.js is in sync with app_modules/"

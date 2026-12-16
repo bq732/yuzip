@@ -8,12 +8,10 @@ const { test } = require('node:test');
 function setup() {
   const elements = {};
   const ctx = vm.createContext({
-    $: id => elements[id] ||= {
-      value: '', dataset: {}, addEventListener() {}, classList: { toggle() {} },
-    },
-    document: { querySelectorAll: () => [] },
-    // 分片顶部的运行环境依赖：11-archive 用 URLSearchParams 读 debug 开关。
     URLSearchParams, location: { search: '' },
+    $: id => elements[id] ||= { value: '', dataset: {}, classList: { toggle() {} },
+      querySelectorAll: () => [], addEventListener() {} },
+    document: { querySelectorAll: () => [] },
     cfg: { settings: { autoStartFromOpen: true } },
     listing: null, listSeq: 0, sessionPassword: '', sessionPasswordPath: '',
     cachedPasswordFor: () => ({ password: '', passwordEncoding: '' }),
@@ -112,4 +110,52 @@ test('勾选目录后取消内层包，只提交剩余文件，重新勾选后�
   app.$('sel-all').onchange();
   vm.runInContext('setNodeChecked(child, false)', app);
   assert.deepEqual([...app.listing.selected].sort(), ['dir/sub/a.zip', 'other.txt']);
+});
+
+test('文件管理器选入的单包在输入框留空时仍可验密、自动解压或手动解压', async () => {
+  const app = setup();
+  const path = '/vol1/旅行,资料.exe';
+  app.$('open-path').value = '';
+  app.addExtractPicked([path]);
+  app.setAutoStartPending(path);
+  app.syncExtractMode();
+  assert.equal(app.$('btn-extract').disabled, true);
+  app.result = { needPassword: true };
+  await app.doList();
+  app.result = {};
+  app.asks[0].ok('correct');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(app.jobs.map(job => job.path), [path]);
+  assert.equal(app.$('btn-extract').disabled, false);
+  await app.$('btn-extract').onclick();
+  assert.equal(app.jobs.length, 2);
+});
+
+test('单包预览后可手动解压，探测期间增加第二个包不自动提交任何任务', async () => {
+  const app = setup();
+  app.result = { fromSuffix: true };
+  app.renderListing = () => app.syncExtractMode();
+  app.syncExtractMode();
+  await app.doList();
+  assert.equal(app.$('btn-extract').disabled, false);
+  assert.equal(app.jobs.length, 0);
+  app.listing.fromSuffix = false;
+  const pending = app.startExtractNow(true);
+  app.addExtractPicked(['/vol1/another.zip']);
+  await pending;
+  assert.equal(app.jobs.length, 0);
+  assert.equal(app.$('btn-extract').textContent, '批量解压');
+  assert.equal(app.$('btn-extract').disabled, false);
+
+  // 用户主动点击才进入上游的批量预检和提交逻辑。
+  const calls = [];
+  app.api = async (url, method, data) => { calls.push({ url, data }); return {}; };
+  app.startMonitor = () => {};
+  app.$('overwrite').checked = true;
+  app.$('auto-rename').checked = false;
+  await app.$('btn-extract').onclick();
+  assert.deepEqual(calls.map(c => c.url), ['/api/batch-precheck', '/api/batch-extract']);
+  assert.deepEqual([...calls[1].data.paths], ['/vol1/test.7z', '/vol1/another.zip']);
+  assert.equal(calls[1].data.overwrite, true);
+  assert.equal(calls[1].data.autoRename, false);
 });

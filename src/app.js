@@ -662,7 +662,7 @@ function consumeAutoStartAfterList(path, result) {
   autoStartPendingPath = null;
   // 仅凭扩展名尝试打开时只预览，消费掉标记，避免重新列目录时误启动。
   if (result.fromSuffix || !result.entries.length || !cfg?.settings?.autoStartFromOpen) return;
-  if (listing === result && $('open-path').value.trim() === wanted) startExtractNow(true);
+  if (listing === result && currentExtractPath() === wanted) startExtractNow(true);
 }
 
 const SETTING_DEFAULTS = {
@@ -760,7 +760,7 @@ async function resumeBackgroundJobs() {
     const active = (jobs || []).filter(j => !j.done);
     if (!active.length) return;
     startMonitor();
-    const openedPath = $('open-path') ? $('open-path').value.trim() : '';
+    const openedPath = currentExtractPath();
     if (!openedPath) showTab('tasks');
     toast('已连接后台任务：' + active.length + ' 个运行中');
   } catch (e) { /* 连接不上时由任务页现有提示处理 */ }
@@ -1803,20 +1803,23 @@ const DEBUG_KEEP_LIST = new URLSearchParams(location.search).has('debug');
 let extracting = false;
 let archiving = false;
 async function startExtractNow(automatic = false) {
-  // 批量模式不走单包解压；自动开始只在已选恰好一个包时有意义
-  if (extractSelection().length >= 2) return onBatchExtract();
-  if (extracting) return;
+  if (!automatic && extractSelection().length >= 2) return onBatchExtract();
+  if (extracting || batchExtracting) return;
   const path = currentExtractPath();
   if (!path) { toast('请先打开一个压缩包'); return; }
-  extracting = true; $('btn-extract').disabled = true;
+  const originalListing = listing;
+  extracting = true;
+  syncExtractMode();
   try {
     
     try {
       const probe = await api('/api/probe', 'POST', { path });
       // 后缀兜底仅表尝试，读不出会明确失败
       if (probe && probe.notice) toast(probe.notice);
-      if (automatic && (probe.fromSuffix || path !== $('open-path').value.trim()
-          || listing?.path !== path || listing.fromSuffix || !cfg?.settings?.autoStartFromOpen)) return;
+      // 探测期间换包或改为多选，不能再按原路径提交全量解压。
+      if (extractSelection().length !== 1 || path !== currentExtractPath() || listing !== originalListing) return;
+      if (automatic && (probe.fromSuffix || listing?.path !== path
+          || listing.fromSuffix || !cfg?.settings?.autoStartFromOpen)) return;
     } catch (e) {
       showAlert('无法解压', e.message + '。已中止操作。');
       return;
@@ -1837,7 +1840,6 @@ async function startExtractNow(automatic = false) {
     await startJob('/api/extract', payload, '解压 ' + path.split('/').pop());
   } finally {
     extracting = false;
-    $('btn-extract').disabled = !listing || !listing.entries || !listing.entries.length;
     syncExtractMode();
   }
 }
@@ -1904,8 +1906,8 @@ function syncExtractMode() {
   }
   if (exBtn) {
     exBtn.textContent = n >= 2 ? '批量解压' : '开始解压';
-    if (n >= 2) exBtn.disabled = extracting || batchExtracting;
-    else if (!listing) exBtn.disabled = true;
+    const ready = n === 1 && listing?.path === currentExtractPath() && listing.entries?.length;
+    exBtn.disabled = extracting || batchExtracting || (n < 2 && !ready);
   }
   if ($('path-hint')) {
     $('path-hint').textContent = $('path-hint').dataset.source === 'file-manager'

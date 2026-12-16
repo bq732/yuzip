@@ -1658,9 +1658,12 @@ def _do_extract_impl(job, params):
 
     password = params.get("password") or ""
     pwd_encoding = (params.get("passwordEncoding") or "").strip()
-    # 7-Zip 的 -p 按原始字节传递：非 UTF-8 密码编码先转成字节载体
+    # 7-Zip 的 -p 按原始字节传递：非 UTF-8 密码编码先转成字节载体。
     pwd_arg = sevenz_password_arg(password, pwd_encoding)
-    # 智能解压容器只代表「解到哪一层」，最终文件夹由顶层布局决定；分卷大包先由首卷列目录做体积检查，避免拼完十几 GB 才提示超限；已确认任务跳过，避免重复弹框。
+    # 智能解压：容器只代表「解压到哪一层」，最终文件夹由归档顶层布局决定。
+    # 分卷大包：合并前先用首卷列目录做一次体积检查，超限立刻弹确认，
+    # 避免把十几 GB 分卷拼完（耗时很久）才提示超限。
+    # 已确认的任务跳过（用户点继续后的重跑），避免重复弹框。
     if not bool(params.get("sizeConfirmed")):
         _job_update(job, stage="正在检查压缩包")
         _premerge_size_check(path, job, password=pwd_arg)
@@ -1790,8 +1793,9 @@ def _do_extract_impl(job, params):
     elif not overwrite:
         args.append("-aos")  # 跳过磁盘上已存在的文件
     if forced_type:
-        args.insert(1, "-t%s" % forced_type)  # 剥离前缀后强制指定真实归档类型
-    # 只用一个 --：其后第一个文件名是归档本身，成员过滤器跟在后面；解压前先按 -slt 估算体积并检查成员安全性，同时拿列表统计冲突。
+        args.insert(1, "-t%s" % forced_type)  # 强制指定真实归档类型
+    # 只用一个 --：其后第一个文件名是归档本身，成员过滤器跟在后面。
+    # 解压前先按 -slt 列表估算总体积并检查成员安全性，同时拿到成员列表以统计冲突。
     _job_update(job, stage="正在检查压缩包")
     _total, entries = _archive_size_guard(zpath, job=job, password=pwd_arg, forced_type=forced_type,
                                           size_confirmed=size_confirmed, members=members)
@@ -1811,13 +1815,18 @@ def _do_extract_impl(job, params):
                     progress_base=20 if merged_for_progress else 0,
                     progress_span=80 if merged_for_progress else 100)
     err = _inspect_7z_errors(out)
-    # 加密数据损坏时 7-Zip 会同时打印 Data Error 与 Wrong password?，但真密码错（头不加密）话术完全相同只是零文件解出；故按「本次是否写出好文件」区分：>0 为部分损坏保留好文件，==0 仍弹密码框。
-    # 单顶层目录直接写入容器时，容器里往往有原包和其他文件，不能算作本次产出，须以目标目录快照为基准。
+    # 加密文件数据损坏时 7-Zip 会同时打印 "Data Error" 与 "Wrong password?"：
+    # 头文件已用密码解开、好文件也已解出，属数据坏。但真密码错（头不加密）也会
+    # 打出完全相同的话术，只是**一个文件都解不出**。故用「本次是否写出好文件」
+    # 区分：写出>0 = 部分损坏，保留好文件；写出==0 = 仍按密码错弹框。
+    # 单顶层目录直接写入容器时，容器里往往有原包和其他文件，不能算作本次产出。
     written_now = 0
     if rc and err["data_error"]:
         written_now = (_count_new_files(dest, ({}, set())) if layout["staging"]
                        else _count_new_files(final_dest, target_before))
-    # 必须同时满足「7-Zip 明确点名损坏成员」+「本次确实写出好文件」才算部分损坏；只有 CRC Failed 而无命名行不算，避免把空/坏文件误当好文件静默放过。
+    # 必须同时满足「7-Zip 明确点名了损坏成员」+「本次确实写出了好文件」才算部分损坏。
+    # 只有 "CRC Failed"（如 AES HMAC 失败）没有 "Data Error : 成员" 命名行时不算，
+    # 避免单文件损坏包把 7-Zip 仍创建的空/坏文件误当「好文件」而静默放过。
     partial_corrupt = bool(rc and err["data_error"] and err["failed"]
                            and written_now > 0 and not err["no_space"])
     # 部分损坏已解出好文件：跳过报错分支按部分成功收尾，绝不能落到兜底 raise（否则清理会删掉已解出的好文件）。

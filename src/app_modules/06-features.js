@@ -13,7 +13,7 @@ function consumeAutoStartAfterList(path, result) {
   autoStartPendingPath = null;
   // 仅凭扩展名尝试打开时只预览，消费掉标记，避免重新列目录时误启动。
   if (result.fromSuffix || !result.entries.length || !cfg?.settings?.autoStartFromOpen) return;
-  if (listing === result && $('open-path').value.trim() === wanted) startExtractNow(true);
+  if (listing === result && currentExtractPath() === wanted) startExtractNow(true);
 }
 
 const SETTING_DEFAULTS = {
@@ -111,7 +111,7 @@ async function resumeBackgroundJobs() {
     const active = (jobs || []).filter(j => !j.done);
     if (!active.length) return;
     startMonitor();
-    const openedPath = $('open-path') ? $('open-path').value.trim() : '';
+    const openedPath = currentExtractPath();
     if (!openedPath) showTab('tasks');
     toast('已连接后台任务：' + active.length + ' 个运行中');
   } catch (e) { /* 连接不上时由任务页现有提示处理 */ }

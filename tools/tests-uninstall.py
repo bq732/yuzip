@@ -1,4 +1,15 @@
-"""卸载脚本回归（本机 bash 跑 template/cmd 两脚本）：多点标记、回调回退、清理、is_app_dir、keep/运行态。"""
+"""卸载脚本回归测试（无需 fnOS，直接在本机 bash 跑 template/cmd 下两个脚本）。
+
+    python3 tests-uninstall.py
+
+覆盖：
+- 卸载前脚本把 keep/delete 选择写到所有候选目录（单点丢失修复）
+- 回调在向导变量缺失时能从残留标记读到 delete
+- delete 清理 TRIM_PKGTMP 与 APPDEST 回退密码库、并行设置
+- is_app_dir 对目录名/父目录忽略大小写，且不会误删非应用目录
+- keep/delete 覆盖旧版和各账号设置、密码库及其密钥
+- keep 保留密码库；运行态 socket/PID（含自定义 SOCKET_PATH）一律清理
+"""
 import os
 import shutil
 import subprocess

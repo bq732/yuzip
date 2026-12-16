@@ -369,7 +369,7 @@ pre{
 button.danger{color:var(--danger);border-color:color-mix(in srgb,var(--danger) 30%,var(--line))}
 button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
 
-/* 密码库 */
+/* ---------- 密码库 ---------- */
 .vault-list{margin-top:14px;display:flex;flex-direction:column;gap:7px;max-height:40vh;overflow-y:auto}
 .vault-list:empty{display:none}
 .vault-row{
@@ -538,8 +538,9 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
   }
   .path-row button,.src-row button{flex:1 1 auto}
   .open-actions{gap:8px}
-  /* 只约束直接子级提示，避免影响嵌套的密码提示；备注只作短标识，不必占满整行 */
+  /* 只约束直接子级提示，避免影响嵌套的密码提示。 */
   .open-actions > .hint{flex:1 1 100%}
+  /* 备注只作短标识，不必占满整行。 */
   .vault-add{display:grid;grid-template-columns:minmax(0,1fr) auto}
   #vault-pass{grid-column:1/-1;min-width:0}
   #vault-label{min-width:0}
