@@ -67,6 +67,7 @@ _FRAGMENTS = (
     "codec.py",
     "acl.py",
     "vault.py",
+    "settings.py",
     "runner.py",
     "zipwrite.py",
     "format.py",
@@ -74,6 +75,7 @@ _FRAGMENTS = (
     "jobs.py",
     "splitstream.py",
     "extract.py",
+    "nested.py",
     "archive.py",
     "http_server.py",
 )

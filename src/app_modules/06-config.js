@@ -54,15 +54,15 @@ async function loadConfig() {
 
 function initFromUrl() {
   const p = new URLSearchParams(location.search).get('path');
-  if (p) {
-    // 同样只进 chip，输入框留空，避免把长路径摊在界面上
-    addExtractPicked([p]);
-    showTab('extract');
-    invalidateListing();   
-    $('path-hint').dataset.source = 'file-manager';  
-    syncExtractMode();
-    doList();
-  }
+  if (!p) return;
+  // 只进 chip，输入框留空，避免把长路径摊在界面上
+  addExtractPicked([p]);
+  showTab('extract');
+  invalidateListing();   // 同步已选文件 chip 与入口按钮
+  $('path-hint').dataset.source = 'file-manager';  // 文件管理器来源标记（invalidate 之后）
+  syncExtractMode();
+  if (cfg && cfg.settings && cfg.settings.autoStartFromOpen) setAutoStartPending(p);
+  doList();
 }
 
 

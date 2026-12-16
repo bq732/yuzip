@@ -1,0 +1,935 @@
+"""可选功能回归：设置、密码库自动尝试（UTF-8）、嵌套递归、清理中间包、成功后删原包、内层密码弹窗、默认入口关联配置。
+
+运行方式与 tests-regress.py 一致：
+    YUZIP_7Z=/path/to/7zz python3 tools/tests-features.py
+测试根目录用 YUZIP_FEATURE_TMP 或 YUZIP_TMP 覆盖。
+"""
+import collections
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT_SRC = os.path.join(HERE, os.pardir, "src")
+ROOT_APP = os.path.join(HERE, os.pardir)
+sys.path.insert(0, ROOT_SRC)
+if not os.environ.get("TRIM_API_TOKEN"):
+    os.environ["YUZIP_DEV_NO_ACL"] = "1"
+import server as server  # noqa: E402
+
+server.SEVENZ = os.environ.get("YUZIP_7Z", "/tmp/7zmac/7zz")
+if not os.path.exists(server.SEVENZ):
+    sys.exit("set YUZIP_7Z to a 7-Zip executable")
+
+ROOT = os.environ.get("YUZIP_FEATURE_TMP") or os.environ.get("YUZIP_TMP") or tempfile.mkdtemp(prefix="YuZip-feat-")
+_real = os.path.realpath(ROOT)
+_names = sorted({os.path.basename(_real), os.path.basename(os.path.dirname(_real)) or "tmp"}, key=len, reverse=True)
+_alt = "|".join(re.escape(n) for n in _names)
+server.VOL_RE = re.compile(r"^/(private/)?(" + _alt + r")(/|$)")
+server.VOL_ROOT_RE = re.compile(r"^/(private/)?(" + _alt + r")$")
+
+ok, fail = [], []
+
+
+def job():
+    return {"id": "f%s" % os.urandom(3).hex(), "cancelled": False,
+            "log": collections.deque(maxlen=300), "progress": 0,
+            "proc": None, "procs": []}
+
+
+def check(name, fn):
+    try:
+        r = fn()
+        if r is False:
+            raise AssertionError("布尔断言返回 False")
+        ok.append(name)
+        print("PASS", name, "" if r is None else str(r)[:120])
+    except Exception as exc:
+        fail.append((name, repr(exc)))
+        print("FAIL", name, "->", repr(exc)[:500])
+
+
+def raises(exc_type, fn, needle=None):
+    try:
+        fn()
+    except exc_type as exc:
+        if needle and needle not in str(exc):
+            raise AssertionError("异常文案应含 %r，实际 %r" % (needle, str(exc)))
+        return str(exc)
+    raise AssertionError("应抛 %s，实际未抛" % exc_type.__name__)
+
+
+def fresh_dir(path):
+    shutil.rmtree(path, ignore_errors=True)
+    return path
+
+
+def make_zip(path, entries):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, content in entries:
+            zf.writestr(name, content)
+    return path
+
+
+def list_files(root):
+    out = []
+    for dirpath, _dirs, files in os.walk(root):
+        for name in files:
+            out.append(os.path.relpath(os.path.join(dirpath, name), root).replace("\\", "/"))
+    return sorted(out)
+
+
+def settings(uid=None, **kw):
+    base = {"autoPassword": True, "autoStartFromOpen": True,
+            "recursiveExtract": False, "recursiveDepth": 3, "recursiveLimit": 200,
+            "detectHiddenArchives": False, "cleanupNested": False, "keepHiddenCarriers": False,
+            "deleteOriginal": False}
+    base.update(kw)
+    return server.update_settings(base, uid)
+
+
+def run_extract_with_prompts(params, answers):
+    """在线程里跑 do_extract，按顺序应答内层包密码提示。
+
+    answers 项：("skip",) 或 ("ok", password, encoding)。
+    返回 (job, box, waits)；box 为 {"ok":True,"result":...} 或 {"ok":False,"error":...}。
+    """
+    j = job()
+    box = {}
+    def runner():
+        try:
+            box["result"] = server.do_extract(j, params)
+            box["ok"] = True
+        except BaseException as exc:  # noqa: BLE001
+            box["ok"] = False
+            box["error"] = exc
+    t = threading.Thread(target=runner, daemon=True)
+    t.start()
+    waits = []
+    for ans in answers:
+        deadline = time.time() + 15
+        wait = None
+        while time.time() < deadline:
+            w = j.get("_pwd_wait")
+            if w is not None and all(w is not x for x in waits) and not w["event"].is_set():
+                wait = w
+                break
+            if not t.is_alive():
+                break
+            time.sleep(0.02)
+        assert wait is not None, "等待内层包密码提示超时"
+        waits.append(wait)
+        if ans[0] == "skip":
+            wait["result"] = {"action": "skip"}
+        else:
+            wait["result"] = {"action": "ok", "password": ans[1],
+                              "passwordEncoding": ans[2] if len(ans) > 2 else ""}
+        wait["event"].set()
+    t.join(timeout=25)
+    assert not t.is_alive(), "解压线程未结束"
+    return j, box, waits
+
+
+fresh_dir(ROOT)
+os.makedirs(ROOT + "/src", exist_ok=True)
+with open(ROOT + "/src/hello.txt", "w", encoding="utf-8") as fh:
+    fh.write("hello feature")
+
+# 隔离所有持久化文件到本次测试目录。
+server.SETTINGS_FILE = ROOT + "/var/settings.json"
+server.VAULT_FILE = ROOT + "/var/passwords.json"
+server.VAULT_KEY_FILE = server.VAULT_FILE + ".key"
+server._VAULT_KEY = None
+server._AUTO_PWD_CACHE.clear()
+
+def _default_settings_off():
+    s = server.get_settings()
+    for key in ("autoPassword", "autoStartFromOpen", "recursiveExtract",
+                "detectHiddenArchives", "cleanupNested", "keepHiddenCarriers", "deleteOriginal"):
+        assert s[key] is False, (key, s)
+    assert s["recursiveDepth"] == 3, s
+    assert s["recursiveLimit"] == 200, s
+    return "all optional switches default off"
+check("optional settings default off", _default_settings_off)
+
+
+# ---------- 默认入口配置（只静态注册压缩包，含 exe；无隐写文件关联） ----------
+def _default_entry_config_contract():
+    # 默认入口配置：桌面入口 + 仅压缩包/归档及 exe 的打开方式入口，不含媒体/隐写类型。
+    conf = json.load(open(os.path.join(ROOT_SRC, "ui-config.json"), encoding="utf-8"))
+    urls = conf[".url"]
+    assert set(urls.keys()) == {"com.yu.yuzip.Application", "com.yu.yuzip.Open"}, urls.keys()
+    entry = urls["com.yu.yuzip.Open"]
+    types = entry["fileTypes"]
+    assert isinstance(types, list) and len(types) == len(set(types)), "fileTypes 不应重复"
+    # 压缩包 + exe 默认关联
+    for ext in ("zip", "7z", "rar", "tar", "gz", "exe"):
+        assert ext in types, ext
+    # 不注册任何常见媒体/隐写文件关联
+    for ext in ("mp4", "mkv", "avi", "mov", "jpg", "jpeg", "png", "gif", "webp", "mp3", "wav", "flac"):
+        assert ext not in types, "不应包含媒体/隐写类型: %s" % ext
+    assert entry.get("noDisplay") is True and entry.get("allUsers") is True
+    assert entry.get("gatewayPrefix") == "/app/com-yu-yuzip" and entry.get("gatewaySocket") == "app.sock"
+    return "archive(+exe) entry only, no media/stego types"
+check("default entry config: archives + exe only", _default_entry_config_contract)
+
+
+def _settings_ui_autosave_contract():
+    html = open(os.path.join(ROOT_SRC, "index.html"), encoding="utf-8").read()
+    assert re.findall(r'data-tab="([^"]+)"', html) == ["extract", "create", "tasks", "settings"]
+    assert 'id="panel-vault"' not in html
+    panel = html.split('id="panel-settings"', 1)[1].split('</main>', 1)[0]
+    assert re.findall(r"<h2>([^<]+)</h2>", panel) == ["密码库", "自动解压与密码", "嵌套与清理"]
+    for vault_id in ("vault-pass", "vault-label", "btn-vault-add", "vault-list"):
+        assert panel.count('id="%s"' % vault_id) == 1, vault_id
+    assert 'id="btn-save-settings"' not in html, "设置页不应保留手动保存按钮"
+    assert "识别并解压内层隐写包" in panel
+    assert panel.index('id="set-cleanup-nested"') < panel.index('id="set-keep-carriers"') < panel.index('id="set-delete-original"')
+    assert "修改后自动保存" in html, html[html.find("panel-settings"):html.find("panel-settings")+500]
+    for el_id in ("set-auto-password", "set-auto-start", "set-recursive",
+                  "set-hidden-archives", "set-recursive-depth", "set-recursive-limit",
+                  "set-cleanup-nested", "set-keep-carriers", "set-delete-original"):
+        assert ('id="%s"' % el_id) in html, el_id
+    feat = open(os.path.join(ROOT_SRC, "app_modules", "06-features.js"), encoding="utf-8").read()
+    assert "addEventListener('change', onSettingsChanged)" in feat
+    assert "document.querySelectorAll('#panel-settings .settings-list input, #panel-settings .settings-list select')" in feat
+    assert "btn-save-settings" not in feat
+    return "no save button; change auto-saves all setting controls"
+check("settings UI auto-save on change", _settings_ui_autosave_contract)
+
+
+# ---------- 自动密码（仅 UTF-8） ----------
+def _candidates_utf8_only():
+    server.vault_remember(3100, "密码甲", "a")
+    server.vault_remember(3100, "密码乙", "b")
+    s = settings(autoPassword=True)
+    cands = server.password_candidates(3100, "输入密码", "", s)
+    assert [(c["password"], c["encoding"], c["source"]) for c in cands] == [
+        ("输入密码", "utf-8", "input"), ("密码甲", "utf-8", "vault"), ("密码乙", "utf-8", "vault")
+    ], cands
+    off = settings(autoPassword=False)
+    assert server.password_candidates(3100, "输入密码", "", off) == []
+    assert server.password_candidates(None, "abc", "", s) == [{"password": "abc", "encoding": "utf-8", "source": "input"}]
+    return "UTF-8 input + vault candidate order"
+check("password candidates: input + vault (UTF-8)", _candidates_utf8_only)
+
+
+def _auto_vault_wrong_input():
+    z = ROOT + "/pwd.7z"
+    server.do_archive(job(), {"sources": [ROOT + "/src/hello.txt"], "output": z,
+                              "fmt": "7z", "password": "s3cret-auto"})
+    server.vault_remember(3002, "s3cret-auto", "库内密码")
+    settings(autoPassword=True, recursiveExtract=False)
+    server._AUTO_PWD_CACHE.clear()
+    out = fresh_dir(ROOT + "/out_auto2")
+    r = server.do_extract(job(), {"path": z, "dest": out, "uid": 3002, "password": "wrong-input"})
+    assert r.get("autoPassword", {}).get("used") is True, r
+    assert r["autoPassword"]["source"] == "密码库", r["autoPassword"]
+    assert os.path.exists(r["dest"] + "/hello.txt")
+    return r["autoPassword"]
+check("auto: wrong input falls back to vault", _auto_vault_wrong_input)
+
+
+def _auto_list_header_encrypted():
+    z = ROOT + "/hdr.7z"
+    src = ROOT + "/src"
+    subprocess.run([server.SEVENZ, "a", "-t7z", "-p" + "hdrpass", "-mhe=on", z, src],
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    assert os.path.exists(z)
+    server.vault_remember(3003, "hdrpass", "头加密")
+    settings(autoPassword=True, recursiveExtract=False)
+    server._AUTO_PWD_CACHE.clear()
+    res, label = server.auto_list_with_password(job(), {"path": z, "uid": 3003})
+    assert res.get("autoPassword", {}).get("used") is True, res.keys()
+    assert res.get("count", 0) > 0 and label == "密码库", (label, res.get("count"))
+    return "auto list via vault"
+check("auto: encrypted-header 7z list via vault", _auto_list_header_encrypted)
+
+
+def _auto_disabled_and_isolation():
+    settings(autoPassword=False, recursiveExtract=False)
+    server._AUTO_PWD_CACHE.clear()
+    out = fresh_dir(ROOT + "/out_auto3")
+    raises(server.PasswordRequired, lambda: server.do_extract(
+        job(), {"path": ROOT + "/pwd.7z", "dest": out, "uid": 3002, "password": "wrong-input"}))
+    settings(autoPassword=True, recursiveExtract=False)
+    server._AUTO_PWD_CACHE.clear()
+    raises(server.PasswordRequired, lambda: server.do_extract(
+        job(), {"path": ROOT + "/pwd.7z", "dest": out, "uid": 3999}))
+    return "关闭开关/无库内匹配时仍提示密码"
+check("auto disabled / user isolation", _auto_disabled_and_isolation)
+
+
+def _manual_encoding_still_works():
+    """手动在弹窗选择的密码编码可用。"""
+    pwd = "某不知名网友分享"
+    z = ROOT + "/manual_gbk.zip"
+    server.do_archive(job(), {"sources": [ROOT + "/src/hello.txt"], "output": z,
+                              "fmt": "zip", "password": pwd, "passwordEncoding": "gbk"})
+    settings(autoPassword=False, recursiveExtract=False)
+    server._AUTO_PWD_CACHE.clear()
+    out = fresh_dir(ROOT + "/out_manual_gbk")
+    r = server.do_extract(job(), {"path": z, "dest": out, "uid": 3101,
+                                  "password": pwd, "passwordEncoding": "gbk"})
+    assert os.path.exists(r["dest"] + "/hello.txt"), r
+    assert r.get("passwordEncoding") == "gbk", r.get("passwordEncoding")
+    return "manual GBK password works"
+check("manual password encoding supported", _manual_encoding_still_works)
+
+
+# ---------- 嵌套递归 / 清理 / 删原包 ----------
+def _build_nested_fixture(prefix):
+    d = ROOT + "/" + prefix
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    level3 = make_zip(d + "/level3.zip", [("leaf.txt", b"leaf-data")])
+    level2 = d + "/level2.zip"
+    with zipfile.ZipFile(level2, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("a.txt", b"level2-a")
+        zf.write(level3, "level3.zip")
+    level1 = d + "/level1.zip"
+    with zipfile.ZipFile(level1, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("l1/b.txt", b"level1-b")
+        zf.write(level2, "level2.zip")
+    outer = d + "/outer.zip"
+    with zipfile.ZipFile(outer, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("top.txt", b"top-content")
+        zf.write(level1, "level1.zip")
+    return outer
+
+
+def _nested_recursive_cleanup():
+    outer = _build_nested_fixture("nest1")
+    settings(autoPassword=True, recursiveExtract=True,
+             recursiveDepth=3, cleanupNested=True, deleteOriginal=False)
+    out = fresh_dir(ROOT + "/out_nest1")
+    r = server.do_extract(job(), {"path": outer, "dest": out})
+    files = list_files(out)
+    assert any(f.endswith("top.txt") for f in files), files
+    assert any(f.endswith("l1/b.txt") for f in files), files
+    assert any(f.endswith("level2/a.txt") for f in files), files
+    assert any(f.endswith("level3/leaf.txt") for f in files), files
+    assert not any(f.endswith(".zip") for f in files), files
+    assert r.get("nestedCount") == 3, r.get("nestedCount")
+    assert r.get("nestedCleaned") == 3, r.get("nestedCleaned")
+    assert os.path.exists(outer), "deleteOriginal=false 时不应删除原包"
+    assert "递归解压" in r.get("note", ""), r.get("note")
+    return files
+check("recursive extract 3 levels + cleanup intermediates", _nested_recursive_cleanup)
+
+
+def _nested_delete_original():
+    outer = _build_nested_fixture("nest2")
+    settings(autoPassword=True, recursiveExtract=True,
+             recursiveDepth=3, cleanupNested=True, deleteOriginal=True)
+    out = fresh_dir(ROOT + "/out_nest2")
+    r = server.do_extract(job(), {"path": outer, "dest": out})
+    assert r.get("originalDeleted") is True, r.get("note")
+    assert not os.path.exists(outer), "全部成功后应删除原始压缩包"
+    assert any(f.endswith("leaf.txt") for f in list_files(out))
+    return "original deleted after full success"
+check("delete original only after all layers succeed", _nested_delete_original)
+
+
+def _nested_vault_test():
+    d = ROOT + "/nest_vault"
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    inner = d + "/inner.zip"
+    server.do_archive(job(), {"sources": [ROOT + "/src/hello.txt"], "output": inner,
+                              "fmt": "zip", "password": "inner-vault-pass"})
+    outer = d + "/outer.zip"
+    with zipfile.ZipFile(outer, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("top.txt", b"top")
+        zf.write(inner, "inner.zip")
+    server.vault_remember(3102, "inner-vault-pass", "内层库密码")
+    settings(autoPassword=True, recursiveExtract=True, recursiveDepth=3,
+             cleanupNested=True, deleteOriginal=False)
+    server._AUTO_PWD_CACHE.clear()
+    out = fresh_dir(ROOT + "/out_nest_vault")
+    r = server.do_extract(job(), {"path": outer, "dest": out, "uid": 3102, "password": "outer-none"})
+    files = list_files(out)
+    assert any(f.endswith("hello.txt") for f in files), files
+    assert not any(f.endswith("inner.zip") for f in files), files
+    assert r.get("nestedCount") == 1 and r.get("nestedCleaned") == 1, r.get("note")
+    return "nested vaulted UTF-8 password + cleanup ok"
+check("nested fallback via vault (UTF-8) + cleanup", _nested_vault_test)
+
+
+def _nested_manual_password_prompt():
+    """内层包自动候选全失败 -> 弹窗等待输入：先输错一次再审，错误密码不落盘。"""
+    d = ROOT + "/nest_prompt"
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    inner = d + "/inner_enc.zip"
+    server.do_archive(job(), {"sources": [ROOT + "/src/hello.txt"], "output": inner,
+                              "fmt": "zip", "password": "inner-secret"})
+    outer = d + "/outer.zip"
+    with zipfile.ZipFile(outer, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("top.txt", b"top")
+        zf.write(inner, "inner_enc.zip")
+    settings(autoPassword=False, recursiveExtract=True,
+             recursiveDepth=3, cleanupNested=True, deleteOriginal=False)
+    server._AUTO_PWD_CACHE.clear()
+    out = fresh_dir(ROOT + "/out_nest_prompt")
+    j, box, waits = run_extract_with_prompts(
+        {"path": outer, "dest": out, "uid": 5000},
+        [("ok", "wrong-pwd", ""), ("ok", "inner-secret", "")])
+    assert box["ok"], box
+    assert len(waits) == 2, len(waits)
+    assert waits[0]["promptId"] != waits[1]["promptId"]
+    assert "密码或编码不正确" in waits[1]["message"], waits[1]["message"]
+    r = box["result"]
+    assert r.get("nestedCount") == 1, r.get("nestedCount")
+    files = list_files(out)
+    assert any(f.endswith("hello.txt") for f in files), files
+    assert not any(f.endswith("inner_enc.zip") for f in files), "成功后应清理中间包: %r" % files
+    assert os.path.exists(outer), "deleteOriginal=false 应保留原包"
+    return "manual inner password re-prompt and unlock ok"
+check("nested prompt: wrong then correct manual password", _nested_manual_password_prompt)
+
+
+def _nested_skip_keeps_original():
+    d = ROOT + "/nest_skip"
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    inner = d + "/needpwd.zip"
+    server.do_archive(job(), {"sources": [ROOT + "/src/hello.txt"], "output": inner,
+                              "fmt": "zip", "password": "unknown-secret-pwd"})
+    outer = d + "/outer.zip"
+    with zipfile.ZipFile(outer, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("top.txt", b"top")
+        zf.write(inner, "needpwd.zip")
+        zf.write(make_zip(d + "/other.zip", [("extra.txt", b"x")]), "other.zip")
+    settings(uid=5001, autoPassword=True, recursiveExtract=True, recursiveLimit=1,
+             recursiveDepth=3, cleanupNested=True, deleteOriginal=True)
+    server._AUTO_PWD_CACHE.clear()
+    out = fresh_dir(ROOT + "/out_nest_skip")
+    j, box, waits = run_extract_with_prompts(
+        {"path": outer, "dest": out, "uid": 5001}, [("skip",)])
+    assert box["ok"], box
+    assert len(waits) == 1
+    r = box["result"]
+    files = list_files(out)
+    assert any(f.endswith("needpwd.zip") for f in files), files
+    assert any(f.endswith("top.txt") for f in files), files
+    assert r.get("originalDeleted") is False, r.get("originalDeleted")
+    assert os.path.exists(outer), "内层未解开时必须保留原始压缩包"
+    assert r["nestedSkipped"] == ["needpwd.zip", "other.zip"] and r["nestedLimitReached"], r
+    assert any(f.endswith("other.zip") for f in files) and not r.get("nestedCount"), files
+    assert "跳过内层压缩包" in r.get("note", ""), r.get("note")
+    assert "保留原始压缩包" in r.get("note", ""), r.get("note")
+    return r.get("note")
+check("nested prompt skip keeps intermediate and original archive", _nested_skip_keeps_original)
+
+
+def _nested_skips_docx():
+    d = ROOT + "/nest4"
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    docx = d + "/report.docx"
+    make_zip(docx, [("word/document.xml", b"<w:document/>")])
+    outer = d + "/outer.zip"
+    with zipfile.ZipFile(outer, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("top.txt", b"top")
+        zf.write(docx, "report.docx")
+    settings(autoPassword=True, recursiveExtract=True,
+             recursiveDepth=3, cleanupNested=True, deleteOriginal=False)
+    out = fresh_dir(ROOT + "/out_nest4")
+    r = server.do_extract(job(), {"path": outer, "dest": out})
+    files = list_files(out)
+    assert any(f.endswith("report.docx") for f in files), files
+    assert not any("word/document.xml" in f or "report/" in f for f in files), files
+    assert not r.get("nestedCount"), r.get("nestedCount")
+    return "docx container untouched"
+check("docx-like ZIP containers are not treated as nested archives", _nested_skips_docx)
+
+
+def _nested_depth_limit():
+    outer = _build_nested_fixture("nest5")
+    settings(autoPassword=True, recursiveExtract=True,
+             recursiveDepth=1, cleanupNested=True, deleteOriginal=True)
+    out = fresh_dir(ROOT + "/out_nest5")
+    r = server.do_extract(job(), {"path": outer, "dest": out})
+    files = list_files(out)
+    assert any(f.endswith("l1/b.txt") for f in files), files
+    assert any(f.endswith("level2.zip") for f in files), files
+    assert not any(f.endswith("level2/a.txt") for f in files), files
+    assert any(f.endswith("level1.zip") for f in files), "更深层未处理时应保留中间包: %r" % files
+    assert os.path.exists(outer), "超过层数视为未全部完成，应保留原包"
+    assert r.get("originalDeleted") is False
+    assert r.get("nestedDepthLimited"), r.get("note")
+    return r.get("note")
+check("depth limit stops recursion and keeps archives", _nested_depth_limit)
+
+
+def _nested_package_limit():
+    outer = _build_nested_fixture("nest_limit")
+    for limit in (2, 3):
+        settings(recursiveExtract=True, recursiveLimit=limit, cleanupNested=True, deleteOriginal=True)
+        out = fresh_dir(ROOT + "/out_limit_%d" % limit)
+        result = server.do_extract(job(), {"path": outer, "dest": out})
+        files = list_files(out)
+        assert result["nestedCount"] == limit, result
+        if limit == 2:
+            assert result["nestedLimitReached"] and result["nestedSkipped"] == ["level3.zip"], result
+            assert all(any(f.endswith(name) for f in files)
+                       for name in ("level1.zip", "level2.zip", "level3.zip", "a.txt", "b.txt")), files
+            assert not result["originalDeleted"] and os.path.isfile(outer)
+        else:
+            assert not result.get("nestedLimitReached") and result["nestedCleaned"] == 3, result
+            assert result["originalDeleted"] and not os.path.exists(outer)
+    return "per-task cap shared by all levels; exact limit permits cleanup"
+check("nested package limit and exact boundary", _nested_package_limit)
+
+
+def _recursive_off():
+    outer = _build_nested_fixture("nest6")
+    settings(autoPassword=True, recursiveExtract=False,
+             recursiveDepth=3, cleanupNested=True, deleteOriginal=False)
+    out = fresh_dir(ROOT + "/out_nest6")
+    r = server.do_extract(job(), {"path": outer, "dest": out})
+    files = list_files(out)
+    assert any(f.endswith("level1.zip") for f in files), files
+    assert not any(f.endswith("l1/b.txt") for f in files), files
+    assert not r.get("nestedCount")
+    return "recursion off keeps inner zip"
+check("recursiveExtract=false leaves nested archives untouched", _recursive_off)
+
+
+# ---------- API ----------
+class _FakeRFile:
+    def __init__(self, raw):
+        self.b = raw
+    def read(self, n):
+        return self.b[:n]
+
+
+class _FakeWFile:
+    def __init__(self):
+        self.buf = b""
+    def write(self, b):
+        self.buf += b
+
+
+class _FakeHandler:
+    def __init__(self, path, data=None, uid="5000"):
+        self.path = path
+        self._data = data
+        body = b"" if data is None else json.dumps(data).encode("utf-8")
+        self.headers = {"Content-Length": str(len(body))}
+        self.rfile = _FakeRFile(body)
+        self.wfile = _FakeWFile()
+        self._uid_val = uid
+        self.code = None
+    def _path(self):
+        return self.path
+    def _uid(self):
+        return self._uid_val
+    def send_response(self, code):
+        self.code = code
+    def send_header(self, *a):
+        pass
+    def end_headers(self):
+        pass
+    def log_message(self, *a):
+        pass
+    def response_json(self):
+        return json.loads(self.wfile.buf.decode("utf-8"))
+
+
+def _api_settings():
+    h = _FakeHandler("/api/config", uid=None)
+    h._uid_val = "5000"
+    server.Handler.do_GET(h)
+    body = h.response_json()
+    assert body["ok"] and "autoPassword" in body["settings"], body.keys()
+    h2 = _FakeHandler("/api/settings", {"autoPassword": False, "recursiveDepth": 4})
+    server.Handler.do_POST(h2)
+    b2 = h2.response_json()
+    assert b2["ok"] and b2["settings"]["autoPassword"] is False, b2
+    assert b2["settings"]["recursiveDepth"] == 4, b2
+    assert server.get_settings(5000)["recursiveDepth"] == 4
+    assert server.get_settings(5002)["recursiveDepth"] == 3
+    server.update_settings({"deleteOriginal": True}, uid=5000)
+    assert server.get_settings(5000)["deleteOriginal"]
+    assert not server.get_settings(5002)["deleteOriginal"]
+    h3 = _FakeHandler("/api/settings", {"recursiveDepth": 99})
+    server.Handler.do_POST(h3)
+    assert h3.code == 400, (h3.code, h3.wfile.buf)
+    server.update_settings({"autoPassword": True, "recursiveDepth": 3})
+    return "config/settings API ok"
+check("API /api/config + /api/settings", _api_settings)
+
+
+def _api_hidden_archives():
+    for key in ("detectHiddenArchives", "keepHiddenCarriers"):
+        h = _FakeHandler("/api/settings", {key: True})
+        server.Handler.do_POST(h)
+        assert h.code == 200 and h.response_json()["settings"][key]
+        assert server.get_settings(5000)[key]
+        assert not server.get_settings(5002)[key]
+        h = _FakeHandler("/api/settings", {key: "false"})
+        server.Handler.do_POST(h)
+        assert h.code == 400 and server.get_settings(5000)[key]
+        server.update_settings({key: False}, uid=5000)
+check("API hidden detection boolean and user isolation", _api_hidden_archives)
+
+
+def _api_recursive_limit():
+    for value in (1, 10000, 345):
+        h = _FakeHandler("/api/settings", {"recursiveLimit": value})
+        server.Handler.do_POST(h)
+        assert h.code == 200 and h.response_json()["settings"]["recursiveLimit"] == value
+        assert server.get_settings(5000)["recursiveLimit"] == value
+        assert server.get_settings(5002)["recursiveLimit"] == 200
+    for value in (0, -1, 10001, 1.5, True, "300", None):
+        h = _FakeHandler("/api/settings", {"recursiveLimit": value})
+        server.Handler.do_POST(h)
+        assert h.code == 400, (value, h.code)
+        assert server.get_settings(5000)["recursiveLimit"] == 345
+    return "validated integer range and user isolation"
+check("API nested package limit", _api_recursive_limit)
+
+
+def _api_list_auto():
+    server.update_settings({"autoPassword": True})
+    server._AUTO_PWD_CACHE.clear()
+    h = _FakeHandler("/api/list", {"path": ROOT + "/hdr.7z", "uid": 3003}, uid="3003")
+    server.Handler.do_POST(h)
+    body = h.response_json()
+    assert body.get("ok") and body.get("autoPassword"), body.keys()
+    assert body["autoPassword"]["used"] is True
+    return body["autoPassword"]
+check("API /api/list auto password via vault", _api_list_auto)
+
+
+def _api_job_password():
+    """校验 /api/job-password 的 promptId/uid/action 处理。"""
+    jid = server.new_job("extract", "test", 6000, {})
+    w = {"event": threading.Event(), "promptId": "p1", "name": "x.zip", "message": "m", "result": None}
+    with server.JOBS_LOCK:
+        server.JOBS[jid]["_pwd_wait"] = w
+
+    def post(data, uid="6000"):
+        h = _FakeHandler("/api/job-password", data, uid=uid)
+        server.Handler.do_POST(h)
+        return h
+
+    assert post({"id": jid, "promptId": "p1", "password": "x"}, uid="7000").code == 400
+    assert post({"id": jid, "promptId": "bad", "password": "x"}).code == 400
+    h = post({"id": jid, "promptId": "p1", "password": "secret", "passwordEncoding": "gbk"})
+    assert h.code == 200, h.code
+    assert w["event"].is_set() and w["result"] == {"action": "ok", "password": "secret",
+                                                   "passwordEncoding": "gbk"}, w
+    with server.JOBS_LOCK:
+        server.JOBS.pop(jid, None)
+    return "job-password endpoint ok"
+check("API /api/job-password validation & result", _api_job_password)
+
+def _make_sfx(name, header=False, padding=1024):
+    # 只拼接前缀，测试和服务端都不执行 EXE。
+    d = Path(ROOT, name)
+    d.mkdir(exist_ok=True)
+    (d / "folder").mkdir(exist_ok=True)
+    (d / "folder" / "text.txt").write_bytes(b"encrypted data")
+    subprocess.run([server.SEVENZ, "a", "-t7z", "-psfx-secret",
+                    "-mhe=" + ("on" if header else "off"), "data.7z", "folder"],
+                   cwd=d, check=True, stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    stub = b"MZ" + server.SEVENZ_SIGNATURE + bytes(40)  # 壳代码里的假签名
+    exe = d / "archive.exe"
+    exe.write_bytes(stub.ljust(padding, b"\0") + (d / "data.7z").read_bytes())
+    return str(exe)
+
+
+def _sfx_format():
+    settings(autoPassword=False)
+    exe = _make_sfx("long-stub", padding=9 * 1024 * 1024 - 3)
+    for ext in ("exe", "7Z", "zip", "tar.gz", "bin"):
+        path = os.path.splitext(exe)[0] + "." + ext
+        if path != exe:
+            os.link(exe, path)
+        probe = server.probe_archive(path)
+        assert probe["format"] == "7z" and not probe["zip"] and not probe.get("fromSuffix"), probe
+        listing = server.do_list(job(), {"path": path})
+        assert not listing["fromSuffix"] and not listing["notice"]
+        assert "folder/text.txt" in [e["Path"] for e in listing["entries"]]
+    fake = Path(ROOT, "ordinary.exe")
+    fake.write_bytes(b"MZ" + server.SEVENZ_SIGNATURE + bytes(128))
+    raises(ValueError, lambda: server.probe_archive(str(fake)), "无法识别")
+    result = server.do_extract(job(), {"path": exe, "password": "sfx-secret",
+                                       "dest": ROOT + "/sfx-long-out"})
+    assert Path(result["dest"], "text.txt").read_bytes() == b"encrypted data"
+check("7z SFX: long stub, boundary, misleading extensions and false signature", _sfx_format)
+
+
+def _sfx_password(header, fallback=False):
+    settings(autoPassword=True)
+    name = "sfx-" + ("fallback" if fallback else "header" if header else "data")
+    path = _make_sfx(name, header)
+    if fallback:
+        os.rename(path, path + ".7z")
+        path += ".7z"
+    uid = 6200 + int(header) + 2 * int(fallback)
+    dest = ROOT + "/out-" + name
+    os.makedirs(dest)
+    Path(dest, "keep.txt").write_bytes(b"existing")
+    params = {"path": path, "dest": dest, "uid": uid}
+    server.vault_remember(uid, "bad-first")
+    h = _FakeHandler("/api/list", {"path": path}, uid=str(uid))
+    server.Handler.do_POST(h)
+    assert h.code == 401 and h.response_json().get("needPassword"), h.response_json()
+    assert server.auto_password_cache_get(uid, path) is None
+    assert server.precheck_batch([path], "wrong", uid=uid)["wrongPassword"] == [path]
+    jid = server.new_job("extract", name, uid, params)
+    server.worker(jid, server.do_extract, dict(params, password="wrong"))
+    view = server.job_view(jid, uid)
+    assert view["needPassword"] and not view["ok"], view
+    assert list_files(dest) == ["keep.txt"] and server.auto_password_cache_get(uid, path) is None
+    server.vault_remember(uid, "sfx-secret")
+    listed, label = server.auto_list_with_password(job(), params)
+    assert label == "密码库" and listed["fromSuffix"] == fallback
+    assert "sfx-secret" not in str(listed)
+    assert server.auto_password_cache_get(uid, path)["password"] == "sfx-secret"
+    server._AUTO_PWD_CACHE.clear()
+    result = server.do_extract(job(), params)
+    assert result["autoPassword"]["used"] and not result.get("partial"), result
+    assert Path(dest, "folder/text.txt").read_bytes() == b"encrypted data"
+    assert Path(dest, "keep.txt").read_bytes() == b"existing"
+
+
+def _sfx_fallback():
+    # 模拟魔数探测未命中，列目录、验密、实际解压仍调用真实 7-Zip。
+    with patch.object(server, "_has_prefixed_7z", return_value=False):
+        _sfx_password(False, fallback=True)
+
+
+check("7z SFX: encrypted data, API prompt, worker retry and vault", lambda: _sfx_password(False))
+check("7z SFX: encrypted headers and vault", lambda: _sfx_password(True))
+check("7z suffix fallback: encrypted data and vault", _sfx_fallback)
+
+
+def _parallel_layout():
+    # 两个任务在任一输出目录创建之前同时选中相同顶层名。
+    jobs = [job(), job()]
+    try:
+        layouts = [server._smart_layout("same.7z", {"autoRename": True}, ROOT,
+                                        [{"Path": "shared/file.txt"}], j) for j in jobs]
+        assert layouts[0]["final"] != layouts[1]["final"] and layouts[1]["staging"]
+    finally:
+        for j in jobs:
+            server._release_claim(j.pop("_claim", None))
+check("parallel jobs claim the first output name before mkdir", _parallel_layout)
+
+
+def _selected_nested_password(outer_fmt, inner_fmt, use_vault=True):
+    # 用真实归档验证外层只选择某个文件，内层必须独立验密，不能继承外层成员过滤器。
+    uid = 7200 + {"zip": 1, "7z": 2, "exe": 3}[inner_fmt] + (0 if use_vault else 10)
+    d = Path(ROOT, "pick-" + str(uid))
+    (d / "folder").mkdir(parents=True)
+    (d / "plain.txt").write_bytes(b"unselected")
+    (d / "leaf.txt").write_bytes(b"selected")
+    inner = "folder/chosen." + inner_fmt
+    fmt = "7z" if inner_fmt == "exe" else inner_fmt
+    subprocess.run([server.SEVENZ, "a", "-t" + fmt, "-pinner-key", "inner." + fmt, "leaf.txt"],
+                   cwd=d, check=True, stdout=subprocess.DEVNULL)
+    data = (d / ("inner." + fmt)).read_bytes()
+    (d / inner).write_bytes((b"MZ" + bytes(1024) if inner_fmt == "exe" else b"") + data)
+    make_zip(d / "folder/ignore.zip", [("ignored.txt", b"not selected")])
+    outer = d / ("outer." + outer_fmt)
+    subprocess.run([server.SEVENZ, "a", "-t" + outer_fmt, "-pouter-key", outer.name, "folder", "plain.txt"],
+                   cwd=d, check=True, stdout=subprocess.DEVNULL)
+    settings(uid, recursiveExtract=True, autoPassword=True, cleanupNested=True, deleteOriginal=True)
+    for password in ["wrong-first", "outer-key"] + (["inner-key"] if use_vault else []):
+        server.vault_remember(uid, password)
+    params = {"uid": uid, "path": str(outer), "dest": str(d / "out"), "members": [inner]}
+    server.auto_list_with_password(job(), params)
+    with patch.object(server, "_prompt_nested_password",
+                      return_value={"action": "ok", "password": "inner-key"}) as prompt:
+        result = server.do_extract(job(), params)
+    assert prompt.call_count == (0 if use_vault else 1), (prompt.call_count, result.get("note"))
+    assert result["autoPassword"]["used"], result.get("note")
+    assert result.get("nestedCount") == 1 and result["nestedCleaned"] == 1, result.get("note")
+    assert outer.is_file() and not result["originalDeleted"], result.get("note")
+    files = list_files(d / "out")
+    assert len(files) == 1 and files[0].endswith("leaf.txt"), files
+    assert (d / "out" / files[0]).read_bytes() == b"selected"
+    return "only selected archive extracted, outer retained"
+
+
+check("selected encrypted ZIP in encrypted 7z", lambda: _selected_nested_password("7z", "zip"))
+check("selected encrypted 7z in encrypted ZIP", lambda: _selected_nested_password("zip", "7z"))
+check("selected 7z SFX in encrypted ZIP", lambda: _selected_nested_password("zip", "exe"))
+check("selected nested archive prompts on vault miss", lambda: _selected_nested_password("7z", "7z", False))
+
+
+def _selected_literal_nested():
+    d = Path(ROOT, "literal")
+    inner = make_zip(d / "inner.zip", [("leaf.txt", b"only one")]).read_bytes()
+    outer = make_zip(d / "outer.zip", [("a?.zip", inner), ("ab.zip", inner), ("plain.exe", b"MZ" + bytes(1024))])
+    settings(recursiveExtract=True, cleanupNested=True, deleteOriginal=True)
+    r = server.do_extract(job(), {"path": str(outer), "dest": str(d / "out"),
+                                  "members": ["a?.zip", "plain.exe"]})
+    assert r.get("nestedCount") == 1 and not r.get("nestedFailed"), r.get("note")
+    assert list_files(r["dest"]) == ["a?/leaf.txt", "plain.exe"], list_files(r["dest"])
+    assert outer.is_file() and not r["originalDeleted"]
+check("selected literal wildcard does not expand other archives; plain EXE untouched", _selected_literal_nested)
+
+
+def _hidden_filter():
+    d = Path(ROOT, "hidden_filter")
+    data = make_zip(d / "source.zip", [("data.txt", b"payload")]).read_bytes()
+    carriers = {"photo.JPG": data, "audio.mp3": b"ID3" + bytes(128) + data, "noext": data,
+                "clip.mp4": b"\0\0\0\x18ftypisom" + bytes(80) + data}
+    other = {"normal.png": b"\x89PNG\r\n\x1a\n" + bytes(128), "music.wav": b"RIFF" + bytes(64)}
+    for ext in ("docx", "xlsx", "pptx", "apk", "jar", "epub", "z01", "002", "part2.rar"):
+        other["ignore." + ext] = data
+    paths = []
+    for name, content in {**carriers, **other}.items():
+        (d / name).write_bytes(content)
+        paths.append(str(d / name))
+    with patch.object(server, "detect_format", wraps=server.detect_format) as detect:
+        assert not server._nested_archive_candidates(paths, {}, job())
+        detect.assert_not_called()
+    opts = settings(recursiveExtract=True, detectHiddenArchives=True, cleanupNested=True, keepHiddenCarriers=True)
+    expected = sorted(str(d / k) for k in carriers)
+    assert server._nested_archive_candidates(paths, opts, job()) == expected
+    raises(RuntimeError, lambda: server._nested_archive_candidates(paths, opts, {"cancelled": True}), "取消")
+    outer = make_zip(d / "outer.zip", list({**carriers, **other}.items()))
+    result = server.do_extract(job(), {"path": str(outer), "dest": str(d / "out")})
+    out = Path(result["dest"])
+    assert result.get("nestedCount") == result.get("nestedHidden") == len(carriers), result.get("note")
+    assert not result.get("nestedCleaned") and not result.get("nestedFailed"), result.get("note")
+    assert len(list(out.rglob("data.txt"))) == len(carriers), list_files(out)
+    assert all((out / name).read_bytes() == data for name, data in {**carriers, **other}.items())
+check("disguised ZIP carriers retained, ordinary files and containers excluded", _hidden_filter)
+
+
+def _hidden_encrypted_layers():
+    d = Path(ROOT, "hidden_layers")
+    d.mkdir()
+    (d / "leaf.txt").write_bytes(b"the leaf")
+    subprocess.run([server.SEVENZ, "a", "-t7z", "-pleaf-key", "-mhe=on", "leaf.7z", "leaf.txt"],
+                   cwd=d, check=True, stdout=subprocess.DEVNULL)
+    image = b"\x89PNG\r\n\x1a\n" + bytes(300) + (d / "leaf.7z").read_bytes()
+    (d / "picture.png").write_bytes(image)
+    subprocess.run([server.SEVENZ, "a", "-tzip", "-pmiddle-key", "middle.zip", "picture.png"],
+                   cwd=d, check=True, stdout=subprocess.DEVNULL)
+    video = b"\0\0\0\x18ftypisom" + bytes(128) + (d / "middle.zip").read_bytes()
+    outer = make_zip(d / "outer.zip", [("movie.mp4", video), ("other.jpg", image)])
+    uid = 7600
+    for secret in ("wrong-first", "middle-key", "leaf-key"):
+        server.vault_remember(uid, secret)
+    params = {"path": str(outer), "uid": uid, "members": ["movie.mp4"]}
+    for mode, recursive, hidden in (("off", True, False), ("disabled", False, True), ("on", True, True)):
+        settings(uid, recursiveExtract=recursive, detectHiddenArchives=hidden, autoPassword=True,
+                 cleanupNested=True, keepHiddenCarriers=True, deleteOriginal=True)
+        with patch.object(server, "_prompt_nested_password", return_value={"action": "skip"}) as prompt:
+            r = server.do_extract(job(), dict(params, dest=str(d / mode)))
+        prompt.assert_not_called()
+        out = Path(r["dest"])
+        assert outer.is_file() and not r["originalDeleted"] and not (out / "other.jpg").exists()
+        assert (out / "movie.mp4").read_bytes() == video
+        if mode != "on":
+            assert list_files(out) == ["movie.mp4"], list_files(out)
+            continue
+        assert r.get("nestedCount") == r.get("nestedHidden") == 2, r.get("note")
+        assert (out / "movie/picture.png").read_bytes() == image
+        assert (out / "movie/picture/leaf.txt").read_bytes() == b"the leaf"
+        assert not r.get("nestedCleaned")
+check("selected MP4 ZIP to PNG 7z with different vault passwords, both switches required",
+      _hidden_encrypted_layers)
+
+
+def _hidden_limits():
+    d = Path(ROOT, "hidden_limits")
+    data = make_zip(d / "leaf.zip", [("leaf.txt", b"data")]).read_bytes()
+    middle = make_zip(d / "mid.zip", [("leaf.jpg", data)]).read_bytes()
+    outer = make_zip(d / "outer.zip", [("mid.zip", middle)])
+    for mode, depth, limit in (("depth", 1, 2), ("count", 2, 1), ("ok", 2, 2)):
+        settings(recursiveExtract=True, detectHiddenArchives=True, recursiveDepth=depth, recursiveLimit=limit,
+                 cleanupNested=True, keepHiddenCarriers=True, deleteOriginal=True)
+        r = server.do_extract(job(), {"path": str(outer), "dest": str(d / mode)})
+        out = Path(r["dest"])
+        assert (out / "mid/leaf.jpg").read_bytes() == data
+        if mode == "ok":
+            assert r["nestedCleaned"] == r["nestedHidden"] == 1 and r["nestedCount"] == 2
+            assert not (out / "mid.zip").exists() and not outer.exists()
+            assert (out / "mid/leaf/leaf.txt").is_file()
+        else:
+            assert r["nestedDepthLimited" if mode == "depth" else "nestedLimitReached"], r.get("note")
+            assert (out / "mid.zip").exists() and outer.exists() and not r.get("nestedCleaned")
+            assert not (out / "mid/leaf/leaf.txt").exists()
+check("hidden and regular archives share depth, count and cleanup rules", _hidden_limits)
+
+
+def _hidden_cleanup_options():
+    d = Path(ROOT, "hidden_cleanup")
+    leaf = make_zip(d / "leaf.zip", [("result.txt", b"ok")]).read_bytes()
+    mid = make_zip(d / "mid.zip", [("photo.jpg", leaf)]).read_bytes()
+    outer = make_zip(d / "outer.zip", [("movie.mp4", mid), ("ignored", b"not selected")])
+    for name, cleanup, keep in (("off", False, False), ("clean", True, False), ("keep", True, True)):
+        settings(recursiveExtract=True, detectHiddenArchives=True, cleanupNested=cleanup,
+                 keepHiddenCarriers=keep, deleteOriginal=True)
+        r = server.do_extract(job(), {"path": str(outer), "members": ["movie.mp4"], "dest": str(d / name)})
+        out = Path(r["dest"])
+        assert outer.exists() and not r["originalDeleted"] and r["nestedHidden"] == 2
+        assert (out / "movie/photo/result.txt").read_bytes() == b"ok"
+        for path in (out / "movie.mp4", out / "movie/photo.jpg"):
+            assert path.exists() == (not cleanup or keep), (name, path)
+        assert r.get("nestedCleaned", 0) == (2 if cleanup and not keep else 0)
+check("successful hidden layers follow cleanup unless keep carriers is enabled", _hidden_cleanup_options)
+
+
+def _hidden_password_skip():
+    d = Path(ROOT, "hidden_skip")
+    d.mkdir()
+    (d / "leaf").write_bytes(b"data")
+    subprocess.run([server.SEVENZ, "a", "-t7z", "-pnot-in-vault", "data.7z", "leaf"],
+                   cwd=d, check=True, stdout=subprocess.DEVNULL)
+    data = (d / "data.7z").read_bytes()
+    outer = make_zip(d / "outer.zip", [("music.mp3", data)])
+    uid = 7601
+    server.vault_remember(uid, "wrong")
+    settings(uid, recursiveExtract=True, detectHiddenArchives=True, cleanupNested=True, deleteOriginal=True)
+    _, box, waits = run_extract_with_prompts({"path": str(outer), "uid": uid, "dest": str(d / "out")},
+                                             [("skip",)])
+    assert box["ok"] and len(waits) == 1 and waits[0]["name"] == "music.mp3", box
+    result = box["result"]
+    assert outer.exists() and result["nestedSkipped"] == ["music.mp3"] and not result["originalDeleted"]
+    assert (Path(result["dest"]) / "music.mp3").read_bytes() == data
+check("hidden archive vault miss prompts, skipping keeps both files", _hidden_password_skip)
+
+
+def _delete_requires_full_extract():
+    settings(deleteOriginal=True)
+    arc = make_zip(ROOT + "/retain.zip", [("a.txt", "one"), ("b.txt", "two")])
+    params = {"path": arc, "dest": ROOT + "/out-retain"}
+    first = server.do_extract(job(), dict(params, members=["a.txt"]))
+    assert not first["originalDeleted"] and os.path.exists(arc)
+    second = server.do_extract(job(), params)
+    assert second.get("skipped") == 1 and not second["originalDeleted"] and os.path.exists(arc)
+    original = server._original_identity(arc)
+    replacement = make_zip(ROOT + "/new.zip", [("new.txt", "new")])
+    os.replace(replacement, arc)
+    result = {"files": 2}
+    server._apply_post_extract_options(job(), params, result, [], server.get_settings(), original)
+    assert not result["originalDeleted"] and os.path.exists(arc)
+check("keep original after selection or partial skip", _delete_requires_full_extract)
+
+server._AUTO_PWD_CACHE.clear()
+print("\n%d pass, %d fail" % (len(ok), len(fail)))
+if fail:
+    for name, err in fail:
+        print(" -", name, err)
+    sys.exit(1)

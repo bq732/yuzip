@@ -133,12 +133,41 @@ def sevenz_type_for(fmt):
         "chm": "chm", "hfs": "hfs", "dmg": "dmg",
     }.get(fmt, "")
 
+SEVENZ_SIGNATURE = b"7z\xbc\xaf\x27\x1c"
+SEVENZ_PREFIX_LIMIT = 16 * 1024 * 1024
+
+def _has_prefixed_7z(path):
+    """分块查找自解压头后的 7z。校验 Start Header CRC，跳过外壳代码里的签名常量。"""
+    try:
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            remaining = min(size, SEVENZ_PREFIX_LIMIT + 32)
+            tail = b""
+            while remaining:
+                chunk = f.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                data = tail + chunk
+                start = data.find(SEVENZ_SIGNATURE)
+                while 0 <= start <= len(data) - 32:
+                    crc, offset, length = struct.unpack_from("<IQQ", data, start + 8)
+                    end = f.tell() - len(data) + start + 32
+                    if (data[start + 6] == 0 and end + offset + length <= size
+                            and crc == zlib.crc32(data[start + 12:start + 32])):
+                        return True
+                    start = data.find(SEVENZ_SIGNATURE, start + 1)
+                tail = data[-31:]
+    except OSError:
+        pass
+    return False
+
 def _detect_format_uncached(path):
     """真正执行魔数嗅探（无缓存）：先做 O(1) 头部判断，带前缀的自解压/伪装包才落到读尾部或扫描前缀，避免每个文件都付这份代价。"""
     head = _head_bytes(path, 512)
     if not head:
         return ""
-    if head.startswith(b"7z\xbc\xaf\x27\x1c"):
+    if head.startswith(SEVENZ_SIGNATURE):
         return "7z"
     # 开头就是 RAR 标志的普通包，头部即可区分 4.x / 5.x。
     if head.startswith((b"Rar!\x1a\x07\x01\x00", b"Rar!\x1a\x07\x00")):
@@ -158,15 +187,9 @@ def _detect_format_uncached(path):
         return "zstd"
     if head.startswith(b"MSCF"):
         return "cab"
-    # 头部魔数认不出：可能是带长前缀的自解压 ZIP / EXE 外壳 RAR——ZIP 即使前面拼了很长前缀仍是 ZIP（见 zip_prefix_offset）。
+    # 头部魔数认不出：先认 ZIP 与光盘镜像，再扫描 EXE 外壳后的 7z/RAR，避免命中镜像里的文件；ZIP 前面拼多长的前缀仍是 ZIP（见 zip_prefix_offset）。
     if zip_prefix_offset(path) >= 0:
         return "zip"
-    rar_offset = rar_prefix_offset(path)
-    if rar_offset >= 0:
-        with open(path, "rb") as f:
-            f.seek(rar_offset)
-            sig = f.read(8)
-        return "rar5" if sig.startswith(b"Rar!\x1a\x07\x01") else "rar"
     try:
         with open(path, "rb") as f:
             f.seek(32769)
@@ -174,33 +197,33 @@ def _detect_format_uncached(path):
                 return "iso"
     except Exception:
         pass
+    if _has_prefixed_7z(path):
+        return "7z"
+    rar_offset = rar_prefix_offset(path)
+    if rar_offset >= 0:
+        with open(path, "rb") as f:
+            f.seek(rar_offset)
+            sig = f.read(8)
+        return "rar5" if sig.startswith(b"Rar!\x1a\x07\x01") else "rar"
     return ""
 
 def is_zip(path):
     """当文件根据魔数或已知的容器后缀判定为 ZIP 时为 True。"""
-    if os.path.splitext(path)[1].lower() in (
-        ".zip", ".jar", ".apk", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".epub", ".whl"
-    ):
-        return True
-    return detect_format(path) == "zip"
+    return detect_with_fallback(path)[0] == "zip"
 
 TAR_SUFFIXES = (".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz")
 TAR_STREAMS = {"gz": "gzip", "bz2": "bzip2", "xz": "xz", "zst": "zstd", "zstd": "zstd"}
 
 def tar_wrapper(path):
     """path 是 tar.gz 等单流文件时返回内层压缩器名：需展开两层才能列出/解压。"""
-    # 魔数优先：无后缀或后缀误导的文件仍可能是 tar.gz。
-    magic = is_gzip_tar(path)
-    if magic == "tar":
-        head = _head_bytes(path, 2)
-        if head[:2] == b"\x1f\x8b":
-            return "gzip"
-        if head[:3] == b"BZh":
-            return "bzip2"
-        if head[:6] == b"\xfd7zXZ\x00":
-            return "xz"
+    fmt = detect_format(path)
+    if fmt in ("tar.gz", "tar.bz2", "tar.xz"):
+        return sevenz_type_for(fmt)
     lower = path.lower()
-    if not lower.endswith(TAR_SUFFIXES):
+    # zstd 的内层 tar 仍需靠后缀判断；其他已确认类型不受误导后缀影响。
+    if fmt == "zstd":
+        return "zstd" if lower.endswith((".tar.zst", ".tzst")) else None
+    if fmt or not lower.endswith(TAR_SUFFIXES):
         return None
     if lower.endswith((".tgz",)):
         return "gzip"

@@ -1,0 +1,126 @@
+// —— 职责：可选功能设置、自动开始解压提示、后台任务回连 ——
+let autoStartPendingPath = null;
+
+function setAutoStartPending(path) {
+  autoStartPendingPath = String(path || '').trim() || null;
+}
+function clearAutoStartPending() {
+  autoStartPendingPath = null;
+}
+function consumeAutoStartAfterList(path, result) {
+  const wanted = autoStartPendingPath;
+  if (!wanted || wanted !== String(path || '').trim()) return;
+  autoStartPendingPath = null;
+  // 仅凭扩展名尝试打开时只预览，消费掉标记，避免重新列目录时误启动。
+  if (result.fromSuffix || !result.entries.length || !cfg?.settings?.autoStartFromOpen) return;
+  if (listing === result && $('open-path').value.trim() === wanted) startExtractNow(true);
+}
+
+const SETTING_DEFAULTS = {
+  autoPassword: false,
+  autoStartFromOpen: false,
+  recursiveExtract: false,
+  detectHiddenArchives: false,
+  recursiveDepth: 3,
+  recursiveLimit: 200,
+  cleanupNested: false,
+  keepHiddenCarriers: false,
+  deleteOriginal: false,
+};
+function currentSettings() {
+  return Object.assign({}, SETTING_DEFAULTS, (cfg && cfg.settings) || {});
+}
+function syncFeatureOptionState() {
+  const recursive = $('set-recursive') && $('set-recursive').checked;
+  for (const id of ['set-hidden-archives', 'set-recursive-depth', 'set-recursive-limit', 'set-cleanup-nested']) {
+    const el = $(id);
+    if (el) setMuted(el, !recursive, recursive ? '' : '开启「自动递归解压内层压缩包」后可调');
+  }
+  const showCarriers = recursive && $('set-hidden-archives').checked;
+  $('hidden-carrier-options').hidden = !showCarriers;
+  const cleanup = $('set-cleanup-nested').checked;
+  setMuted($('set-keep-carriers'), !showCarriers || !cleanup, cleanup ? '' : '开启「成功后清理中间压缩包」后可调');
+}
+function renderSettingsForm() {
+  const s = currentSettings();
+  const setChecked = (id, value) => { const el = $(id); if (el) el.checked = !!value; };
+  setChecked('set-auto-password', s.autoPassword);
+  setChecked('set-auto-start', s.autoStartFromOpen);
+  setChecked('set-recursive', s.recursiveExtract);
+  setChecked('set-hidden-archives', s.detectHiddenArchives);
+  setChecked('set-cleanup-nested', s.cleanupNested);
+  setChecked('set-keep-carriers', s.keepHiddenCarriers);
+  setChecked('set-delete-original', s.deleteOriginal);
+  const limit = $('set-recursive-limit');
+  if (limit) limit.value = limit.defaultValue = s.recursiveLimit;
+  const depth = $('set-recursive-depth');
+  if (depth) {
+    const val = String(Math.max(1, Math.min(8, Number(s.recursiveDepth) || 3)));
+    if ([...depth.options].some(o => o.value === val)) depth.value = val;
+  }
+  syncFeatureOptionState();
+}
+function collectSettingsPatch() {
+  return {
+    autoPassword: !!($('set-auto-password') && $('set-auto-password').checked),
+    autoStartFromOpen: !!($('set-auto-start') && $('set-auto-start').checked),
+    recursiveExtract: !!($('set-recursive') && $('set-recursive').checked),
+    detectHiddenArchives: $('set-hidden-archives').checked,
+    recursiveDepth: Number($('set-recursive-depth') && $('set-recursive-depth').value) || 3,
+    recursiveLimit: $('set-recursive-limit').valueAsNumber,
+    cleanupNested: !!($('set-cleanup-nested') && $('set-cleanup-nested').checked),
+    keepHiddenCarriers: $('set-keep-carriers').checked,
+    deleteOriginal: !!($('set-delete-original') && $('set-delete-original').checked),
+  };
+}
+// 串行保存，避免连续快速修改时请求乱序覆盖最终状态。
+let settingsSaveChain = Promise.resolve();
+let latestSettingsPatch;
+async function saveFeatureSettings(patch) {
+  try {
+    const r = await api('/api/settings', 'POST', patch);
+    cfg = cfg || {};
+    if (r && r.settings) cfg.settings = r.settings;
+    else cfg.settings = patch;
+  } catch (e) {
+    if (latestSettingsPatch === patch) {
+      renderSettingsForm();
+      toast('保存设置失败: ' + e.message);
+    }
+  }
+}
+function onSettingsChanged() {
+  syncFeatureOptionState();
+  const limit = $('set-recursive-limit');
+  if (!limit.validity.valid) {
+    limit.value = limit.defaultValue;
+    toast('内层压缩包数量需为 ' + limit.min + ' 到 ' + limit.max + ' 之间的整数，已恢复原值');
+    return;
+  }
+  // 在事件发生时读取表单，避免等待上一次请求时把尚未输完的数字一并提交。
+  const patch = collectSettingsPatch();
+  latestSettingsPatch = patch;
+  limit.defaultValue = limit.value;
+  settingsSaveChain = settingsSaveChain.then(() => saveFeatureSettings(patch));
+}
+
+async function resumeBackgroundJobs() {
+  // 重新打开页面时接回后台仍在运行的任务：显示角标、恢复进度轮询。
+  try {
+    const jobs = await refreshTasks();
+    const active = (jobs || []).filter(j => !j.done);
+    if (!active.length) return;
+    startMonitor();
+    const openedPath = $('open-path') ? $('open-path').value.trim() : '';
+    if (!openedPath) showTab('tasks');
+    toast('已连接后台任务：' + active.length + ' 个运行中');
+  } catch (e) { /* 连接不上时由任务页现有提示处理 */ }
+}
+
+// 设置项改动即自动保存，无需手动点保存；新任务开始时读取最新设置。
+for (const el of document.querySelectorAll('#panel-settings .settings-list input, #panel-settings .settings-list select')) {
+  el.addEventListener('change', onSettingsChanged);
+  if (el.type === 'number') {
+    el.addEventListener('keydown', e => { if (e.key === 'Enter') el.blur(); });
+  }
+}

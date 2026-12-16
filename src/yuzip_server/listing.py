@@ -1,4 +1,11 @@
 # —— 职责：列表解析与体积守卫：7z 列表、缓存、压缩比与预合并检查 ——
+def _pwd_arg(password):
+    """7-Zip -p 载体：-p 传参与缓存键共用同一口径，避免同一密码两种写法互相不命中。"""
+    return sevenz_password_arg(password or "")
+
+
+# 分片共用同一命名空间（由 server.py 顺序 exec），sevenz_password_arg 直接用 settings 分片的定义。
+
 def _zip_listing_entries(zf):
     """把 zipfile 成员转换为统一的列表条目结构。"""
     return [{"Path": zi.filename, "Size": str(zi.file_size),
@@ -223,13 +230,14 @@ def _check_archive_members(entries, total, link_getter, size_confirmed=False,
 def _archive_size_guard(zpath, job=None, password=None, forced_type=None,
                         size_confirmed=False, members=None):
     """7z 主路径解压前用 l -slt 预估总解压体积，超限按确认状态拒绝或放行；同时拒绝 ..、绝对路径与链接成员；返回 (总体积, 成员条目列表) 供上层统计同名冲突。"""
+    password_arg = _pwd_arg(password)
     args = ["l", "-slt"]
     if forced_type:
         args.insert(1, "-t%s" % forced_type)
-    if password:
-        args.append("-p%s" % password)
+    if password_arg:
+        args.append("-p%s" % password_arg)
     args += ["--", zpath]
-    key = _list_cache_key(zpath, password, forced_type)
+    key = _list_cache_key(zpath, password_arg, forced_type)
     entries = _list_cache_get(key)
     if entries is None:
         _rc, out = run7z(args, job=job, capture_log=False)
@@ -257,11 +265,12 @@ def _premerge_size_check(path, job, password=None):
     """分卷解压前的早期体积检查：直接用首卷列目录估算体积、不合并——合并十几 GB 分卷耗时长，等合并完才守卫会让用户处理很久才看到超限；ZIP 分卷中央目录常在末卷，改用 SplitReader 顺序读；两边都列不出则不阻断。"""
     if not split_volume_parts(path):
         return
+    password_arg = _pwd_arg(password)
     args = ["l", "-slt"]
-    if password:
-        args.append("-p%s" % password)
+    if password_arg:
+        args.append("-p%s" % password_arg)
     args += ["--", path]
-    key = _list_cache_key(path, password)
+    key = _list_cache_key(path, password_arg)
     entries = _list_cache_get(key)
     if entries is None:
         try:
@@ -300,13 +309,14 @@ def _split_direct_ok(path, job, password=None):
             with zip_open(path) as zf:
                 listed = _zip_listing_entries(zf)
                 if listed:
-                    _list_cache_put(_list_cache_key(path, password), listed)
+                    _list_cache_put(_list_cache_key(path, password_arg), listed)
                     return True
         except Exception:
             pass
+    password_arg = _pwd_arg(password)
     args = ["l", "-slt"]
-    if password:
-        args.append("-p%s" % password)
+    if password_arg:
+        args.append("-p%s" % password_arg)
     args += ["--", path]
     try:
         rc, out = run7z(args, job=job, capture_log=False)
@@ -316,7 +326,7 @@ def _split_direct_ok(path, job, password=None):
         return False
     entries = parse_7z_listing(out)
     if entries:
-        _list_cache_put(_list_cache_key(path, password), entries)
+        _list_cache_put(_list_cache_key(path, password_arg), entries)
     return bool(entries)
 
 def _tar_stream_size_guard(path, job=None, size_confirmed=False, members=None, split=False):

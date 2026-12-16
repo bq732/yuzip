@@ -21,6 +21,10 @@ try {
 } catch (e) {  }
 
 // 初始化须串行：先建下拉，否则 doList 设的代码页被冲掉
-loadConfig().then(initFromUrl);
+loadConfig().then(() => {
+  renderSettingsForm();
+  initFromUrl();
+  resumeBackgroundJobs();
+});
 renderSources();
 renderExtractChips();

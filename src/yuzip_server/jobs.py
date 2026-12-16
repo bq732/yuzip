@@ -56,6 +56,7 @@ def job_view(jid, uid=None):
         owner = job.get("uid")
         if owner is not None and str(uid) != owner:
             return None
+        wait = job.get("_pwd_wait")
         return {
             "id": job["id"], "kind": job["kind"], "title": job.get("title", job["kind"]),
             "done": job["done"], "ok": job["ok"], "progress": job["progress"],
@@ -71,6 +72,9 @@ def job_view(jid, uid=None):
             "needConfirm": job.get("needConfirm", False),
             # 超限任务是否已被用户处理（继续或取消）：处理后前端不再弹框/标"待确认"，可显示终态，避免僵尸状态。
             "confirmResolved": job.get("confirmResolved", None),
+            # 内层包等待输入密码时的提示（可选；前端据此弹密码框，不阻塞其他任务）。
+            "passwordPrompt": ({"id": wait.get("promptId"), "name": wait.get("name") or "",
+                                "message": wait.get("message") or ""} if wait else None),
         }
 
 def list_jobs(uid=None):
