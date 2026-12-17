@@ -7,6 +7,24 @@ function setMuted(control, disabled, title) {
 }
 
 
+// 兜底能力表只在 /api/config 拉取失败时使用，字段与后端 archive_format_capabilities 同构；
+// 正常路径由后端单点下发 archiveCapabilities（与 do_archive 实际分支保持一致）。
+const FALLBACK_FORMATS = ['7z', 'zip', 'tar', 'tar.gz', 'tar.bz2', 'tar.xz', 'tar.zst', 'gz', 'bz2', 'xz'];
+const FALLBACK_ZIP_LIKE = ['zip', 'jar', 'whl', 'apk', 'epub', 'docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp'];
+function fallbackArchiveCapabilities() {
+  const volumeOk = ['7z', ...FALLBACK_ZIP_LIKE,
+    'tar.gz', 'tgz', 'tar.bz2', 'tbz2', 'tar.xz', 'txz'];
+  const caps = {};
+  for (const f of FALLBACK_FORMATS) {
+    caps[f] = {
+      volume: volumeOk.includes(f),
+      archiveCodepage: FALLBACK_ZIP_LIKE.includes(f),
+      password: f === '7z' || f === 'zip',
+      passwordEncoding: f === 'zip',
+    };
+  }
+  return caps;
+}
 const FALLBACK_CONFIG = {
   codepages: [
     { value: '', label: '自动 / UTF-8（默认）' }, { value: 'gbk', label: 'GBK / CP936（简体中文）' },
@@ -14,7 +32,8 @@ const FALLBACK_CONFIG = {
     { value: 'cp932', label: 'Shift-JIS / CP932（日文）' }, { value: 'cp949', label: 'EUC-KR / CP949（韩文）' },
     { value: 'cp437', label: 'CP437（DOS 西欧）' }, { value: 'cp850', label: 'CP850（DOS 拉丁）' }
   ],
-  formats: ['7z', 'zip', 'tar', 'tar.gz', 'tar.bz2', 'tar.xz', 'tar.zst', 'gz', 'bz2', 'xz'],
+  formats: FALLBACK_FORMATS,
+  archiveCapabilities: fallbackArchiveCapabilities(),
   extractOnly: ['rar', 'rar5', 'arj', 'lzh', 'iso', 'cab', 'wim'],
   home: '', browseRoots: []
 };

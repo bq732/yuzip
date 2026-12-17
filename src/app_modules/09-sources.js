@@ -11,16 +11,16 @@ async function statPaths(paths) {
   }
   return items;
 }
-let srcStatSeq = 0;
+const srcStatGuard = createStaleGuard();
 // 多选写回也走此函数，否则 chip 显示不出大小
 function refreshSources() { renderSources(); loadSourceStats(); }
 async function loadSourceStats() {
   if (!sources.length) return;
-  const seq = ++srcStatSeq;
+  const seq = srcStatGuard.next();
   try {
     const list = sources.slice();
     const items = await statPaths(list);
-    if (seq !== srcStatSeq) return;
+    if (!srcStatGuard.isCurrent(seq)) return;
     items.forEach((it, i) => {
       if (list[i] != null) sourceStats[list[i]] = it;
       if (it.path) sourceStats[it.path] = it;
@@ -68,16 +68,16 @@ function loadExtractStats() {
   clearTimeout(extractStatTimer);
   extractStatTimer = setTimeout(loadExtractStatsNow, 250);
 }
-let extractStatSeq = 0;
+const extractStatGuard = createStaleGuard();
 async function loadExtractStatsNow() {
   const list = extractSelection();
   const key = list.join(', ');
   if (!key || key === extractStatKey) return;
   extractStatKey = key;
-  const seq = ++extractStatSeq;
+  const seq = extractStatGuard.next();
   try {
     const items = await statPaths(list);   // 分批拉，避免超200整批400
-    if (seq !== extractStatSeq || extractSelection().join(', ') !== key) return;
+    if (!extractStatGuard.isCurrent(seq) || extractSelection().join(', ') !== key) return;
     items.forEach((it, i) => {
       if (i < list.length) sourceStats[list[i]] = it;
       if (it.path) sourceStats[it.path] = it;
@@ -85,7 +85,7 @@ async function loadExtractStatsNow() {
     // 不调用 renderExtractChips，避免递归触发本函数
     renderChips('extract-chips', extractSelection(), true, removeExtractAt);
   } catch (e) {
-    if (seq === extractStatSeq) extractStatKey = '';   // 统计仅装饰，失败允许下次重试
+    if (extractStatGuard.isCurrent(seq)) extractStatKey = '';   // 统计仅装饰，失败允许下次重试
   }
 }
 function renderSources() {
@@ -115,7 +115,7 @@ function currentDir() {
 }
 
 function defaultOut() {
-  const typed = $('src-path').value.split(',').map(s => s.trim()).filter(Boolean);
+  const typed = normalizePathList($('src-path').value);
   const first = sources[0] || typed[0] || '';
   const base = first.split('/').pop().replace(/\.[^.]+$/, '') || 'archive';
   return currentDir() + '/' + base + '.' + $('archive-fmt').value;

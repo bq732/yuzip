@@ -15,7 +15,7 @@ SETTINGS_FILE = os.environ.get("YUZIP_SETTINGS_FILE") or os.path.join(
     os.environ.get("TRIM_PKGVAR") or _yz_config.APPDEST, "settings.json")
 SETTINGS_LOCK = threading.RLock()
 
-# 默认值：可选功能开关全部默认关闭，保持与上游行为一致；recursiveDepth 为开启递归时的默认层数。
+# 默认值：可选开关默认关闭，recursiveDepth 为递归默认层数。
 FEATURE_DEFAULTS = {
     "autoPassword": False,       # 自动尝试密码：当前输入 + 密码库（统一 UTF-8）
     "autoStartFromOpen": False,  # 从文件管理器打开后自动开始解压
@@ -131,18 +131,13 @@ _AUTO_PWD_CACHE_TTL = 3600.0
 def password_bytes(password, encoding=""):
     """把逻辑密码按指定编码转成原始字节（默认 UTF-8）。"""
     enc = (encoding or "").strip()
-    if not enc or enc.lower() in ("auto", "utf8", "utf-8"):
+    if not enc or not _yz_codec.is_legacy_encoding(enc):
         enc = "utf-8"
     return password.encode(enc)
 
 
 def sevenz_password_arg(password, encoding=""):
-    """7-Zip 命令行 `-p` 的值：用 surrogateescape 作为原始字节的载体。
-
-    Linux/POSIX 下 subprocess 会按 os.fsencode 还原为原始字节，实现非 UTF-8
-    密码字节穿透；默认 UTF-8 时与原文一致。仅用于用户手动选择密码编码的场景；
-    自动尝试密码统一按 UTF-8。
-    """
+    """7-Zip `-p` 的值：用 surrogateescape 承载原始字节，使非 UTF-8 密码字节穿透。"""
     if not password:
         return ""
     try:
@@ -153,7 +148,7 @@ def sevenz_password_arg(password, encoding=""):
 
 
 def sevenz_password_stdin(password, encoding=""):
-    """把密码转成通过 stdin 回答 7-Zip 提示的字节（含换行）；含换行/回车无法走 stdin 时返回 None。"""
+    """把密码转成经 stdin 回答 7-Zip 提示的字节（含换行）；含换行/回车返回 None。"""
     if not password:
         return b""
     try:
@@ -190,12 +185,7 @@ def _password_sources(uid, password, settings):
 
 
 def password_candidates(uid, password="", settings=None):
-    """生成自动尝试的候选密码（统一 UTF-8，按真实字节去重）。
-
-    顺序：当前输入密码 → 密码库条目（按保存顺序）；最多 MAX_PASSWORD_CANDIDATES 个。
-    关闭「自动尝试密码」或没有任何来源时返回空列表（此时仅尝试用户本次输入的密码）。
-    密码库条目很多时逐个试解压会变慢，由前端提示用户精简密码库。
-    """
+    """生成自动尝试的候选密码（UTF-8，按字节去重）：当前输入 → 密码库条目，最多 MAX_PASSWORD_CANDIDATES 个。"""
     settings = settings if isinstance(settings, dict) else get_settings(uid)
     if not settings.get("autoPassword"):
         return []
@@ -336,7 +326,6 @@ def _list_with_verified_password(job, params):
         raise _yz_http_helpers.PasswordRequired("该压缩包的文件内容已加密，请输入密码")
     path = listing["path"]
     pwd_encoding = params.get("passwordEncoding") or ""
-    pwd_arg = sevenz_password_arg(password, pwd_encoding)
     pwd_stdin = sevenz_password_stdin(password, pwd_encoding)
     zpath, forced_type = _yz_splitstream.sfx_archive_path(path, job)
     if listing.get("fromSuffix"):
@@ -396,11 +385,7 @@ def candidate_password_ok(job, path, cand, uid=None):
 
 
 def auto_list_with_password(job, params):
-    """do_list 包装：列目录失败且疑似密码问题时自动尝试候选密码。
-
-    返回 (list_result, auto_source_label)。全部失败时抛出原始异常。
-    成功后会在结果中附加 autoPassword 信息（不含密码明文）。
-    """
+    """do_list 包装：列目录失败且疑似密码问题时自动尝试候选密码，返回 (结果, 来源标签)。"""
     try:
         return _list_with_verified_password(job, params), ""
     except _yz_http_helpers.PasswordRequired as first_exc:

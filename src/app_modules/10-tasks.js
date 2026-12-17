@@ -93,6 +93,35 @@ function taskMetaText(j) {
   return s;
 }
 
+// 任务行操作按钮（重新输入密码 / 查看并确认 / 停止任务）：全量创建与增量更新共用同一份定义。
+const TASK_ACTIONS = {
+  retry: {
+    cls: 'ghost task-retry', text: '重新输入密码',
+    onclick: j => () => retryPasswordJob(j.id, j.kind),
+  },
+  confirm: {
+    cls: 'ghost task-confirm', text: '查看并确认',
+    onclick: j => () => retrySizeConfirm(j.id, j.error),
+  },
+  stop: {
+    cls: 'ghost danger task-stop', text: '停止任务',
+    onclick: j => async () => {
+      try {
+        const r = await api('/api/cancel', 'POST', { id: j.id });
+        toast(r && r.cancelled ? '已请求停止' : '任务不存在或已结束');
+        refreshTasks();
+      } catch (e) { toast('停止失败: ' + e.message); }
+    },
+  },
+};
+function makeTaskAction(kind, j) {
+  const def = TASK_ACTIONS[kind];
+  const btn = document.createElement('button');
+  btn.className = def.cls; btn.type = 'button'; btn.textContent = def.text;
+  btn.onclick = def.onclick(j);
+  return btn;
+}
+
 function taskRow(j, expanded) {
   const st = jobStatus(j);
   const row = document.createElement('div');
@@ -161,33 +190,9 @@ function taskRow(j, expanded) {
     copyText(text).then(() => toast('输出已复制')).catch(() => toast('复制失败，请长按输出内容手动复制'));
   };
   actions.appendChild(copy);
-  if (j.done && j.needPassword && !j.ok) {
-    const retry = document.createElement('button');
-    retry.className = 'ghost task-retry'; retry.type = 'button';
-    retry.textContent = '重新输入密码';
-    retry.onclick = () => retryPasswordJob(j.id, j.kind);
-    actions.appendChild(retry);
-  }
-  if (j.done && j.needConfirm && !j.ok) {
-    const confirm = document.createElement('button');
-    confirm.className = 'ghost task-confirm'; confirm.type = 'button';
-    confirm.textContent = '查看并确认';
-    confirm.onclick = () => retrySizeConfirm(j.id, j.error);
-    actions.appendChild(confirm);
-  }
-  if (!j.done) {
-    const stop = document.createElement('button');
-    stop.className = 'ghost danger task-stop'; stop.type = 'button';
-    stop.textContent = '停止任务';
-    stop.onclick = async () => {
-      try {
-        const r = await api('/api/cancel', 'POST', { id: j.id });
-        toast(r && r.cancelled ? '已请求停止' : '任务不存在或已结束');
-        refreshTasks();
-      } catch (e) { toast('停止失败: ' + e.message); }
-    };
-    actions.appendChild(stop);
-  }
+  if (j.done && j.needPassword && !j.ok) actions.appendChild(makeTaskAction('retry', j));
+  if (j.done && j.needConfirm && !j.ok) actions.appendChild(makeTaskAction('confirm', j));
+  if (!j.done) actions.appendChild(makeTaskAction('stop', j));
 
   const console_ = document.createElement('pre');
   console_.className = 'task-console';
@@ -265,44 +270,21 @@ function updateTaskRow(row, j) {
   if (detail) { const t = describe(j); if (detail.textContent !== t) detail.textContent = t; }
   const actions = els.actions;
   if (actions) {
-    const wantRetry = !!(j.done && j.needPassword && !j.ok);
-    let retryBtn = actions.querySelector('.task-retry');
-    if (wantRetry && !retryBtn) {
-      retryBtn = document.createElement('button');
-      retryBtn.className = 'ghost task-retry'; retryBtn.type = 'button';
-      retryBtn.textContent = '重新输入密码';
-      retryBtn.onclick = () => retryPasswordJob(j.id, j.kind);
-      const stop = actions.querySelector('.task-stop');
-      if (stop) actions.insertBefore(retryBtn, stop); else actions.appendChild(retryBtn);
-    } else if (!wantRetry && retryBtn) {
-      retryBtn.remove();
-    }
-    const wantConfirm = !!(j.done && j.needConfirm && !j.ok);
-    let confirmBtn = actions.querySelector('.task-confirm');
-    if (wantConfirm && !confirmBtn) {
-      confirmBtn = document.createElement('button');
-      confirmBtn.className = 'ghost task-confirm'; confirmBtn.type = 'button';
-      confirmBtn.textContent = '查看并确认';
-      confirmBtn.onclick = () => retrySizeConfirm(j.id, j.error);
-      const stop = actions.querySelector('.task-stop');
-      if (stop) actions.insertBefore(confirmBtn, stop); else actions.appendChild(confirmBtn);
-    } else if (!wantConfirm && confirmBtn) {
-      confirmBtn.remove();
-    }
-    const stop = actions.querySelector('.task-stop');
-    if (stop && j.done) stop.remove();
-    if (!stop && !j.done) {
-      const btn = document.createElement('button');
-      btn.className = 'ghost danger task-stop'; btn.type = 'button';
-      btn.textContent = '停止任务';
-      btn.onclick = async () => {
-        try {
-          const r = await api('/api/cancel', 'POST', { id: j.id });
-          toast(r && r.cancelled ? '已请求停止' : '任务不存在或已结束');
-          refreshTasks();
-        } catch (e) { toast('停止失败: ' + e.message); }
-      };
-      actions.appendChild(btn);
+    // 增量同步：按需增删按钮，插在「停止任务」之前
+    for (const [kind, want] of [
+      ['retry', !!(j.done && j.needPassword && !j.ok)],
+      ['confirm', !!(j.done && j.needConfirm && !j.ok)],
+      ['stop', !j.done],
+    ]) {
+      const sel = '.' + TASK_ACTIONS[kind].cls.split(' ').pop();
+      const existing = actions.querySelector(sel);
+      if (want && !existing) {
+        const btn = makeTaskAction(kind, j);
+        const stop = actions.querySelector('.task-stop');
+        if (stop && stop !== btn) actions.insertBefore(btn, stop); else actions.appendChild(btn);
+      } else if (!want && existing) {
+        existing.remove();
+      }
     }
   }
   const pre = els.pre;

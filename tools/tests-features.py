@@ -194,7 +194,7 @@ def _settings_ui_autosave_contract():
                   "set-hidden-archives", "set-recursive-depth", "set-recursive-limit",
                   "set-cleanup-nested", "set-keep-carriers", "set-delete-original"):
         assert ('id="%s"' % el_id) in html, el_id
-    feat = open(os.path.join(ROOT_SRC, "app_modules", "06-features.js"), encoding="utf-8").read()
+    feat = open(os.path.join(ROOT_SRC, "app_modules", "06b-features.js"), encoding="utf-8").read()
     assert "addEventListener('change', onSettingsChanged)" in feat
     assert "document.querySelectorAll('#panel-settings .settings-list input, #panel-settings .settings-list select')" in feat
     assert "btn-save-settings" not in feat

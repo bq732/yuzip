@@ -9,12 +9,12 @@ function applyPicked(target, picked, append) {
     target.value = '';
     invalidateListing();
   } else if (target.id === 'src-path') {
-    sources = [...new Set([...sources, ...picked])];
+    sources = mergePaths(sources, picked);
     target.value = '';
     refreshSources();
   } else {
-    const base = append ? target.value.split(',').map(s => s.trim()).filter(Boolean) : [];
-    target.value = [...new Set([...base, ...picked])].join(', ');
+    const base = append ? normalizePathList(target.value) : [];
+    target.value = mergePaths(base, picked).join(', ');
   }
 }
 async function pickInto(target, directory, multiple) {
@@ -82,7 +82,7 @@ async function openBrowser(target, startPath, multi, isDir) {
   browseMulti = !!multi;
   browseDirOnly = !!isDir;
   browseSelection = new Set(
-    browseMulti ? target.value.split(',').map(s => s.trim()).filter(Boolean) : []
+    browseMulti ? normalizePathList(target.value) : []
   );
   $('browse-hint').hidden = !browseMulti;
   $('browse-current-folder').hidden = !browseMulti;
@@ -95,11 +95,11 @@ async function openBrowser(target, startPath, multi, isDir) {
   await renderBrowser(browsePath);
 }
 async function renderBrowser(path) {
-  const seq = ++browseSeq;
+  const seq = browseGuard.next();
   $('browse-list').textContent = '加载中…';
   try {
     const r = await api('/api/browse', 'POST', { path: path || '' });
-    if (seq !== browseSeq) return;  // 丢弃乱序回包，只渲染最后一次点击的目录
+    if (!browseGuard.isCurrent(seq)) return;  // 丢弃乱序回包，只渲染最后一次点击的目录
     browsePath = r.path;
     $('browse-path').value = r.path;
     $('btn-browse-current-folder').textContent =
@@ -181,7 +181,7 @@ async function renderBrowser(path) {
       list.appendChild(b);
     }
   } catch (err) {
-    if (seq !== browseSeq) return;
+    if (!browseGuard.isCurrent(seq)) return;
     $('browse-list').innerHTML = '';
     const p = document.createElement('p'); p.className = 'empty'; p.textContent = err.message;
     $('browse-list').appendChild(p);
@@ -203,7 +203,7 @@ $('browse-ok').onclick = () => {
   if (browseMulti) {
     
     if (typed && typed !== browsePath) {
-      for (const p of typed.split(',').map(s => s.trim()).filter(Boolean)) {
+      for (const p of normalizePathList(typed)) {
         browseSelection.add(p);
       }
     }

@@ -1,8 +1,5 @@
 # -*- coding: utf-8 -*-
-"""YuZip 后端包：17 个职责模块 + 公共配置。
-
-模块之间不直接 import 彼此，由本包统一按固定顺序导入，再把兄弟模块对象注入各自的模块全局；
-这样既消除了循环依赖，也让测试改 ``server.X`` 时能穿透到真正拥有该符号的模块。"""
+"""YuZip 后端包：按固定顺序导入职责模块并注入别名，消除循环依赖。"""
 
 from . import config
 
@@ -54,7 +51,7 @@ _DEPS = {
     'codec': (),
     'acl': ('core', 'extract', 'http_helpers',),
     'vault': ('extract', 'http_helpers',),
-    'settings': ('core', 'extract', 'format', 'http_helpers', 'pathutil', 'runner', 'splitstream', 'vault',),
+    'settings': ('codec', 'core', 'extract', 'format', 'http_helpers', 'pathutil', 'runner', 'splitstream', 'vault',),
     'runner': ('core', 'http_helpers', 'vault',),
     'zipwrite': ('acl', 'core', 'extract', 'vault',),
     'format': ('core', 'splitstream',),
@@ -63,7 +60,7 @@ _DEPS = {
     'splitstream': ('core', 'extract', 'format', 'http_helpers', 'jobs', 'vault',),
     'extract': ('acl', 'archive', 'codec', 'core', 'format', 'http_helpers', 'jobs', 'listing', 'nested', 'pathutil', 'runner', 'settings', 'splitstream', 'vault',),
     'nested': ('acl', 'core', 'extract', 'format', 'http_helpers', 'pathutil', 'settings',),
-    'archive': ('acl', 'core', 'extract', 'http_helpers', 'pathutil', 'runner', 'settings', 'splitstream', 'vault', 'zipwrite',),
+    'archive': ('acl', 'codec', 'core', 'extract', 'http_helpers', 'pathutil', 'runner', 'settings', 'splitstream', 'vault', 'zipwrite',),
     'http_server': ('acl', 'archive', 'codec', 'core', 'extract', 'http_helpers', 'jobs', 'pathutil', 'settings', 'vault',),
 }
 
@@ -85,7 +82,6 @@ for _name, _names in {
         'LOG_CHUNK',
         'LOG_KEEP_TAIL',
         'LOG_TAIL',
-        'POLL_TICK',
         'PROGRESS_RE',
         'SEVENZ',
         'SOCKET_MODE',
@@ -105,6 +101,7 @@ for _name, _names in {
         'EXTRACT_MAX_BYTES',
         'EXTRACT_MAX_RATIO',
         'HEAVY_SYNC',
+        'HEAVY_CONCURRENCY',
         'HEAVY_FMTS',
         'HEAVY_TASK_MB',
         'JOBS',
@@ -167,7 +164,6 @@ for _name, _names in {
         'safe_join',
         'safe_path',
         'stat_sources',
-        'unique_target',
     ),
     'codec': (
         'CODEPAGES',
@@ -216,7 +212,6 @@ for _name, _names in {
         '_VAULT_KEY',
         '_cleanup_truncated_zip',
         '_temp_journal_add',
-        '_temp_journal_remove',
         '_unlink_quiet',
         '_vault_ctr_xor',
         '_vault_dec',
@@ -422,12 +417,10 @@ for _name, _names in {
         '_write_plain_zip_member',
         '_xtime',
         '_zip_chunk_size',
-        '_zip_extract_plan',
         '_zip_has_aes_entries',
         '_zip_needs_codepage_uncached',
         '_zip_target_plan',
         '_zip_worker_count',
-        'assert_archive',
         'do_extract',
         'do_list',
         'extract_tar_stream',

@@ -8,11 +8,11 @@ import time
 
 from . import config as _yz_config
 
-# 7z 单次调用允许的最长「无输出」时间（秒）：这是停滞超时而非墙钟超时——分卷压缩大包动辄数小时，只要还在吐进度就续期，只有真卡死（损坏归档、无响应挂载）才触发。
+# 单次 7z 调用允许的最长无输出时间（停滞超时，非墙钟超时）。
 RUN7Z_TIMEOUT = int(os.environ.get("YUZIP_RUN_TIMEOUT", "3600"))
 
 class _ProgressLogAccumulator:
-    """把 7-Zip -bsp1 的二进制输出块累积成 job.progress 百分比 + 完整日志行；run7z 与 _pump_pipeline 的解析逻辑完全一致（退格刷新取末段、\\d{1,3}% 正则、8 字节尾巴防截断、logbuf 封顶），集中此处避免两处各维护一份。"""
+    """把 7-Zip -bsp1 的二进制输出解析成 job.progress 百分比 + 完整日志行（run7z 与 _pump_pipeline 共用）。"""
     def __init__(self, job=None, progress_base=0, progress_span=100):
         self.job = job
         self.base = progress_base
@@ -66,8 +66,8 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
     cmd = [_yz_config.SEVENZ, args[0], "-y"] + args[1:]
     _yz_http_helpers.log("run: %s" % _yz_vault.mask_secrets(cmd))
     timeout = timeout if timeout is not None else RUN7Z_TIMEOUT
-    # 统一用二进制块读取：capture_log=False 时不解析进度、整块累积（逐行解析在 2 万条目时占 57% 耗时）；
-    # capture_log=True 时用累加器解析 -bsp1 进度（退格刷新取末段、正则取百分比、块间尾部防截断）并还原日志行。
+    # 统一二进制块读取：capture_log=False 时不解析进度、整块累积；
+    # capture_log=True 时用累加器解析 -bsp1 进度并还原日志行。
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
     if stdin_data is not None:
@@ -109,7 +109,7 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
             remaining = last[0] + timeout - time.monotonic()
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(cmd, timeout)
-            # 取消自检：/api/cancel 读进程表与这里写 job["proc"] 之间有窄竞态，轮询兜底保证 cancelled 置位后至多 0.5 秒内杀掉子进程。
+            # 取消自检：兜底轮询保证 cancelled 置位后至多 0.5 秒内杀掉子进程。
             if job is not None and job.get("cancelled"):
                 proc.kill()
                 proc.wait()
@@ -148,7 +148,7 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
 def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
                    collect=False, deadline=None, parse_percent=False,
                    progress_base=0, progress_span=100):
-    """多进程管道的带 deadline 等待（与 run7z 同款停滞超时：只要还在吐输出就续期，连续无输出才判卡死；任一环超时都 kill 全部 procs 并回收，抛不含 argv 的 RuntimeError）。"""
+    """多进程管道的带 deadline 等待（连续无输出才判卡死）；超时 kill 全部并抛 RuntimeError。"""
     timeout = timeout if timeout is not None else RUN7Z_TIMEOUT
     # deadline 显式传入时退化为绝对时限（保持原有调用方语义），不随输出续期。
     fixed_deadline = deadline
@@ -194,7 +194,7 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
         if stream is not None:
             q = _queue.Queue()
             if parse_percent:
-                # 二进制块读，避免 \x08 刷新的进度积压到退出；管道若以 text=True 打开（tar 流式压缩）读到的仍是 str，这里统一转成 bytes 才不会类型混用。
+                # 二进制块读，避免进度积压；text 管道读到的 str 统一转 bytes。
                 def _reader():
                     try:
                         while True:

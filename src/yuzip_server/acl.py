@@ -10,7 +10,7 @@ import time
 
 from . import config as _yz_config
 
-# ACL 读模式短 TTL 缓存：browse 大目录每条目一次 unix-socket 往返，串行千级要数秒；写/删每次实时查询以收紧安全面。
+# ACL 读缓存短 TTL；写/删实时查询。
 ACL_CACHE_TTL = float(os.environ.get("YUZIP_ACL_CACHE_TTL", "10"))
 ACL_POOL_SIZE = int(os.environ.get("YUZIP_ACL_POOL_SIZE", "16"))
 ACL_CACHE_MAX = 1024
@@ -18,7 +18,7 @@ _ACL_CACHE = collections.OrderedDict()
 _ACL_CACHE_LOCK = threading.Lock()
 
 def _dev_no_acl(token=None):
-    """是否显式打开了本地开发 ACL 旁路（无网关 token + 开发开关）；生产 token 存在时恒 False，未知状态绝不 fail-open。"""
+    """是否显式开启本地开发 ACL 旁路（无网关 token + 开发开关）；有 token 时恒 False。"""
     if token is None:
         token = os.environ.get("TRIM_API_TOKEN", "")
     return (not token and
@@ -54,7 +54,7 @@ def _acl_cache_store(cache_key, value):
         _ACL_CACHE[cache_key] = (now + ACL_CACHE_TTL, value)
 
 def check_acl(path, uid, mode="read"):
-    """为网关用户调用 trim.file.checkUserACL：True 允许、False 拒绝；默认失败关闭，只有开发开关且无 token 时返回 None。"""
+    """调 trim.file.checkUserACL：True 允许 / False 拒绝，默认失败关闭；开发开关且无 token 时返回 None。"""
     token = os.environ.get("TRIM_API_TOKEN", "")
     if not token:
         if _dev_no_acl(token):
@@ -63,7 +63,7 @@ def check_acl(path, uid, mode="read"):
         _yz_http_helpers.log("ACL check: missing TRIM_API_TOKEN, denying")
         return False
     if not _yz_core.valid_uid(uid):
-        # 缺/非法网关注入的 uid 说明请求并非来自网关，也让下面 int(uid) 不因非数字/超长数字（3.11+ 位数上限）抛未捕获异常。
+        # uid 缺失/非法即拒绝，避免 int() 抛错。
         _yz_http_helpers.log("ACL check: missing or invalid X-Trim-Userid, denying")
         return False
     cache_key = ("read", path, uid) if mode == "read" else None
@@ -133,7 +133,7 @@ def nearest_existing(path):
     return cur
 
 def _check_free_space(dest, need_bytes, job=None):
-    """解压前检查目标盘剩余空间（预估体积 + 元数据/并发预留），不足即中止；取 dest 最近存在祖先的 statvfs，不可用时不阻断、交给写入报错。"""
+    """解压前检查目标盘剩余空间（预估体积 + 预留），不足即中止；取不到 statvfs 时不阻断。"""
     try:
         st = os.statvfs(nearest_existing(dest))
     except (AttributeError, OSError):
@@ -169,8 +169,8 @@ def _existing_child_dirs(path, limit=3):
 
 
 def _children_prove_grant(path, uid, mode):
-    """网关对已授权共享目录根有已知误报（writable=false），故最多抽查 3 个已存在子目录：全部可写才认定已授权，否则宁可误拦。"""
-    # 无需 os.path.isdir 预判：_existing_child_dirs 内部已 scandir，空/非目录都返回空列表，省掉一次 stat。
+    """网关对已授权共享目录根有误报（writable=false），最多抽查 3 个已存在子目录，全部可写才放行。"""
+    # _existing_child_dirs 内部已 scandir，无需预判。
     children = _existing_child_dirs(path)
     if not children:
         return False
@@ -180,20 +180,20 @@ def _children_prove_grant(path, uid, mode):
     return False
 
 
-# 授权根缓存签名 = 两个 env 快照 + 授权文件 mtime：用户改/撤销授权即失效重算，不用 TTL、无生效延迟；None=无来源跳过检查，[]=零授权 fail-closed，[...]=正常边界。
+# 授权根缓存签名=env 快照+授权文件 mtime；None 无来源/[] 零授权/[...] 边界。
 _AUTH_ROOTS_CACHE = {"sig": None, "roots": None}
 _AUTH_ROOTS_LOCK = threading.Lock()
 
 
 def _auth_paths_file():
-    """config_callback 落盘的授权路径文件；按当前 TRIM_PKGVAR 计算。"""
+    """config_callback 落盘的授权路径文件（随 TRIM_PKGVAR）。"""
     return os.path.join(os.environ.get("TRIM_PKGVAR") or "/tmp/YuZip-var",
                         "accessible_paths")
 
 
 def _authorized_roots():
-    """返回应用被授权访问的目录根（realpath 规范化、去重、保序）：None=开发开关下无配置来源跳过检查，[]=零授权 fail-closed，[...]=正常边界；授权文件存在即权威、忽略启动 env 快照。"""
-    # 按「env 快照 + 授权文件 mtime」签名缓存，避免每条目都 stat/realpath；mtime 变化即失效，不用 TTL。
+    """应用被授权访问的目录根（realpath、去重、保序）：None=无配置来源，[]=零授权拒绝，[...]=正常边界。"""
+    # 按 env 快照 + 授权文件 mtime 缓存授权根，变化即失效。
     env_a = os.environ.get("TRIM_DATA_ACCESSIBLE_PATHS", "")
     env_s = os.environ.get("TRIM_DATA_SHARE_PATHS", "")
     paths_file = _auth_paths_file()
@@ -246,7 +246,7 @@ def _authorized_roots():
 
 
 def _within_authorized(path):
-    """路径是否在授权根内：True 界内；False 越界或零授权（拒绝）；None 无配置来源（dev/test，跳过）；现算 realpath 以防软链 fail-open 与前缀误判。"""
+    """路径是否在授权根内：True 界内 / False 越界或零授权 / None 无配置来源（dev/test）。"""
     roots = _authorized_roots()
     if roots is None:
         return None
@@ -261,8 +261,8 @@ def _within_authorized(path):
 
 
 def acl_denied(path, uid, mode="read"):
-    """网关 ACL 明确拒绝即拦下；新目标改问最近已存在父目录；不按属主/进程权限兜底，路径须在注入的授权根内；子目录取证仅限写已存在目录本身，不得越过父目录拒绝。"""
-    # 第一层：应用授权边界——checkUserACL 只反映 OS 权限（管理员对任意路径 writable=true），故按网关注入的授权根限制，界外一律拒绝。
+    """网关 ACL 明确拒绝即拦下；新目标问最近已存在父目录；不做属主/进程权限兜底。"""
+    # 授权根边界：checkUserACL 只反映 OS 权限，界外一律拒绝。
     within = _within_authorized(path)
     if within is False:
         _yz_http_helpers.log("ACL denied: %s uid=%s mode=%s (outside authorized roots)" % (path, uid, mode))
@@ -273,7 +273,7 @@ def acl_denied(path, uid, mode="read"):
         # 只有网关明确授权才放行。
         return False
     if verdict is None:
-        # check_acl 仅无 token+开发开关时返回 None；此处再确认旁路激活，避免意外 None 被当成授权（fail-open），生产有 token 时条件恒假。
+        # 仅无 token+开发开关时 check_acl 返回 None，此处确认旁路激活防 fail-open。
         if _dev_no_acl():
             return False
         _yz_http_helpers.log("ACL denied: %s uid=%s mode=%s (unknown verdict)" % (path, uid, mode))
@@ -285,7 +285,7 @@ def acl_denied(path, uid, mode="read"):
             # 回退到的父目录也必须仍在授权边界内，避免经父目录越权写到边界外。
             if _within_authorized(target) is not False:
                 return False
-        # 子目录取证只对写已存在的目标目录生效；新建目标回退到父目录时不得取证，否则子目录授权会覆盖父目录的明确拒绝（越权新建）。
+        # 子目录取证仅对已存在目标生效，防子目录授权覆盖父目录拒绝。
         if target == path and _children_prove_grant(target, uid, mode):
             return False
     _yz_http_helpers.log("ACL denied: %s uid=%s mode=%s" % (path, uid, mode))

@@ -180,11 +180,11 @@
       <section class="card">
         <div class="card-head">
           <div class="head-main"><h2>密码库</h2></div>
-          <small>仅当前账号可见，点击保存后加入密码库</small>
+          <small>仅当前账号可见，点「保存」加入密码库</small>
         </div>
         <div class="vault-add">
           <input id="vault-pass" type="password" placeholder="密码" autocomplete="new-password" aria-label="密码">
-          <input id="vault-label" type="text" placeholder="备注（可选）" title="给这条密码起个短名字，方便在弹窗里挑选" aria-label="备注">
+          <input id="vault-label" type="text" placeholder="备注（可选）" title="方便在密码弹窗里认出来" aria-label="备注">
           <button id="btn-vault-add" class="primary" type="button">保存</button>
         </div>
         <div class="vault-list" id="vault-list"></div>
@@ -197,10 +197,10 @@
         </div>
         <div class="settings-list">
           <label class="check"><input type="checkbox" id="set-auto-password" autocomplete="off"> 自动尝试密码</label>
-          <p class="hint">先尝试当前密码，再按顺序尝试密码库中的密码。全部失败后提示输入，可手动选择其他编码。</p>
-          <p class="hint warn">自动尝试使用 UTF-8。密码越多，等待时间越长。</p>
+          <p class="hint">先试当前密码，再试密码库；都失败再弹窗询问。</p>
+          <p class="hint warn">自动尝试仅用 UTF-8；密码越多越慢。</p>
           <label class="check"><input type="checkbox" id="set-auto-start" autocomplete="off"> 从文件管理器打开后自动开始解压</label>
-          <p class="hint">确认格式并列出内容后开始解压。仅凭扩展名尝试打开时只预览。</p>
+          <p class="hint">列出内容后自动开始；仅凭扩展名识别时只预览。</p>
         </div>
       </section>
 
@@ -211,9 +211,9 @@
         </div>
         <div class="settings-list">
           <label class="check"><input type="checkbox" id="set-recursive" autocomplete="off"> 自动递归解压内层压缩包</label>
-          <p class="hint">解出内层 zip/7z/rar/tar 等归档后继续解压；不会拆开 docx/xlsx/pptx/apk/jar 等 ZIP 容器。</p>
+          <p class="hint">继续解压内层 zip/7z/rar/tar 等归档；不拆 docx/xlsx/pptx/apk/jar。</p>
           <label class="check"><input type="checkbox" id="set-hidden-archives" autocomplete="off" aria-describedby="hidden-archives-hint"> 识别并解压内层隐写包</label>
-          <p class="hint" id="hidden-archives-hint">按内容检查图片、音视频和无后缀等文件。扫描大量文件时可能较慢。</p>
+          <p class="hint" id="hidden-archives-hint">按内容识别图片、音视频、无后缀等文件里的压缩包；文件多时较慢。</p>
           <label class="inline-field" for="set-recursive-depth">最大嵌套层数
             <select id="set-recursive-depth">
               <option value="1">1 层</option><option value="2">2 层</option><option value="3">3 层</option>
@@ -224,15 +224,15 @@
           <label class="inline-field" for="set-recursive-limit">最多处理的内层压缩包数
             <input type="number" id="set-recursive-limit" min="1" max="10000" step="1" value="200" required inputmode="numeric" autocomplete="off" aria-describedby="recursive-limit-hint">
           </label>
-          <p class="hint" id="recursive-limit-hint">每个任务可处理 1–10000 个，默认 200 个。各层合计，普通文件不计入。超出时保留剩余压缩包和原包。</p>
+          <p class="hint" id="recursive-limit-hint">各层合计最多 1–10000 个（默认 200），只算压缩包；超出的保留。</p>
           <label class="check"><input type="checkbox" id="set-cleanup-nested" autocomplete="off"> 成功后清理中间压缩包</label>
-          <p class="hint">仅在该包及其所有内层包都解压成功后清理。失败、跳过或超限时保留。</p>
+          <p class="hint">该包及其内层全部成功后清理；失败、跳过或超限时保留。</p>
           <div id="hidden-carrier-options" hidden>
             <label class="check"><input type="checkbox" id="set-keep-carriers" autocomplete="off" aria-describedby="keep-carriers-hint"> 保留隐写载体</label>
-            <p class="hint" id="keep-carriers-hint">开启清理时，默认也会删除成功解压的隐写载体。勾选后保留这些文件，普通中间包仍会清理。</p>
+            <p class="hint" id="keep-carriers-hint">勾选后保留隐写载体（如图片原文件）；普通中间包照常清理。</p>
           </div>
           <label class="check"><input type="checkbox" id="set-delete-original" autocomplete="off"> 全部成功后删除原始压缩包</label>
-          <p class="hint">只有外层和全部内层都成功、没有跳过文件、没有待确认/失败项时才删除原始文件；失败、取消或部分成功时始终保留原包。</p>
+          <p class="hint">外层和内层全部成功、无跳过或失败项时才删除原包；否则保留。</p>
         </div>
       </section>
 

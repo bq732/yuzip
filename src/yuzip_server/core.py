@@ -11,12 +11,14 @@ import time
 from . import config as _yz_config
 
 def valid_uid(uid):
-    """网关 uid 必须是纯数字，避免 isdigit 接受 unicode 数字后 int() 行为不一致。"""
+    """网关 uid 必须是纯数字（避免 isdigit 接受 unicode 数字）。"""
     return bool(re.fullmatch(r"[0-9]+", str(uid or "")))
 JOBS = {}
 JOBS_LOCK = threading.Lock()
 # 同步重接口（列目录/预检/探测）共用的 7z 并发槽位；多包预检内部也逐包占用同一上限。
-HEAVY_SYNC = threading.BoundedSemaphore(2)
+# 槽位数单独命名，供批量预检决定线程池大小，避免线程数与实际并发不一致。
+HEAVY_CONCURRENCY = 2
+HEAVY_SYNC = threading.BoundedSemaphore(HEAVY_CONCURRENCY)
 
 
 def _job_update(job, **fields):
@@ -68,6 +70,38 @@ def _job_pop(job, key, default=None):
         return job.pop(key, default)
 
 
+def stop_procs(procs, timeout, kill_wait=False):
+    """终止一组子进程：terminate 后等 timeout 秒，仍存活则 kill；kill_wait 时再等一轮。"""
+    alive = []
+    for p in procs:
+        if p is None:
+            continue
+        try:
+            if p.poll() is None:
+                alive.append(p)
+        except Exception:
+            # 与原 http_server 清理路径一致：poll 异常时仍尝试 wait/kill。
+            alive.append(p)
+    for p in alive:
+        try:
+            p.terminate()
+        except Exception:
+            pass
+    for p in alive:
+        try:
+            p.wait(timeout=timeout)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+            if kill_wait:
+                try:
+                    p.wait(timeout=timeout)
+                except Exception:
+                    pass
+
+
 # 输出名分配与临时文件清理需串行，避免并发写入互相覆盖。
 OUTPUT_NAME_LOCK = threading.Lock()
 
@@ -97,10 +131,10 @@ PARALLEL_LOCK = threading.Lock()
 # 内存缓存一份，避免 /api/jobs 每秒轮询都读盘。
 _PARALLEL_CACHE = None
 
-# 并发槽位：heavy（7z/xz 等自带多线程）用界面配置上限，多开只增抢核；light（单线程）按核数放宽。
+# 并发槽位：heavy 按配置上限，light 按核数放宽。
 LIGHT_MAX = 16          # light 上限，防止核数很多时一次起太多进程
 LIGHT_TASK_MB = 160
-# heavy 任务（7z/xz/zstd 等）峰值内存较大，按可用内存预算动态收缩并发，避免换页或 OOM。
+# heavy 按可用内存预算动态收缩并发，避免 OOM。
 HEAVY_TASK_MB = int(os.environ.get("YUZIP_HEAVY_TASK_MB", "512"))
 HEAVY_FMTS = frozenset((
     "7z", "xz", "txz", "tar.xz", "bz2", "tbz2", "tar.bz2",
@@ -111,7 +145,7 @@ _JOB_QUEUE = collections.deque()
 _RUNNING = 0
 _RUNNING_LIGHT = 0
 _MEM_CACHE = None      # (monotonic, 可用内存 MB)，避免轮询反复读 /proc
-# 下列缓存用 OrderedDict 实现真 LRU：命中 move_to_end，超限淘汰最久未用项。均在 _CACHE_LOCK 下访问。
+# 以下缓存用 OrderedDict 实现 LRU，均在 _CACHE_LOCK 下访问。
 _FORMAT_CACHE = collections.OrderedDict()
 _FORMAT_CACHE_MAX = 256  # 缓存上限，防止长期运行后无限增长
 # 前缀探测要读尾部 64 KiB，按 (大小, mtime_ns) 缓存。
@@ -120,12 +154,12 @@ _ZIP_PREFIX_CACHE_MAX = 256
 # RAR 前缀探测要扫描最多 4 MiB，同样按 (大小, mtime_ns) 缓存。
 _RAR_PREFIX_CACHE = collections.OrderedDict()
 _RAR_PREFIX_CACHE_MAX = 256
-# ZIP 是否需代码页修复按 (realpath, 大小, mtime_ns) 缓存，避免同一次解压在列目录、体积守卫、代码页探测里反复全量扫中央目录。
+# ZIP 代码页修复需求按 (realpath, 大小, mtime_ns) 缓存。
 _CODEPAGE_CACHE = collections.OrderedDict()
 _CODEPAGE_CACHE_MAX = 128
 
 def _lru_get(cache, key, miss=None):
-    """命中则把 key 移到末尾并返回 (True, value)；未命中返回 (False, miss)。须持锁调用。"""
+    """命中则移到末尾并返回 (True, value)，未命中返回 (False, miss)。须持锁。"""
     if key in cache:
         cache.move_to_end(key)
         return True, cache[key]
@@ -168,7 +202,7 @@ def set_parallel(n):
     return n
 
 def cpu_count():
-    """可用 CPU 数：优先按进程亲和性取，容器/cgroup 限制下也能拿到真实核数。"""
+    """可用 CPU 数：优先按进程亲和性取，兼容容器/cgroup 限制。"""
     try:
         n = len(os.sched_getaffinity(0))
     except (AttributeError, OSError):
@@ -176,7 +210,7 @@ def cpu_count():
     return max(1, n)
 
 def available_mb():
-    """Linux 可用内存 MB，取不到返回 None。缓存 2 秒，避免轮询反复读 /proc。"""
+    """Linux 可用内存 MB，取不到返回 None；缓存 2 秒。"""
     global _MEM_CACHE
     now = time.monotonic()
     with _yz_config._CACHE_LOCK:
@@ -196,7 +230,7 @@ def available_mb():
     return value
 
 def light_limit(running_heavy=0):
-    """light 并发上限：heavy 吃核，按「heavy 数 + 1」平分；内存紧张时收缩防 OOM。"""
+    """light 并发上限：按 heavy 数 + 1 平分，内存紧张时收缩。"""
     cores = cpu_count()
     limit = min(LIGHT_MAX, cores)
     free = available_mb()
@@ -207,7 +241,7 @@ def light_limit(running_heavy=0):
     return max(1, limit)
 
 def heavy_limit():
-    """heavy 并发上限：界面配置值再按可用内存预算收缩，最低保留 1 个；取不到内存时只看配置。"""
+    """heavy 并发上限：配置值按可用内存预算收缩，最低 1；取不到内存只看配置。"""
     limit = get_parallel()
     free = available_mb()
     if free is not None and free > 0:
@@ -215,7 +249,7 @@ def heavy_limit():
     return max(1, limit)
 
 def parse_threads(value):
-    """把前端线程数参数收敛成 int；0/空/非法都视为「自动」（0），数值夹在 1..16×核数。"""
+    """线程数参数收敛为 int：0/空/非法视为自动（0），范围 1..16×核数。"""
     try:
         if value in (None, "", 0, "0"):
             return 0
@@ -225,10 +259,10 @@ def parse_threads(value):
     return max(1, min(n, 16 * cpu_count()))
 
 def job_slot_kind(fn, params):
-    """按格式/线程数判断槽位类别：heavy 自身多线程占满核，light 单线程可多开。不嗅探文件。"""
+    """按格式/线程数判断槽位类别（heavy/light）；不嗅探文件。"""
     name = getattr(fn, "__name__", "")
     if name == "do_extract":
-        # -mmt 来自用户线程选择：显式 1 线程才可多开，自动/多线程会吃满核，必须随解压包一起限并发，否则多个 light 解压各占全核导致超订阅。
+        # 仅显式 1 线程才可多开；自动/多线程随包限并发，防超订阅。
         return "light" if parse_threads(params.get("threads")) == 1 else "heavy"
     if name != "do_archive":
         return "light"
