@@ -2748,7 +2748,7 @@ async function startExtractNow(automatic = false) {
   const options = onceOptions();
   try {
     if (cfg?.canRequestAccess) {
-      const remove = currentSettings().deleteOriginal && !options.keepOriginal && listing?.selectAll;
+      const remove = !options.keepOriginal && listing?.selectAll;
       if (!await ensureExtractAccess([path], dest, remove)) return;
       if (extractSelection().length !== 1 || currentExtractPath() !== path || listing !== originalListing ||
           dest !== $('extract-dest').value.trim() || options.keepOriginal !== onceOptions().keepOriginal) {
@@ -2928,7 +2928,7 @@ async function onBatchExtract() {
     const options = onceOptions();
     const dest = $('extract-dest').value.trim();
     if (cfg?.canRequestAccess && !await ensureExtractAccess(paths, dest,
-        currentSettings().deleteOriginal && !options.keepOriginal)) return;
+        !options.keepOriginal)) return;
     const prePayload = {
       paths,
       dest: dest || null,
@@ -3687,9 +3687,9 @@ function resetOnceOptions(preserve = false) {
   if (!onceEdited.has('once-pair-volumes')) $('once-pair-volumes').checked = s.pairVolumes;
   if (!onceEdited.has('once-hidden')) $('once-hidden').checked = s.detectHiddenArchives;
   if (!onceEdited.has('once-carriers')) $('once-carriers').checked = s.keepHiddenCarriers;
-  if (!onceEdited.has('once-keep') || !s.deleteOriginal) $('once-keep').checked = !s.deleteOriginal;
-  $('once-keep').disabled = !s.deleteOriginal;
-  $('once-keep').title = s.deleteOriginal ? '' : '默认保留。只有在设置中开启删除原始压缩包后才可调整。';
+  if (!onceEdited.has('once-keep')) $('once-keep').checked = !s.deleteOriginal;
+  $('once-keep').disabled = false;
+  $('once-keep').title = '';
   $('limit-summary').textContent = '最多 ' + s.recursiveDepth + ' 层 · ' + s.recursiveLimit + ' 个内层包 · ' +
     (s.nestedBudgetMiB ? s.nestedBudgetMiB + ' MiB' : '无额外体积上限');
   updateDestination();
@@ -3864,7 +3864,8 @@ $('preview-files').onclick = async () => {
   $('preview-files').disabled = true;
   try {
     const dest = $('extract-dest').value.trim();
-    if (cfg?.canRequestAccess && !await ensureExtractAccess([path], dest, false)) return;
+    // 预览只验证压缩包读取权限，不提前申请目标目录/写入权限。
+    if (cfg?.canRequestAccess && !await ensureAccess({files:[path]})) return;
     if (!listing || path !== currentExtractPath() || dest !== $('extract-dest').value.trim()) return;
     const r = await api('/api/preview','POST',{path, dest,
       codepage:$('codepage').value,...cachedPasswordFor(path),...selection},60000);

@@ -2062,8 +2062,9 @@ def do_extract(job, params):
                     "recursiveDepth", "recursiveLimit", "nestedBudgetMiB", "protectResources", "pairVolumes"):
             if key in options:
                 settings[key] = _yz_settings._coerce_setting(key, options[key])
-        if options.get("keepOriginal"):
-            settings["deleteOriginal"] = False
+        # 本次保留原包可双向覆盖全局删除设置：未传时沿用设置，明确传布尔值时以本次为准。
+        if isinstance(options.get("keepOriginal"), bool):
+            settings["deleteOriginal"] = not options["keepOriginal"]
     if job.get("_retry_nested"):
         settings["deleteOriginal"] = False
         if job.get("_retry_identity"):
@@ -2509,8 +2510,7 @@ def _discard_job_stage(job):
 def preview_overwrite(data, entries, uid):
     path = data["path"]
     container = _yz_pathutil.safe_path((data.get("dest") or "").strip() or os.path.dirname(path))
-    if _yz_acl.acl_denied(container, uid, "write"):
-        raise ValueError("没有目标目录写入权限")
+    # 预览只读查看同名目标，不要求/申请目标目录写入权限；写入权限留到点击解压时再处理。
     layout = _smart_layout(path, {"autoRename": False}, container, entries, None)
     target = layout["final"]
     _yz_pathutil.recheck_path(target)
