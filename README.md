@@ -8,7 +8,7 @@
 
 ## 安装
 
-在 fnOS 应用中心手动安装与处理器匹配的 FPK。当前版本为 `1.1.7`。安装包内置 Python 3.12 和 7-Zip，无需单独安装 Python。
+在 fnOS 应用中心手动安装与处理器匹配的 FPK。当前版本为 `1.1.6`。安装包内置 Python 3.12 和 7-Zip，无需单独安装 Python。
 
 | 设备 | 安装包 |
 |---|---|
@@ -202,7 +202,7 @@ YUZIP_ARCHS=x86 YUZIP_NOSIGN=1 ./build.sh
 如果 Windows 版 fnpack 打出的**未签名调试包**缺少执行权限，可运行以下脚本。它会原地修复启动脚本和内置程序的权限，并更新校验值。请按实际文件名替换示例路径。
 
 ```powershell
-python tools/fix_fpk_modes.py dist/com.yu.yuzip-1.1.7-x86.fpk
+python tools/fix_fpk_modes.py dist/com.yu.yuzip-1.1.6-x86.fpk
 ```
 
 ## 测试
@@ -238,7 +238,7 @@ python3 tools/tests-uninstall.py
 
 浏览器回归使用 Playwright 和模拟飞牛宿主。安装 Playwright 和 Chromium 后在仓库根目录执行 `node tools/test_browser.cjs`。可用环境变量 `YUZIP_CHANNEL=chrome` 指定本机 Chrome。测试覆盖两项外观的四种组合、保存失败恢复、主题跟随、取消文件选择、移动端按钮位置、3 万项列表和筛选后反选。
 
-设置 `YUZIP_WEBKIT=1` 可用 Playwright WebKit 运行相同流程，包括没有主题事件总线时的移动端模拟。Linux x86 构建后可运行 `python3 tools/smoke_fpk.py dist/com.yu.yuzip-1.1.7-x86.fpk` 验证未签名包的启动与接口。`python3 tools/bench-extract.py --runs 5` 报告耗时中位数、P95、Python 和子进程 CPU、峰值 RSS 及块 I/O。峰值是各自进程的高水位，不能相加当作同时占用量。
+设置 `YUZIP_WEBKIT=1` 可用 Playwright WebKit 运行相同流程，包括没有主题事件总线时的移动端模拟。Linux x86 构建后可运行 `python3 tools/smoke_fpk.py dist/com.yu.yuzip-1.1.6-x86.fpk` 验证未签名包的启动与接口。`python3 tools/bench-extract.py --runs 5` 报告耗时中位数、P95、Python 和子进程 CPU、峰值 RSS 及块 I/O。峰值是各自进程的高水位，不能相加当作同时占用量。
 
 主回归套件覆盖 220 项，缺少 zstd 支持时会跳过相关用例。另有 73 项功能测试、14 项前端测试和 7 项卸载测试，覆盖自解压包验密、按账号保存设置、选择性解压、批次复用、分卷配对、内层重试、累计展开上限、多层隐写包清理及卸载后保留或删除数据。完整检查流程见 [CI 配置](.github/workflows/ci.yml)。
 
