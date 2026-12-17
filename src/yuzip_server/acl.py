@@ -410,7 +410,8 @@ def authorizations(uid, revoke=None, *, admin=False, shared=False):
 
 
 # 飞牛的单文件授权不进目录列表。客户端路径只用来定位文件，绝不能当作授权证明。
-# 只接受应用账号有显式 Linux 读 ACL 的普通文件，绑定登录 UID 和文件身份，不授予父目录。
+# 只接受应用账号有显式读权限的普通文件（兼容旧版 POSIX ACL 与新版 trimafs/Windows ACL），
+# 绑定登录 UID 和文件身份，不授予父目录。
 _FILE_GRANTS = collections.OrderedDict()
 _FILE_LOCK = threading.Lock()
 
@@ -427,11 +428,22 @@ def _package_read_acl(path):
         user = os.geteuid()
         if not user or not os.access(path, os.R_OK):
             return False
-        raw = os.getxattr(path, "system.posix_acl_access", follow_symlinks=False)
+        try:
+            raw = os.getxattr(path, "system.posix_acl_access", follow_symlinks=False)
+        except OSError:
+            raw = b""
         # Linux POSIX ACL xattr v2, ACL_USER = 2, ACL_READ = 4。普通 world-readable 不足以证明授权。
-        return raw[:4] == b"\x02\x00\x00\x00" and any(
-            tag == 2 and who == user and perm & 4
-            for tag, perm, who in struct.iter_unpack("<HHI", raw[4:]))
+        if raw[:4] == b"\x02\x00\x00\x00" and any(
+                tag == 2 and who == user and perm & 4
+                for tag, perm, who in struct.iter_unpack("<HHI", raw[4:])):
+            return True
+        # fnOS 1.2+ 改用 Windows ACL / trimafs，显式授权落在 system.trim_acl（格式未公开）。
+        # 仅在存在独立于 POSIX ACL 的 trim 属性且内核实际允许应用账号读取时放行，避免把 world-readable 当授权。
+        try:
+            trim = os.getxattr(path, "system.trim_acl", follow_symlinks=False)
+        except OSError:
+            trim = b""
+        return bool(trim) and trim != raw and os.access(path, os.R_OK)
     except (AttributeError, OSError, struct.error):
         return False
 

@@ -24,7 +24,7 @@ async function startExtractNow(automatic = false) {
   const options = onceOptions();
   try {
     if (cfg?.canRequestAccess) {
-      const remove = currentSettings().deleteOriginal && !options.keepOriginal && listing?.selectAll;
+      const remove = !options.keepOriginal && listing?.selectAll;
       if (!await ensureExtractAccess([path], dest, remove)) return;
       if (extractSelection().length !== 1 || currentExtractPath() !== path || listing !== originalListing ||
           dest !== $('extract-dest').value.trim() || options.keepOriginal !== onceOptions().keepOriginal) {
@@ -204,7 +204,7 @@ async function onBatchExtract() {
     const options = onceOptions();
     const dest = $('extract-dest').value.trim();
     if (cfg?.canRequestAccess && !await ensureExtractAccess(paths, dest,
-        currentSettings().deleteOriginal && !options.keepOriginal)) return;
+        !options.keepOriginal)) return;
     const prePayload = {
       paths,
       dest: dest || null,

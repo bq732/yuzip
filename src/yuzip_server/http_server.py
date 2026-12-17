@@ -617,7 +617,7 @@ def _post_authorizations(handler, data, uid):
             if action == "check-delete":
                 if not _yz_acl.may_remove_original(path, uid):
                     raise ValueError("没有原包写入、删除或所在目录写入权限，请选择「本次保留原包」并重试")
-            elif _yz_acl._single_file(path, uid, verify=action == "verify"):
+            elif _yz_acl._single_file(path, uid, verify=action in ("verify", "check-files")):
                 verified.append(path)
         _yz_http_helpers.json_response(handler, 200, {"ok": True, "files": verified})
         return

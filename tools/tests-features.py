@@ -219,6 +219,9 @@ def _settings_ui_autosave_contract():
     assert "pairVolumes: $('once-pair-volumes').checked" in archive_js
     assert "onceEdited.has('once-protect-resources')" in workspace_js
     assert "onceEdited.has('once-pair-volumes')" in workspace_js
+    assert "once-keep').disabled = !s.deleteOriginal" not in workspace_js
+    assert "ensureExtractAccess([path], dest, false)" not in workspace_js
+    assert "ensureAccess({files:[path]})" in workspace_js
     css = open(os.path.join(ROOT_SRC, "style.css"), encoding="utf-8").read()
     assert "#set-recursive-limit{width:120px;max-width:120px}" in css
     assert "修改后自动保存" in html, html[html.find("panel-settings"):html.find("panel-settings")+500]
@@ -1939,6 +1942,19 @@ def _file_grants():
         assert verify() == [arc]
         assert not acl.acl_denied(arc, 8022)
         assert acl.acl_denied(arc, 8023) and acl.acl_denied(arc, 8022, "write")
+        # 手动路径/文件管理器打开走 check-files：同样完成单文件 ACL 验证并登记
+        with acl._FILE_LOCK:
+            acl._FILE_GRANTS.clear()
+        assert acl.acl_denied(arc, 8022)
+        check = _new_api("authorizations", dict(action="check-files", paths=[arc], uid=8023))["files"]
+        assert check == [arc] and not acl.acl_denied(arc, 8022)
+        # fnOS 1.2+ 使用 system.trim_acl（无 POSIX ACL xattr）时按内核实际读权限放行
+        with acl._FILE_LOCK:
+            acl._FILE_GRANTS.clear()
+        attrs.side_effect = lambda p, name, follow_symlinks=False: (
+            OSError("no posix acl") if name == "system.posix_acl_access" else b"trim-acl")
+        assert verify() == [arc] and not acl.acl_denied(arc, 8022)
+        attrs.side_effect = None
         assert acl.acl_denied(str(folder), 8022) and acl.acl_denied(str(sibling), 8022)
         assert _new_api("list", {"path":arc})["entries"]
         attrs.return_value = b""
