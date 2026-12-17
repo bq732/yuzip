@@ -2072,6 +2072,9 @@ def do_extract(job, params):
         job["_budget"] = settings["nestedBudgetMiB"] * 1024 ** 2
         job["_expanded"] = 0
     original = _yz_nested._original_identity(params.get("path")) if settings.get("deleteOriginal") else None
+    if original and not params.get("members") and not params.get("_nested"):
+        if os.path.islink(params["path"]) or not _yz_acl.may_remove_original(original[0], params.get("uid")):
+            raise ValueError("没有原包写入、删除或所在目录写入权限，请选择「本次保留原包」并重试")
     try:
         result, eff_params, new_files = _extract_with_auto_password(job, params, settings)
         if result and not params.get("_nested"):

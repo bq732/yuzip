@@ -600,15 +600,36 @@ def _post_list_page(handler, data, uid):
 @_value_error_as_400
 def _post_authorizations(handler, data, uid):
     action = data.get("action", "list")
-    path = None
-    if action == "revoke":
-        content_type = handler.headers.get("Content-Type", "").split(";")[0].strip().lower()
-        path = data.get("path")
-        if content_type != "application/json" or not isinstance(path, str) or not path:
-            raise ValueError("请指定要撤销的个人授权目录")
-    elif action != "list":
+    admin = handler.headers.get("X-Trim-Isadmin", "").lower() == "true"
+    if action != "list" and handler.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
+        raise ValueError("请使用 JSON 请求")
+    if action in ("verify", "check-files", "check-delete"):
+        paths = data.get("paths")
+        if not isinstance(paths, list) or not 1 <= len(paths) <= 200:
+            raise ValueError("一次请检查 1–200 项路径")
+        verified = []
+        for raw in paths:
+            path = _yz_pathutil.safe_path(raw)
+            if path != raw or "\0" in path:
+                raise ValueError("请使用规范路径，不要使用符号链接")
+            if action == "check-delete":
+                if not _yz_acl.may_remove_original(path, uid):
+                    raise ValueError("没有原包写入、删除或所在目录写入权限，请选择「本次保留原包」并重试")
+            elif _yz_acl._single_file(path, uid, verify=action == "verify"):
+                verified.append(path)
+        _yz_http_helpers.json_response(handler, 200, {"ok": True, "files": verified})
+        return
+    if action not in ("list", "revoke", "revoke-shared"):
         raise ValueError("未知的授权操作")
-    _yz_http_helpers.json_response(handler, 200, _yz_acl.authorizations(uid, path))
+    shared = action == "revoke-shared"
+    if shared and not admin:
+        _yz_http_helpers.error(handler, 403, "只有飞牛管理员能撤销共享授权")
+        return
+    path = None if action == "list" else data.get("path")
+    if action != "list" and (not isinstance(path, str) or not path):
+        raise ValueError("请指定要撤销的授权目录")
+    result = _yz_acl.authorizations(uid, path, admin=admin, shared=shared)
+    _yz_http_helpers.json_response(handler, 200, result)
 
 
 # do_POST 路由表：path → 处理函数(handler, data, uid)。

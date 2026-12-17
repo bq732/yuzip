@@ -12,7 +12,7 @@ from . import config as _yz_config
 
 def valid_uid(uid):
     """网关 uid 必须是纯数字（避免 isdigit 接受 unicode 数字）。"""
-    return bool(re.fullmatch(r"[0-9]+", str(uid or "")))
+    return bool(re.fullmatch(r"[0-9]+", str(uid if uid is not None else "")))
 JOBS = {}
 JOBS_LOCK = threading.Lock()
 # 同步重接口（列目录/预检/探测）共用的 7z 并发槽位；多包预检内部也逐包占用同一上限。

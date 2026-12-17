@@ -12,11 +12,15 @@ const path = require('node:path');
     let paged = false, recovered = false;
     let submitted, browsed = 0, rejectStyle = false;
     const settings = {deleteOriginal:true,defaultFormat:'7z'};
-    const grants = new Set(), asked = [];
-    await page.exposeFunction('authorize', (folder, explicit) => {
-      if (!explicit) asked.push(folder);
-      if (folder.endsWith('/拒绝')) return false;
-      if (!folder.endsWith('/未确认')) grants.add(folder);
+    const grants = new Set(), files = new Set(), shared = new Set(['/vol1/shared']), asked = [];
+    let admin = false, denyDelete = false, deleteChecks = 0;
+    await page.exposeFunction('authorize', (p, explicit, kind) => {
+      if (!explicit) asked.push(p);
+      if (p.includes('/拒绝')) return false;
+      if (!p.includes('/未确认')) {
+        const target = kind === 'shared' ? shared : kind === 'file' || (!kind && /\.(zip|7z|txt)$/.test(p)) ? files : grants;
+        target.add(p);
+      }
       return true;
     });
     page.on('pageerror', e => errors.push(e.message));
@@ -32,9 +36,14 @@ const path = require('node:path');
         if (name === 'api/authorizations') {
           const body = r.request().postDataJSON();
           if (body.action === 'revoke') grants.delete(body.path);
-          obj.available = true;
-          obj.items = [...grants].map(path=>({path,personal:true}));
-          obj.items.push({path:'/vol1/shared',personal:false});
+          if (body.action === 'revoke-shared' && admin) shared.delete(body.path);
+          if (body.action === 'verify' || body.action === 'check-files') obj.files = body.paths.filter(p => files.has(p));
+          if (body.action === 'check-delete') {
+            deleteChecks++;
+            if (denyDelete) return r.fulfill({status:400,json:{ok:false,error:'原包不可写，请选择「本次保留原包」'}});
+          }
+          Object.assign(obj,{available:true,admin,sharedAvailable:true,
+            items:[...[...grants].map(path=>({path,personal:true})),...[...shared].map(path=>({path,personal:false}))]});
         }
         if (name === 'api/jobs') obj.jobs = [];
         if (name === 'api/browse') browsed++;
@@ -81,11 +90,27 @@ const path = require('node:path');
             window.options = opts;
             return window.pick;
           }
-          async authorizeUserFile(path){ return {data:await window.authorize(path,false)} }
+          async authorizeUserFile(path){
+            const ok = await window.authorize(path,false);
+            return {code:0,data:ok ? (window.legacy ? true : [path]) : false};
+          }
+          async authorizeSharedFile(path){
+            await window.authorize(path,false,'shared');
+            return {code:0,data:[path]};
+          }
+          async pickSharedFile(opts){
+            if ('directory' in opts) throw Error('host decides directory');
+            for (const p of window.pick) await window.authorize(p,true,'shared');
+            return {code:0,data:window.pick};
+          }
           async pickUserFile(opts){
-            if (!opts.directory) throw Error('expected directory picker');
-            for (const path of window.pick) await window.authorize(path,true);
-            return {data:window.pick};
+            if (window.legacy) throw Error('pickUserFile requires appApi >= v1.0');
+            if (!window.pick) throw {msg:'Cancelled'};
+            window.options = opts;
+            for (const p of window.pick) {
+              if (!await window.authorize(p,true,opts.directory ? 'dir':'file')) return {code:1,msg:'拒绝'};
+            }
+            return {code:0,data:window.pick};
           }
         }`
       });
@@ -205,7 +230,8 @@ const path = require('node:path');
     const cta = await page.locator('#btn-extract').boundingBox();
     assert(cta.y + cta.height <= (await page.locator('#tab-extract').boundingBox()).y);
     await page.setViewportSize({width:1366,height:768});
-    await Promise.all([page.waitForResponse('**/api/extract'),page.click('#btn-extract')]);
+    await Promise.all([page.waitForResponse('**/api/extract'), page.waitForResponse('**/api/jobs?**'),
+      page.click('#btn-extract')]);
     assert.equal(submitted.options.keepOriginal,true);
     assert.deepEqual(submitted.selection,{id:'test-ref',ids:[29999],exclude:true});
     assert(!('members' in submitted));
@@ -227,7 +253,8 @@ const path = require('node:path');
     await page.waitForSelector('#alert-modal:not([hidden])');
     assert.match(await page.textContent('#alert-message'),/file.txt/);
     await page.click('#alert-ok');
-    await Promise.all([page.waitForResponse('**/api/extract'),page.click('#btn-extract')]);
+    await Promise.all([page.waitForResponse('**/api/extract'), page.waitForResponse('**/api/jobs?**'),
+      page.click('#btn-extract')]);
     assert.deepEqual(submitted.selection,{id:'page-ref',ids:[200,3100],exclude:true});
     await page.click('#tab-tasks');
     await page.click('#restore-list button');
@@ -236,6 +263,9 @@ const path = require('node:path');
     await page.waitForSelector('#alert-modal:not([hidden])');
     assert.match(await page.textContent('#alert-message'),/before.txt.恢复/);
     assert.equal(recovered,true);
+    await page.click('#alert-ok');
+    await page.click('#tab-extract');
+    await page.waitForLoadState('networkidle');
     await page.addInitScript(() => {
       Object.defineProperty(navigator,'userAgent',{value:'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148'});
     });
@@ -269,26 +299,33 @@ const path = require('node:path');
     };
     await page.setViewportSize({width:360,height:750});
     await pick('#btn-pick',['/vol1/u/abc/a.zip','/vol1/u/abc/b.7z','/vol1/shared/c.zip']);
-    assert.deepEqual(asked,['/vol1/u/abc']);
+    assert.deepEqual(asked,[]);
     assert.match(await page.textContent('#extract-chips'),/b.7z/);
-    await pick('#btn-pick',['/vol1/u/abc/sub/d.zip']);
-    assert.equal(asked.length,1);
+    await pick('#btn-pick',[]);
     await pick('#btn-pick',['/vol1/u/拒绝/no.zip']);
     await pick('#btn-pick',['/vol1/u/未确认/no.zip']);
-    await pick('#btn-pick',['/vol1/never.zip']);
-    assert.equal(asked.length,3);
-    assert.doesNotMatch(await page.textContent('#extract-chips'),/no.zip|never.zip/);
+    assert.deepEqual(asked,['/vol1/u/未确认']);
+    assert.doesNotMatch(await page.textContent('#extract-chips'),/no.zip/);
     assert(await page.isHidden('#browse-modal'));
+    await page.evaluate(()=>{window.legacy=true});
+    await pick('#btn-pick',['/vol1/u/abc/a.zip','/vol1/u/abc/b.7z']);
+    await pick('#btn-pick',['/vol1/u/abc/sub/d.zip']);
+    assert.deepEqual(asked,['/vol1/u/未确认','/vol1/u/abc']);
+    await page.evaluate(()=>{window.legacy=false});
+    await pick('#btn-pick',['/vol1/u/split/media.7z.001']);
+    assert.equal(asked.at(-1),'/vol1/u/split');
     await page.click('#tab-create');
-    await pick('#btn-pick-src-dir',['/vol1/u/abcd/子目录','/vol1/u/abcd']);
-    assert.deepEqual(await page.evaluate(()=>window.options),{multiple:true,directory:true});
-    assert.equal(asked.length,4);
-    assert.equal(asked.at(-1),'/vol1/u/abcd');
+    await pick('#btn-pick-src-dir',['/vol1/u/abcd']);
+    assert.deepEqual(await page.evaluate(()=>[window.options.multiple,window.options.directory]),[false,true]);
     await pick('#btn-pick-out',['/vol1/u/拒绝']);
     assert.equal(await page.inputValue('#archive-out'),'');
     await pick('#btn-pick-out',['/vol1/u/out']);
     assert.equal(await page.inputValue('#archive-out'),'/vol1/u/out');
-    assert.equal(asked.at(-1),'/vol1/u/out');
+    assert.equal(asked.length,3);
+    await page.fill('#src-path','/vol1/u/手输目录\n/vol1/u/文件.txt');
+    await page.click('#btn-add-src');
+    await page.waitForFunction(()=>document.querySelector('#src-path').value==='');
+    assert(grants.has('/vol1/u/手输目录') && files.has('/vol1/u/文件.txt'));
     await page.click('#tab-settings');
     assert.equal(await page.locator('#panel-settings .card h2').nth(1).textContent(),'授权管理');
     await page.click('.authorizations.folded .fold');
@@ -296,7 +333,19 @@ const path = require('node:path');
     await pick('#grant-add',[longPath]);
     assert((await page.textContent('#grant-list')).includes(longPath));
     assert.equal(await page.locator('#grant-list a').count(),0);
-    assert.equal(await page.locator('#grant-list button').count(),4);
+    assert.equal(await page.locator('#grant-list button').count(),grants.size);
+    assert(await page.isHidden('#grant-shared'));
+    admin = true;
+    await page.click('#grant-refresh');
+    await page.waitForSelector('#grant-shared:visible');
+    await pick('#grant-shared',['/vol1/公共']);
+    assert(shared.has('/vol1/公共'));
+    await page.fill('#grant-path','/vol1/手动共享');
+    await page.click('#grant-shared');
+    await page.getByRole('button',{name:'撤销共享授权 /vol1/手动共享',exact:true}).click();
+    await page.click('#size-confirm-ok');
+    await page.waitForSelector('#grant-refresh:enabled');
+    assert(!shared.has('/vol1/手动共享') && shared.has('/vol1/公共'));
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
     const revoke = page.getByRole('button',{name:'撤销授权 /vol1/u/abc',exact:true});
     await revoke.click();
@@ -307,15 +356,36 @@ const path = require('node:path');
     await revoke.waitFor({state:'detached'});
     assert(!grants.has('/vol1/u/abc'));
     assert(grants.has('/vol1/u/abcd'));
-    grants.clear();
+    grants.clear(); admin = false;
     await page.click('#grant-refresh');
     await page.waitForSelector('#grant-list button',{state:'detached'});
     await page.goto('http://yuzip.test/index.html?path=/vol1/u/来自文件管理器/doc.zip',{waitUntil:'networkidle'});
-    assert.equal(asked.at(-1),'/vol1/u/来自文件管理器');
+    assert.equal(asked.at(-1),'/vol1/u/来自文件管理器/doc.zip');
     assert.match(await page.textContent('#extract-chips'),/doc.zip/);
     await page.goto('http://yuzip.test/index.html?path=/vol1/u/拒绝/doc.zip',{waitUntil:'networkidle'});
     assert.equal(await page.textContent('#extract-chips'),'');
-    console.log('PASS directory selection, parent deduplication, decline, gateway confirmation, add, refresh and revoke');
+    await page.fill('#open-path','/vol1/手输/in.zip');
+    await page.click('#btn-list');
+    await page.waitForSelector('#btn-extract:enabled');
+    assert(files.has('/vol1/手输/in.zip'));
+    await page.fill('#extract-dest','/vol1/指定输出');
+    if (await page.isChecked('#once-keep')) await page.uncheck('#once-keep');
+    const before = deleteChecks;
+    submitted = null;
+    denyDelete = true;
+    await page.click('#btn-extract');
+    await page.waitForSelector('#alert-modal:not([hidden])');
+    assert.match(await page.textContent('#alert-message'),/保留原包/);
+    assert.equal(deleteChecks,before + 1);
+    assert.equal(submitted,null);
+    assert(grants.has('/vol1/指定输出') && grants.has('/vol1/手输'));
+    await page.click('#alert-ok');
+    await page.check('#once-keep');
+    await Promise.all([page.waitForResponse('**/api/extract'), page.waitForResponse('**/api/jobs?**'),
+      page.click('#btn-extract')]);
+    assert.equal(deleteChecks,before + 1);
+    assert(submitted.options.keepOriginal);
+    console.log('PASS direct file and folder grants, manual input, old host, shared administration, revoke and delete preflight');
     assert.deepEqual(errors,[]);
     console.log('PASS four appearance combinations, reload, failed save, fnOS theme, cancel, vault, settings, 9 widths, keep original, 30k tree, paged search, selection, overwrite preview, recovery and mobile theme without event bus');
   } finally {

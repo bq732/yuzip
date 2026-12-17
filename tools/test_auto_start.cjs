@@ -250,6 +250,7 @@ test('主题跟随飞牛，手动固定时忽略宿主变化', async () => {
 
 test('飞牛取消选择不补弹，接口失败仍可使用内置浏览器', async () => {
   const ctx = setup();
+  ctx.grantBusy = false;
   ctx.app = { pickFile: async () => [] };
   const file = path.join(__dirname, '../src/app_modules/12-browser.js');
   vm.runInContext(fs.readFileSync(file, 'utf8'), ctx);

@@ -206,7 +206,10 @@ $('preview-files').onclick = async () => {
   const selection = listing.paged ? pageSelection() : listing.selectAll ? {} : {members:[...listing.selected]};
   $('preview-files').disabled = true;
   try {
-    const r = await api('/api/preview','POST',{path, dest:$('extract-dest').value.trim(),
+    const dest = $('extract-dest').value.trim();
+    if (cfg?.canRequestAccess && !await ensureExtractAccess([path], dest, false)) return;
+    if (!listing || path !== currentExtractPath() || dest !== $('extract-dest').value.trim()) return;
+    const r = await api('/api/preview','POST',{path, dest,
       codepage:$('codepage').value,...cachedPasswordFor(path),...selection},60000);
     const scope = r.limited ? '仅检查前 5000 个文件，至少 ' : '发现 ';
     showAlert('覆盖清单', r.target + '\n' + scope + r.count + ' 个同名文件' +

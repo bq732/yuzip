@@ -473,8 +473,9 @@ def _apply_post_extract_options(job, params, result, new_files, settings, origin
         try:
             identity = _original_identity(orig)
             orig_real = identity[0]
-            if (identity != original or os.path.islink(orig)
-                    or _yz_acl.acl_denied(os.path.dirname(orig_real), params.get("uid"), "write")):
+            if (not complete or identity != original or os.path.islink(orig)
+                    or not _yz_acl.may_remove_original(orig_real, params.get("uid"))
+                    or _original_identity(orig) != original):
                 complete = False
         except Exception:
             orig_real = ""

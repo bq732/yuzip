@@ -157,7 +157,7 @@ def _test_extract_acl_checks_dest():
             # 只允许 dest 本身写入，父目录拒绝，模拟「授权目录根可写」。
             return os.path.realpath(path) == os.path.realpath(dest)
         return True  # 源文件可读
-    with acl_mocks(acl=acl, token='test', accessible=ROOT + '/a.7z:' + dest):
+    with acl_mocks(acl=acl, token=None, accessible=ROOT + '/a.7z:' + dest):
         server.do_extract(job(), {"path": ROOT+'/a.7z', "dest": dest, "uid": 1000})
         assert any(m == 'write' and os.path.realpath(p) == os.path.realpath(dest) for p, m in checked), \
             '应检查 dest 本身的写权限，实际检查了 %r' % checked
@@ -175,7 +175,7 @@ def _test_extract_acl_checks_final_folder():
         if mode == 'write':
             return os.path.realpath(path) != target
         return True
-    with acl_mocks(acl=acl, token='test', accessible=ROOT + '/a.7z:' + base):
+    with acl_mocks(acl=acl, token=None, accessible=ROOT + '/a.7z:' + base):
         try:
             server.do_extract(job(), {"path": ROOT+'/a.7z', "dest": base, "uid": 1000})
         except ValueError as exc:

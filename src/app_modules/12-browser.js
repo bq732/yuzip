@@ -9,17 +9,35 @@ function pickerCancelled(error) {
 }
 async function pickInto(target, directory, multiple) {
   if (app.isStandaloneWeb) return PICK_FAILED;
+  if (grantBusy) { toast('正在处理目录授权，请稍后重试'); return PICK_CANCELLED; }
   let picked;
-  try {
-    
-    picked = await app.pickFile({ multiple: !!multiple, directory: !!directory });
-  } catch (e) {
-    if (pickerCancelled(e)) return PICK_CANCELLED;
-    toast('飞牛选择器不可用，已切换至内置浏览器');
-    return PICK_FAILED;
+  let legacy = !cfg?.canRequestAccess || typeof app.pickUserFile !== 'function';
+  if (!legacy) {
+    try {
+      const res = await app.pickUserFile({multiple:!!multiple && !directory, directory:!!directory,
+        title:directory ? '选择文件夹' : '选择文件', okText:'选择并授权'});
+      picked = grantResult(res);
+    } catch (e) {
+      if (pickerCancelled(e)) return PICK_CANCELLED;
+      if (!grantUnavailable(e)) {
+        toast(e.msg || e.message || '飞牛未授予访问权限');
+        return PICK_CANCELLED;
+      }
+      legacy = true;
+    }
+  }
+  if (legacy) {
+    try {
+      picked = await app.pickFile({ multiple: !!multiple, directory: !!directory });
+    } catch (e) {
+      if (pickerCancelled(e)) return PICK_CANCELLED;
+      toast('飞牛选择器不可用，已切换至内置浏览器');
+      return PICK_FAILED;
+    }
   }
   if (!Array.isArray(picked) || !picked.length) return PICK_CANCELLED;
-  if (!await authorizeSelection(picked, directory)) return PICK_CANCELLED;
+  const request = directory ? {dirs:picked} : {files:picked};
+  if (!await ensureAccess({...request, picked:!legacy, legacy})) return PICK_CANCELLED;
   {
     if (target === $('open-path')) {
       // 选中的包进 chip（显示文件名），输入框不堆路径；已选的继续保留
@@ -303,7 +321,7 @@ for (const [btnId, target, isDir, multi] of [
 ]) {
   const btn = $(btnId);
   if (!btn) continue;
-  if (typeof app.pickFile === 'function') {
+  if (typeof app.pickUserFile === 'function' || typeof app.pickFile === 'function') {
     btn.onclick = async () => {
       if (btn.disabled) return;
       btn.disabled = true;
