@@ -149,15 +149,17 @@ server._AUTO_PWD_CACHE.clear()
 
 def _default_settings_off():
     s = server.get_settings()
-    for key in ("autoPassword", "autoStartFromOpen", "recursiveExtract",
-                "detectHiddenArchives", "keepHiddenCarriers", "deleteOriginal"):
+    # 外层开关默认关闭，内层默认值保持保守：耗性能或会删除文件的选项不默认开启
+    for key in ("autoPassword", "autoStartFromOpen", "recursiveExtract", "deleteOriginal",
+                "batchPassword", "protectResources", "pairVolumes",
+                "detectHiddenArchives", "keepHiddenCarriers"):
         assert s[key] is False, (key, s)
+    assert s["passwordOrder"] == "saved", s
     # 下级行为选项默认开启，仅在上层开关开启时生效
     assert s["autoPasswordCache"] is True and s["autoPasswordCacheTtl"] == 60, s
     assert s["cleanupNested"] is True, s
-    assert s["recursiveDepth"] == 3, s
-    assert s["recursiveLimit"] == 200, s
-    return "main switches default off; cache/cleanup sub-options default on"
+    assert s["recursiveDepth"] == 3 and s["recursiveLimit"] == 200 and s["nestedBudgetMiB"] == 0, s
+    return "outer switches and costly/deleting options default off; cache/cleanup sub-options default on"
 check("optional settings default off", _default_settings_off)
 
 
@@ -194,8 +196,13 @@ def _settings_ui_autosave_contract():
     for vault_id in ("vault-pass", "vault-label", "btn-vault-add", "vault-list"):
         assert panel.count('id="%s"' % vault_id) == 1, vault_id
     assert 'id="btn-save-settings"' not in html, "设置页不应保留手动保存按钮"
-    assert "识别并解压内层隐写包" in panel
-    assert "缓存已匹配密码" in panel
+    assert "识别并解压隐藏压缩包（较慢）" in panel
+    assert "记住已验证的密码" in panel
+    assert "同一批解压共用已验证密码" in panel
+    assert "一次批量解压的多个压缩包算同一批" in panel
+    assert "保留原始图片/视频" in panel
+    assert "隐写" not in panel and "递归解压" not in panel
+    assert "已取消授权" not in panel
     # 自动解压与密码：自动开始解压在自动尝试密码前面；缓存选项包裹在可隐藏容器内
     assert panel.index('id="set-auto-start"') < panel.index('id="set-auto-password"')
     assert 'id="auto-password-cache-options"' in panel
@@ -219,6 +226,8 @@ def _settings_ui_autosave_contract():
     assert "pairVolumes: $('once-pair-volumes').checked" in archive_js
     assert "onceEdited.has('once-protect-resources')" in workspace_js
     assert "onceEdited.has('once-pair-volumes')" in workspace_js
+    assert "识别并解压隐藏压缩包（较慢）" in extract_panel
+    assert "保留原始图片/视频" in extract_panel
     assert "once-keep').disabled = !s.deleteOriginal" not in workspace_js
     assert "ensureExtractAccess([path], dest, false)" not in workspace_js
     assert "ensureAccess({files:[path]})" in workspace_js
