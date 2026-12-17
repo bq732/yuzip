@@ -21,7 +21,7 @@ function buildEntryTree(entries) {
   const expandTop = entries.length <= 200;
   for (const e of entries) {
     const full = entryShownPath(e);
-    const parts = full.split('/').filter(Boolean);
+    const parts = full.split('/').filter(part => part && part !== '.');
     let node = root, acc = '';
     parts.forEach((part, i) => {
       acc = acc ? acc + '/' + part : part;

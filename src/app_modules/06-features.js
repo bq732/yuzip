@@ -128,13 +128,21 @@ async function saveFeatureSettings(patch) {
     else cfg.settings = patch;
     if (latestSettingsPatch === patch) {
       $('save-state').textContent = '已保存';
-      resetOnceOptions();
+      $('save-state').onclick = null;
+      updateFoldSummaries();
+      resetOnceOptions(true);
     }
   } catch (e) {
     if (latestSettingsPatch === patch) {
       renderSettingsForm();
       $('save-state').textContent = '未保存，点击重试';
-      $('save-state').onclick = () => { if (patch === latestSettingsPatch) saveFeatureSettings(patch).then(renderSettingsForm); };
+      $('save-state').onclick = () => {
+        if (patch !== latestSettingsPatch) return;
+        $('save-state').onclick = null;
+        settingsSaveChain = settingsSaveChain.then(() => saveFeatureSettings(patch)).then(() => {
+          if (patch === latestSettingsPatch) renderSettingsForm();
+        });
+      };
       toast('保存设置失败: ' + e.message);
     }
   }

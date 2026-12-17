@@ -31,9 +31,10 @@
       </button>
     </nav>
     <button id="theme-toggle" class="ghost" type="button" aria-label="切换主题">
-      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
         <path id="theme-icon"></path>
-      </svg><span id="theme-label">跟随飞牛</span>
+        <path class="half-disc" fill="currentColor" stroke="none" d="M12 6.55a5.45 5.45 0 0 1 0 10.9Z"/>
+      </svg><span id="theme-label">跟随系统</span>
     </button>
   </header>
 
@@ -289,15 +290,18 @@
         </div>
       </section>
 
-      <details class="card defaults"><summary>默认压缩与解压行为</summary>
-        <p class="hint">修改后自动保存，下次启动生效。</p>
+      <section class="card defaults">
+        <div class="card-head">
+          <div class="head-main"><h2>默认压缩与解压行为</h2></div>
+          <small id="defaults-state" role="status">修改后自动保存，下次打开生效</small>
+        </div>
         <div class="grid">
           <label>压缩格式<select id="pref-defaultFormat"></select></label>
           <label>压缩级别<select id="pref-defaultLevel"></select></label>
           <label>解压同名处理<select id="pref-defaultPolicy"></select></label>
           <label>默认线程数<select id="pref-defaultThreads"></select></label>
         </div>
-      </details>
+      </section>
     </section>
 
   </main>

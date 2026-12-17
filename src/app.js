@@ -171,7 +171,7 @@ window.addEventListener('pageshow', (e) => {
 // —— 职责：飞牛主题同步与固定偏好 ——
 // 初始值与事件均来自飞牛。独立打开或桥接不可用时使用浅色。
 const themeChoices = {
-  auto: ['跟随飞牛', 'M3 4h18v13H3zM12 17v4M8 21h8'],
+  auto: ['跟随系统', 'M17.45 12a5.45 5.45 0 1 1-10.9 0 5.45 5.45 0 1 1 10.9 0ZM3 9A9.5 9.5 0 0 1 19 5.6M19 2.3v3.6h-3.6M21 15a9.5 9.5 0 0 1-16 3.4M5 21.7v-3.6h3.6'],
   dark: ['固定深色', 'M20 15A9 9 0 0 1 9 3a9 9 0 1 0 11 12Z'],
   light: ['固定浅色', 'M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1'],
 };
@@ -185,10 +185,11 @@ function drawTheme() {
   const [label, icon] = themeChoices[themeMode];
   const effective = themeMode === 'auto' ? hostTheme : themeMode;
   document.documentElement.dataset.theme = effective;
+  document.documentElement.dataset.themeMode = themeMode;
   $('theme-icon').setAttribute('d', icon);
   $('theme-label').textContent = label;
   const btn = $('theme-toggle');
-  btn.title = label + '，点击切换到' + themeChoices[nextTheme()][0];
+  btn.title = label + (themeMode === 'auto' ? '（飞牛' + (effective === 'dark' ? '深色' : '浅色') + '）' : '') + '，点击切换到' + themeChoices[nextTheme()][0];
   btn.setAttribute('aria-label', btn.title);
 }
 function nextTheme() {
@@ -303,11 +304,13 @@ function passwordModeForEndpoint(endpoint) {
   return endpoint && String(endpoint).indexOf('archive') >= 0 ? 'archive' : 'extract';
 }
 
-// 清除键只在允许清空（设置密码）且输入框有内容时出现
+// 手输和密码库引用都可以清空。
 let pwdClearAllowed = false;
 function syncPwdClear() {
   const clearBtn = $('pwd-clear'), input = $('pwd-input');
-  if (clearBtn && input) clearBtn.hidden = !pwdClearAllowed || !input.value;
+  const chosen = $('pwd-saved').value;
+  if (clearBtn && input) clearBtn.hidden = !pwdClearAllowed || (!input.value && !chosen);
+  $('pwd-save-wrap').hidden = !!chosen;
 }
 function withPassword(payload, pwd, encoding) {
   return Object.assign({}, payload, {
@@ -343,7 +346,7 @@ async function askPassword(desc, onOk, mode, onCancel, opts) {
   const caps = archiveMode ? archiveCaps() : null;
   if (pwdEnc) {
     
-    pwdEnc.value = archiveMode ? (archivePwdEnc || '') : '';
+    pwdEnc.value = archiveMode ? (archivePwdEnc || '') : (prefill ? sessionPasswordEncoding : '');
     const encDisabled = archiveMode ? !caps.passwordEncoding : false;
     setMuted(pwdEnc, encDisabled,
       encDisabled ? '非 ZIP 格式的密码固定按 UTF-8 处理，无需选择编码' : '');
@@ -369,22 +372,31 @@ async function askPassword(desc, onOk, mode, onCancel, opts) {
   const wrap = $('pwd-saved-wrap'), sel = $('pwd-saved');
   sel.innerHTML = '';
   wrap.hidden = true;
+  // 慢响应期间也保留引用，手输或清空后不能重新选中旧密码。
+  if (prefill?.vaultId) {
+    sel.append(new Option('已选择密码库条目', prefill.vaultId, true, true));
+    wrap.hidden = false;
+    syncPwdClear();
+  }
   loadVault().then(() => {
     // 回调需校验弹框仍属本次请求（可能已关闭/复用）
     if (pending !== onOk || !sel.isConnected) return;
+    const retain = sel.value;
     sel.innerHTML = '';
-    if (vault.length) {
+    if (vault.length || retain) {
       const opt0 = document.createElement('option');
       opt0.value = ''; opt0.textContent = '手动输入';
       sel.appendChild(opt0);
       for (const v of vault) {
         const o = document.createElement('option');
         o.value = v.id;
-        o.selected = prefill?.vaultId === v.id;
+        o.selected = retain === v.id;
         o.textContent = v.label || '未命名';
         sel.appendChild(o);
       }
+      if (retain && !sel.value) sel.append(new Option('条目不可用，请重新选择',retain,true,true));
       wrap.hidden = false;
+      syncPwdClear();
     } else {
       wrap.hidden = true;
     }
@@ -406,14 +418,13 @@ function drainPasswordQueue() {
 }
 $('pwd-cancel').onclick = closePrompt;
 $('pwd-input').onkeydown = (e) => { if (e.key === 'Enter' && !e.isComposing) $('pwd-ok').click(); };
-$('pwd-input').addEventListener('input', syncPwdClear);
 $('pwd-clear').onclick = () => {
   $('pwd-input').value = '';
   $('pwd-saved').value = '';
   syncPwdClear();
   $('pwd-input').focus();
 };
-$('pwd-input').addEventListener('input', () => { $('pwd-saved').value = ''; });
+$('pwd-input').addEventListener('input', () => { $('pwd-saved').value = ''; syncPwdClear(); });
 $('pwd-saved').onchange = () => {
   $('pwd-input').value = '';
   syncPwdClear();
@@ -458,6 +469,7 @@ function loadVault() {
     $('vault-count').textContent = vault.length + " / " + (r.capacity || 200);
     renderVault();
     vaultLoaded = true;
+    updateFoldSummaries();
   }).catch((e) => {
     if (seq !== vaultSeq) return;
     vaultLoaded = false;
@@ -922,13 +934,21 @@ async function saveFeatureSettings(patch) {
     else cfg.settings = patch;
     if (latestSettingsPatch === patch) {
       $('save-state').textContent = '已保存';
-      resetOnceOptions();
+      $('save-state').onclick = null;
+      updateFoldSummaries();
+      resetOnceOptions(true);
     }
   } catch (e) {
     if (latestSettingsPatch === patch) {
       renderSettingsForm();
       $('save-state').textContent = '未保存，点击重试';
-      $('save-state').onclick = () => { if (patch === latestSettingsPatch) saveFeatureSettings(patch).then(renderSettingsForm); };
+      $('save-state').onclick = () => {
+        if (patch !== latestSettingsPatch) return;
+        $('save-state').onclick = null;
+        settingsSaveChain = settingsSaveChain.then(() => saveFeatureSettings(patch)).then(() => {
+          if (patch === latestSettingsPatch) renderSettingsForm();
+        });
+      };
       toast('保存设置失败: ' + e.message);
     }
   }
@@ -1105,7 +1125,7 @@ function buildEntryTree(entries) {
   const expandTop = entries.length <= 200;
   for (const e of entries) {
     const full = entryShownPath(e);
-    const parts = full.split('/').filter(Boolean);
+    const parts = full.split('/').filter(part => part && part !== '.');
     let node = root, acc = '';
     parts.forEach((part, i) => {
       acc = acc ? acc + '/' + part : part;
@@ -1671,7 +1691,7 @@ function jobStatus(j) {
   if (!j.done) return { text: '进行中', cls: 'running' };
   if (j.confirmResolved === 'continued') return { text: '已继续', cls: 'done' };
   if (j.confirmResolved === 'cancelled' || j.cancelled || (j.error && j.error.indexOf('已取消') >= 0)) return { text: '已停止', cls: 'cancelled' };
-  if (j.ok && (j.result?.nestedPartial || j.result?.partial || j.result?.skipped)) return { text: '部分完成', cls: 'partial' };
+  if (j.ok && (j.state === 'partial' || j.result?.originalDeleteError || j.result?.nestedPartial || j.result?.partial || j.result?.skipped)) return { text: '部分完成', cls: 'partial' };
   if (j.ok) return { text: '完成', cls: 'done' };
   if (j.needConfirm) return { text: '待确认', cls: 'queued' };
   if (j.needPassword) return { text: '需要密码', cls: 'failed' };
@@ -1931,7 +1951,7 @@ const historyRows = new Map();
 let historyLimit = 40;
 const collapsedBatches = new Set();
 function category(j) {
-  if (j.passwordPrompt || j.needPassword || j.needConfirm || j.result?.nestedPartial ||
+  if (j.passwordPrompt || j.needPassword || j.needConfirm || j.state === 'partial' || j.result?.originalDeleteError || j.result?.nestedPartial ||
       j.result?.partial || j.result?.skipped || (j.done && !j.ok && !j.cancelled && !j.confirmResolved)) return 'attention';
   return j.done ? 'ended' : 'running';
 }
@@ -2512,7 +2532,7 @@ function addSourcesFromInput() {
 }
 $('btn-add-src').onclick = addSourcesFromInput;
 $('src-path').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); addSourcesFromInput(); }
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); addSourcesFromInput(); }
 });
 $('src-path').addEventListener('input', syncArchiveButton);
 $('archive-fmt').onchange = () => { syncArchiveFormatOptions(); syncArchiveButton(); };
@@ -2654,12 +2674,12 @@ $('btn-archive-pwd').onclick = () => {
     // 空密码即不加密，编码一并清掉；非 zip 固定 UTF-8，避免保留误选
     archivePwdEnc = (archivePwd && archiveCaps().passwordEncoding) ? (encoding || '') : '';
     syncArchivePwdButton();
-    packSummary();
     // 先给本次操作的反馈；随后回算分卷若另有提示，会覆盖成更紧急的那条
     if (archivePwd) toast('压缩密码已设置');
     else if (had) toast('已清除压缩密码');
     // 设密码可能使分卷失效，立刻回算
     syncArchiveFormatOptions();
+    packSummary();
   }, 'archive');
 };
 $('btn-archive').onclick = async () => {
@@ -3065,14 +3085,19 @@ function updateDestination() {
   $('once-carriers').parentElement.hidden = !$('once-hidden').checked;
   $('once-carriers').disabled = !$('once-clean').checked;
 }
-function resetOnceOptions() {
+const onceEdited = new Set();
+for (const id of ['once-recursive','once-clean','once-hidden','once-carriers','once-keep']) {
+  $(id).addEventListener('change', () => onceEdited.add(id));
+}
+function resetOnceOptions(preserve = false) {
+  if (!preserve) onceEdited.clear();
   const s = currentSettings();
   $('once-recursive').dataset.ready = 'yes';
-  $('once-recursive').checked = s.recursiveExtract;
-  $('once-clean').checked = s.cleanupNested;
-  $('once-hidden').checked = s.detectHiddenArchives;
-  $('once-carriers').checked = s.keepHiddenCarriers;
-  $('once-keep').checked = !s.deleteOriginal;
+  if (!onceEdited.has('once-recursive')) $('once-recursive').checked = s.recursiveExtract;
+  if (!onceEdited.has('once-clean')) $('once-clean').checked = s.cleanupNested;
+  if (!onceEdited.has('once-hidden')) $('once-hidden').checked = s.detectHiddenArchives;
+  if (!onceEdited.has('once-carriers')) $('once-carriers').checked = s.keepHiddenCarriers;
+  if (!onceEdited.has('once-keep') || !s.deleteOriginal) $('once-keep').checked = !s.deleteOriginal;
   $('once-keep').disabled = !s.deleteOriginal;
   $('once-keep').title = s.deleteOriginal ? '' : '默认保留。只有在设置中开启删除原始压缩包后才可调整。';
   $('limit-summary').textContent = '最多 ' + s.recursiveDepth + ' 层 · ' + s.recursiveLimit + ' 个内层包 · ' +
@@ -3112,43 +3137,75 @@ function loadDefaults() {
     const control = $('pref-' + key);
     control.innerHTML = original.innerHTML;
     original.value = control.value = s[key] || original.value;
-    control.onchange = async () => {
-      try {
-        await settingsSaveChain;
-        const r = await api('/api/settings','POST',{[key]:control.value});
-        cfg.settings = r.settings;
-        toast('已保存，下次启动生效');
-      } catch(e) { control.value = currentSettings()[key]; toast('保存失败 ' + e.message); }
+    control.onchange = () => {
+      const value = control.value;
+      $('defaults-state').textContent = '正在保存…';
+      settingsSaveChain = settingsSaveChain.then(async () => {
+        try {
+          const r = await api('/api/settings','POST',{[key]:value});
+          cfg.settings = r.settings;
+          $('defaults-state').textContent = '已保存，下次打开生效';
+        } catch(e) {
+          if (control.value === value) control.value = currentSettings()[key] || original.value;
+          $('defaults-state').textContent = '保存失败，请重新选择';
+          toast('保存失败 ' + e.message);
+        }
+        updateFoldSummaries();
+      });
     };
   }
   $('ar-threads').value = $('ex-threads').value;
   syncArchiveFormatOptions({quiet:true});
   packSummary();
 }
-for (const card of document.querySelectorAll('#panel-settings .card')) {
-  const head = card.querySelector('.card-head');
-  if (!head) continue;
-  const toggle = document.createElement('button');
-  toggle.type = 'button'; toggle.className = 'ghost fold'; toggle.textContent = '收起';
-  toggle.setAttribute('aria-expanded','true');
-  toggle.onclick = () => {
-    const folded = card.classList.toggle('folded');
-    const info = head.querySelector('small');
-    if (info) {
-      if (folded) {
-        info.dataset.previous = info.textContent;
-        const s = currentSettings();
-        info.textContent = card.querySelector('#vault-list') ? vault.length + ' 条记录' :
-          card.querySelector('#set-recursive') ? (s.recursiveExtract ? s.recursiveDepth + ' 层 · ' + s.recursiveLimit + ' 个包' : '递归关闭') +
-            (s.deleteOriginal ? ' · 全部成功后删除原包' : ' · 保留原包') :
-            (s.autoPassword ? '自动尝试开启' : '自动尝试关闭') + (s.autoStartFromOpen ? ' · 自动解压开启' : '');
-      } else info.textContent = info.dataset.previous;
+// 折叠摘要与保存状态分开，避免后台返回时覆盖摘要或展开后恢复旧状态。
+const settingCards = document.querySelectorAll('#panel-settings .card');
+function updateFoldSummaries() {
+  const s = currentSettings();
+  for (const card of settingCards) {
+    if (!card.classList.contains('folded')) continue;
+    const summary = card.querySelector('.fold-summary');
+    if (card.classList.contains('defaults')) {
+      summary.textContent = [...card.querySelectorAll('select')].map(el => {
+        const text = el.selectedOptions[0]?.textContent || '';
+        if (el.id === 'pref-defaultThreads') return '线程 ' + text;
+        return el.id === 'pref-defaultFormat' ? text.toUpperCase() : text;
+      }).filter(Boolean).join(' · ');
+    } else if (card.querySelector('#vault-list')) {
+      summary.textContent = vaultLoaded ? vault.length + ' 条记录' : '当前账号的密码';
+    } else if (card.querySelector('#set-recursive')) {
+      summary.textContent = (s.recursiveExtract ? s.recursiveDepth + ' 层 · ' + s.recursiveLimit +
+        ' 个包' + (s.cleanupNested ? ' · 清理中间包' : '') : '递归关闭') +
+        (s.deleteOriginal ? ' · 全部成功后删除原包' : ' · 保留原包');
+    } else {
+      summary.textContent = (s.autoPassword ? '自动尝试开启' : '自动尝试关闭') +
+        (s.autoStartFromOpen ? ' · 自动解压开启' : ' · 自动解压关闭');
     }
-    toggle.textContent = folded ? '展开' : '收起';
-    toggle.setAttribute('aria-expanded',String(!folded));
-    if (folded) maskVaultPasswords();
+  }
+}
+for (const card of settingCards) {
+  const head = card.querySelector('.card-head');
+  const summary = document.createElement('small');
+  summary.className = 'fold-summary';
+  const toggle = document.createElement('button');
+  const title = head.querySelector('h2').textContent;
+  toggle.type = 'button';
+  toggle.className = 'ghost fold';
+  const setExpanded = expanded => {
+    card.classList.toggle('folded', !expanded);
+    toggle.textContent = expanded ? '收起' : '展开';
+    toggle.setAttribute('aria-label',toggle.textContent + title);
+    toggle.setAttribute('aria-expanded',String(expanded));
   };
-  head.append(toggle);
+  toggle.onclick = () => {
+    setExpanded(card.classList.contains('folded'));
+    if (card.classList.contains('folded')) {
+      if (card.querySelector('#vault-list')) maskVaultPasswords();
+      updateFoldSummaries();
+    }
+  };
+  head.append(summary,toggle);
+  setExpanded(true);
 }
 
 // —— 职责：事件绑定与初始化 ——

@@ -13,6 +13,7 @@ function loadVault() {
     $('vault-count').textContent = vault.length + " / " + (r.capacity || 200);
     renderVault();
     vaultLoaded = true;
+    updateFoldSummaries();
   }).catch((e) => {
     if (seq !== vaultSeq) return;
     vaultLoaded = false;

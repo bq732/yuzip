@@ -3,11 +3,13 @@ function passwordModeForEndpoint(endpoint) {
   return endpoint && String(endpoint).indexOf('archive') >= 0 ? 'archive' : 'extract';
 }
 
-// 清除键只在允许清空（设置密码）且输入框有内容时出现
+// 手输和密码库引用都可以清空。
 let pwdClearAllowed = false;
 function syncPwdClear() {
   const clearBtn = $('pwd-clear'), input = $('pwd-input');
-  if (clearBtn && input) clearBtn.hidden = !pwdClearAllowed || !input.value;
+  const chosen = $('pwd-saved').value;
+  if (clearBtn && input) clearBtn.hidden = !pwdClearAllowed || (!input.value && !chosen);
+  $('pwd-save-wrap').hidden = !!chosen;
 }
 function withPassword(payload, pwd, encoding) {
   return Object.assign({}, payload, {
@@ -43,7 +45,7 @@ async function askPassword(desc, onOk, mode, onCancel, opts) {
   const caps = archiveMode ? archiveCaps() : null;
   if (pwdEnc) {
     
-    pwdEnc.value = archiveMode ? (archivePwdEnc || '') : '';
+    pwdEnc.value = archiveMode ? (archivePwdEnc || '') : (prefill ? sessionPasswordEncoding : '');
     const encDisabled = archiveMode ? !caps.passwordEncoding : false;
     setMuted(pwdEnc, encDisabled,
       encDisabled ? '非 ZIP 格式的密码固定按 UTF-8 处理，无需选择编码' : '');
@@ -69,22 +71,31 @@ async function askPassword(desc, onOk, mode, onCancel, opts) {
   const wrap = $('pwd-saved-wrap'), sel = $('pwd-saved');
   sel.innerHTML = '';
   wrap.hidden = true;
+  // 慢响应期间也保留引用，手输或清空后不能重新选中旧密码。
+  if (prefill?.vaultId) {
+    sel.append(new Option('已选择密码库条目', prefill.vaultId, true, true));
+    wrap.hidden = false;
+    syncPwdClear();
+  }
   loadVault().then(() => {
     // 回调需校验弹框仍属本次请求（可能已关闭/复用）
     if (pending !== onOk || !sel.isConnected) return;
+    const retain = sel.value;
     sel.innerHTML = '';
-    if (vault.length) {
+    if (vault.length || retain) {
       const opt0 = document.createElement('option');
       opt0.value = ''; opt0.textContent = '手动输入';
       sel.appendChild(opt0);
       for (const v of vault) {
         const o = document.createElement('option');
         o.value = v.id;
-        o.selected = prefill?.vaultId === v.id;
+        o.selected = retain === v.id;
         o.textContent = v.label || '未命名';
         sel.appendChild(o);
       }
+      if (retain && !sel.value) sel.append(new Option('条目不可用，请重新选择',retain,true,true));
       wrap.hidden = false;
+      syncPwdClear();
     } else {
       wrap.hidden = true;
     }
@@ -106,14 +117,13 @@ function drainPasswordQueue() {
 }
 $('pwd-cancel').onclick = closePrompt;
 $('pwd-input').onkeydown = (e) => { if (e.key === 'Enter' && !e.isComposing) $('pwd-ok').click(); };
-$('pwd-input').addEventListener('input', syncPwdClear);
 $('pwd-clear').onclick = () => {
   $('pwd-input').value = '';
   $('pwd-saved').value = '';
   syncPwdClear();
   $('pwd-input').focus();
 };
-$('pwd-input').addEventListener('input', () => { $('pwd-saved').value = ''; });
+$('pwd-input').addEventListener('input', () => { $('pwd-saved').value = ''; syncPwdClear(); });
 $('pwd-saved').onchange = () => {
   $('pwd-input').value = '';
   syncPwdClear();

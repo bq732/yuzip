@@ -41,7 +41,7 @@ def _nested_extension(path):
     return name.rpartition(".")[2].lower() if "." in name else ""
 
 
-def _nested_archive_candidates(new_files, settings, job):
+def _nested_archive_candidates(new_files, settings, job, *, stats=None, depth=1, held=()):
     """只检查本次解出的文件。隐写探测复用内容识别，不按后缀猜测格式。"""
     scan_hidden = settings.get("detectHiddenArchives", False)
     out = []
@@ -50,9 +50,14 @@ def _nested_archive_candidates(new_files, settings, job):
     for path in new_files or []:
         if job.get("cancelled"):
             raise RuntimeError("任务已取消")
+        if path in held:
+            continue
         try:
+            # 即使文件被替换成无法识别的内容，也必须在探测前发现变更，阻止删除外层包。
+            if isinstance(new_files, dict) and not _still_owned(path, new_files):
+                raise OSError("文件已改变")
             if os.path.islink(path) or not os.path.isfile(path):
-                continue
+                raise OSError("文件已移走")
             low = os.path.basename(path).lower()
             # .part2.rar 等后续分卷由 .part1.rar/.rar 代表，不单独作为候选。
             if (re.search(r"\.part[0-9]+\.rar$", low)
@@ -74,13 +79,18 @@ def _nested_archive_candidates(new_files, settings, job):
                 continue
             out.append(path)
         except Exception:
-            continue
+            if job.get("cancelled"):
+                raise RuntimeError("任务已取消")
+            if stats is not None:
+                reason = "文件已改变或无法检查，保留上层压缩包"
+                stats["skipped"].append((path, reason))
+                _nested_detail(job, stats, path, depth, "skipped", reason)
     out.sort()
     return out
 
 
 def _cleanup_nested_archive(arc, allowed_new_files):
-    """删除已成功解出的中间压缩包（含同组新解出的分卷）；返回删除数量。"""
+    """只有整组清理完成才返回成功。任一分卷清理失败时保留其余文件与上层包。"""
     allowed = allowed_new_files or ()
     targets = [arc]
     low = arc.lower()
@@ -103,15 +113,15 @@ def _cleanup_nested_archive(arc, allowed_new_files):
                 targets.append(p)
     if not all(_still_owned(p, allowed) for p in targets):
         return 0
-    removed = 0
-    for p in targets:
+    # 入口卷最后删。删除不是原子操作，部分失败时如实报告。
+    for p in reversed(targets):
         try:
-            if _still_owned(p, allowed) and os.path.isfile(p):
-                os.unlink(p)
-                removed += 1
+            if not _still_owned(p, allowed) or not os.path.isfile(p):
+                return False
+            os.unlink(p)
         except OSError:
-            pass
-    return removed
+            return False
+    return True
 
 
 def _nested_params(path, parent_params):
@@ -336,8 +346,9 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
         except (TypeError, ValueError):
             pass
         _job_log(job, "内层包已解压：%s（%s 个文件）" % (rel, sub_result.get("files")))
-        child_ok = True
-        next_candidates = _nested_archive_candidates(sub_new, settings, job)
+        skipped_before = len(stats["skipped"])
+        next_candidates = _nested_archive_candidates(sub_new, settings, job, stats=stats, depth=depth+1)
+        child_ok = len(stats["skipped"]) == skipped_before
         if next_candidates:
             if depth >= max_depth:
                 stats["depth_limited"].extend(next_candidates)
@@ -350,7 +361,7 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
                 stats["ancestors"].append(arc)
                 try:
                     child_ok = _run_nested_level(job, eff_params, next_candidates, depth + 1,
-                                                 settings, stats, sub_new)
+                                                 settings, stats, sub_new) and child_ok
                 finally:
                     stats["ancestors"].pop()
         if job.get("cancelled"):
@@ -358,16 +369,17 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
         keep_carrier = hidden and settings.get("keepHiddenCarriers")
         outcome = "已解压，保留载体" if keep_carrier else "已解压，保留中间包"
         if child_ok and settings.get("cleanupNested") and not keep_carrier:
-            removed = _cleanup_nested_archive(arc, parent_new_files)
+            removed = (not acl_denied(os.path.dirname(arc), parent_params.get("uid"), "write")
+                       and _cleanup_nested_archive(arc, parent_new_files))
             if not removed:
                 child_ok = False
-                stats["skipped"].append((arc, "文件已改变或清理失败"))
+                stats["skipped"].append((arc, "文件已改变或清理未全部完成"))
             if removed:
                 outcome = "已解压并清理"
                 stats["cleaned"].append(arc)
                 _job_log(job, "已清理中间压缩包：%s" % rel)
         if not child_ok:
-            outcome = "下层未全部完成，已保留"
+            outcome = "下层处理或清理未全部完成，请检查保留的文件"
             all_ok = False
         _nested_detail(job, stats, arc, depth, "done" if child_ok else "partial", outcome)
         _job_update(job, progress=100)
@@ -392,7 +404,7 @@ def _apply_post_extract_options(job, params, result, new_files, settings, origin
     if settings.get("recursiveExtract"):
         protected = _nested_protected(new_files or ()) if settings.get("protectResources") else set()
         held = _collect_batch_volumes(job, new_files or (), settings, protected, stats)
-        candidates = _nested_archive_candidates([p for p in new_files or () if p not in held], settings, job)
+        candidates = _nested_archive_candidates(new_files, settings, job, stats=stats, held=held)
         if candidates:
             max_depth = int(settings.get("recursiveDepth") or 3)
             _job_log(job, "发现 %d 个内层压缩包，开始递归解压（最多 %d 层）" % (

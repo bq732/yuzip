@@ -10,6 +10,7 @@ const path = require('node:path');
     page.setDefaultTimeout(8000);
     const errors = [];
     let submitted, browsed = 0;
+    const settings = {deleteOriginal:true,defaultFormat:'7z'};
     page.on('pageerror', e => errors.push(e.message));
     await page.route('**/*', r => {
       const url = new URL(r.request().url());
@@ -18,15 +19,19 @@ const path = require('node:path');
       if (name.startsWith('api/')) {
         const obj = {ok:true};
         if (name === 'api/config') Object.assign(obj, {
-          settings:{},codepages:[{label:'自动',value:''}],formats:['7z','zip'],extractOnly:[]
+          settings,codepages:[{label:'自动',value:''}],formats:['7z','zip'],extractOnly:[]
         });
         if (name === 'api/jobs') obj.jobs = [];
         if (name === 'api/browse') browsed++;
-        if (name === 'api/vault') obj.items = [];
+        if (name === 'api/vault') obj.items = [{id:'ref',label:'常用'}];
+        if (name === 'api/settings') {
+          Object.assign(settings,r.request().postDataJSON());
+          obj.settings = settings;
+        }
         if (name === 'api/list') Object.assign(obj, {
           count:30000,listingId:'test-ref',format:'zip',
           entries:Array.from({length:30000},(_,i) => ({
-            Path:String(i).padStart(6,'0') + '-长文件名'.repeat(8) + '.txt',Size:1024
+            Path:'./' + String(i).padStart(6,'0') + '-长文件名'.repeat(8) + '.txt',Size:1024
           }))
         });
         if (name === 'api/extract') {
@@ -61,9 +66,46 @@ const path = require('node:path');
     await page.click('#btn-pick');
     assert(await page.isHidden('#browse-modal'));
     assert.equal(browsed,0);
+    assert.equal(await page.textContent('#theme-label'),'跟随系统');
+    assert(await page.isVisible('#theme-toggle .half-disc'));
+    await page.click('#btn-set-password');
+    await page.selectOption('#pwd-saved','ref');
+    assert(await page.isVisible('#pwd-clear'));
+    await page.click('#pwd-ok');
+    await page.click('#btn-set-password');
+    await page.click('#pwd-clear');
+    assert.equal(await page.inputValue('#pwd-saved'),'');
+    await page.click('#pwd-ok');
+    await page.click('#tab-settings');
+    assert.equal(await page.locator('#panel-settings .fold').count(),4);
+    await page.selectOption('#pref-defaultFormat','zip');
+    await page.waitForFunction(() => document.querySelector('#defaults-state').textContent.includes('已保存'));
+    await page.locator('#panel-settings .fold').evaluateAll(buttons => buttons.forEach(b=>b.click()));
+    assert.match(await page.textContent('.defaults .fold-summary'),/ZIP/);
+    assert(await page.isHidden('#pref-defaultPolicy'));
+    for (const width of [320,360,390,430,640,641,768,1024,1366]) {
+      await page.setViewportSize({width,height:800});
+      const geometry = await page.evaluate(() => ({
+        overflow:document.documentElement.scrollWidth-innerWidth,
+        rows:new Set([...document.querySelectorAll('.tab')].map(t=>t.offsetTop)).size,
+        hints:[...document.querySelectorAll('#panel-settings .card-head small')].filter(el=>el.offsetHeight).length
+      }));
+      assert.deepEqual(geometry,{overflow:0,rows:1,hints:4},'folded settings at '+width+' '+JSON.stringify(geometry));
+    }
+    await page.click('.defaults .fold');
+    assert(await page.isVisible('#pref-defaultPolicy'));
+    assert(await page.isHidden('.defaults .fold-summary'));
+    await page.setViewportSize({width:390,height:844});
     await page.goto('http://yuzip.test/index.html?path=/vol1/1000/pick.zip',{waitUntil:'networkidle'});
     await page.waitForSelector('.tree-row');
     assert(await page.locator('.tree-row').count() < 100);
+    assert.equal(await page.inputValue('#archive-fmt'),'zip');
+    await page.check('#once-keep');
+    await page.click('#tab-settings');
+    await page.check('#set-auto-password');
+    await page.waitForFunction(() => document.querySelector('#save-state').textContent==='已保存');
+    await page.click('#tab-extract');
+    assert(await page.isChecked('#once-keep'));
     await page.uncheck('#sel-all');
     assert(await page.isDisabled('#btn-extract'));
     await page.check('#sel-all');
@@ -75,10 +117,11 @@ const path = require('node:path');
     assert(cta.y + cta.height <= (await page.locator('#tab-extract').boundingBox()).y);
     await page.setViewportSize({width:1366,height:768});
     await Promise.all([page.waitForResponse('**/api/extract'),page.click('#btn-extract')]);
+    assert.equal(submitted.options.keepOriginal,true);
     assert.deepEqual(submitted.selection,{id:'test-ref',ids:[29999],exclude:true});
     assert(!('members' in submitted));
     assert.deepEqual(errors,[]);
-    console.log('PASS fnOS theme, cancel, mobile CTA, 30k tree, filtered exclusion and compact request');
+    console.log('PASS fnOS theme, cancel, vault, settings, 9 widths, keep original, 30k tree and compact request');
   } finally {
     await browser.close();
   }

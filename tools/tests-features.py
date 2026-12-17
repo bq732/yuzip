@@ -208,7 +208,7 @@ def _settings_ui_autosave_contract():
     assert re.findall(r'data-tab="([^"]+)"', html) == ["extract", "create", "tasks", "settings"]
     assert 'id="panel-vault"' not in html
     panel = html.split('id="panel-settings"', 1)[1].split('</main>', 1)[0]
-    assert re.findall(r"<h2>([^<]+)</h2>", panel) == ["密码库", "自动解压与密码", "清理与嵌套"]
+    assert re.findall(r"<h2>([^<]+)</h2>", panel) == ["密码库", "自动解压与密码", "清理与嵌套", "默认压缩与解压行为"]
     for vault_id in ("vault-pass", "vault-label", "btn-vault-add", "vault-list"):
         assert panel.count('id="%s"' % vault_id) == 1, vault_id
     assert 'id="btn-save-settings"' not in html, "设置页不应保留手动保存按钮"
@@ -1436,6 +1436,49 @@ def _transaction_contract():
     assert all((target / str(i)).read_text() == "old" for i in range(2))
     assert not list(base.glob(".yuzip-restore-*"))
 check("only committed files recurse and overwrite errors roll back", _transaction_contract)
+
+
+def _preserve_changed_nested():
+    base = Path(fresh_dir(ROOT + "/changed-nested"))
+    base.mkdir()
+    inner = make_zip(str(base / "inner.zip"), [("payload", b"test")])
+    path = make_zip(str(base / "outer.zip"), [("inner.zip", Path(inner).read_bytes())])
+    settings(8140, recursiveExtract=True, cleanupNested=True, deleteOriginal=True)
+    real = server._commit_stage
+    target = base / "outer" / "inner.zip"
+
+    def change(*args, **kwargs):
+        result = real(*args, **kwargs)
+        target.write_bytes(b"external change")
+        return result
+
+    with patch.object(server, "_commit_stage", change):
+        result = server.do_extract(job(), dict(path=path, uid=8140))
+    assert Path(path).exists() and result["nestedPartial"] and not result["originalDeleted"]
+    assert target.read_bytes() == b"external change"
+check("changed archive before detection prevents deletion of original", _preserve_changed_nested)
+
+
+def _incomplete_cleanup():
+    base = Path(fresh_dir(ROOT + "/cleanup-fault"))
+    base.mkdir()
+    parts = [str(base / ("a.7z.00%d" % i)) for i in (1, 2, 3)]
+    for part in parts:
+        Path(part).write_bytes(b"data")
+    stamps = {p: server._stamp(p) for p in parts}
+    unlink = os.unlink
+
+    def fail_second(p):
+        if p == parts[1]:
+            raise PermissionError("injected")
+        unlink(p)
+
+    with patch.object(server.os, "unlink", fail_second):
+        assert not server._cleanup_nested_archive(parts[0], stamps)
+    assert Path(parts[0]).exists() and Path(parts[1]).exists() and not Path(parts[2]).exists()
+    failed = dict(done=True, ok=True, result={"originalDeleteError": "denied"})
+    assert not server._clearable(failed) and server._job_state(failed) == "partial"
+check("partial volume cleanup and original deletion errors remain visible", _incomplete_cleanup)
 
 
 def _selection_contract():

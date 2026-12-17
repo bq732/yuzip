@@ -70,7 +70,7 @@ function jobStatus(j) {
   if (!j.done) return { text: '进行中', cls: 'running' };
   if (j.confirmResolved === 'continued') return { text: '已继续', cls: 'done' };
   if (j.confirmResolved === 'cancelled' || j.cancelled || (j.error && j.error.indexOf('已取消') >= 0)) return { text: '已停止', cls: 'cancelled' };
-  if (j.ok && (j.result?.nestedPartial || j.result?.partial || j.result?.skipped)) return { text: '部分完成', cls: 'partial' };
+  if (j.ok && (j.state === 'partial' || j.result?.originalDeleteError || j.result?.nestedPartial || j.result?.partial || j.result?.skipped)) return { text: '部分完成', cls: 'partial' };
   if (j.ok) return { text: '完成', cls: 'done' };
   if (j.needConfirm) return { text: '待确认', cls: 'queued' };
   if (j.needPassword) return { text: '需要密码', cls: 'failed' };
@@ -330,7 +330,7 @@ const historyRows = new Map();
 let historyLimit = 40;
 const collapsedBatches = new Set();
 function category(j) {
-  if (j.passwordPrompt || j.needPassword || j.needConfirm || j.result?.nestedPartial ||
+  if (j.passwordPrompt || j.needPassword || j.needConfirm || j.state === 'partial' || j.result?.originalDeleteError || j.result?.nestedPartial ||
       j.result?.partial || j.result?.skipped || (j.done && !j.ok && !j.cancelled && !j.confirmResolved)) return 'attention';
   return j.done ? 'ended' : 'running';
 }

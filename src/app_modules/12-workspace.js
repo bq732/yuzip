@@ -18,14 +18,19 @@ function updateDestination() {
   $('once-carriers').parentElement.hidden = !$('once-hidden').checked;
   $('once-carriers').disabled = !$('once-clean').checked;
 }
-function resetOnceOptions() {
+const onceEdited = new Set();
+for (const id of ['once-recursive','once-clean','once-hidden','once-carriers','once-keep']) {
+  $(id).addEventListener('change', () => onceEdited.add(id));
+}
+function resetOnceOptions(preserve = false) {
+  if (!preserve) onceEdited.clear();
   const s = currentSettings();
   $('once-recursive').dataset.ready = 'yes';
-  $('once-recursive').checked = s.recursiveExtract;
-  $('once-clean').checked = s.cleanupNested;
-  $('once-hidden').checked = s.detectHiddenArchives;
-  $('once-carriers').checked = s.keepHiddenCarriers;
-  $('once-keep').checked = !s.deleteOriginal;
+  if (!onceEdited.has('once-recursive')) $('once-recursive').checked = s.recursiveExtract;
+  if (!onceEdited.has('once-clean')) $('once-clean').checked = s.cleanupNested;
+  if (!onceEdited.has('once-hidden')) $('once-hidden').checked = s.detectHiddenArchives;
+  if (!onceEdited.has('once-carriers')) $('once-carriers').checked = s.keepHiddenCarriers;
+  if (!onceEdited.has('once-keep') || !s.deleteOriginal) $('once-keep').checked = !s.deleteOriginal;
   $('once-keep').disabled = !s.deleteOriginal;
   $('once-keep').title = s.deleteOriginal ? '' : '默认保留。只有在设置中开启删除原始压缩包后才可调整。';
   $('limit-summary').textContent = '最多 ' + s.recursiveDepth + ' 层 · ' + s.recursiveLimit + ' 个内层包 · ' +
@@ -65,41 +70,73 @@ function loadDefaults() {
     const control = $('pref-' + key);
     control.innerHTML = original.innerHTML;
     original.value = control.value = s[key] || original.value;
-    control.onchange = async () => {
-      try {
-        await settingsSaveChain;
-        const r = await api('/api/settings','POST',{[key]:control.value});
-        cfg.settings = r.settings;
-        toast('已保存，下次启动生效');
-      } catch(e) { control.value = currentSettings()[key]; toast('保存失败 ' + e.message); }
+    control.onchange = () => {
+      const value = control.value;
+      $('defaults-state').textContent = '正在保存…';
+      settingsSaveChain = settingsSaveChain.then(async () => {
+        try {
+          const r = await api('/api/settings','POST',{[key]:value});
+          cfg.settings = r.settings;
+          $('defaults-state').textContent = '已保存，下次打开生效';
+        } catch(e) {
+          if (control.value === value) control.value = currentSettings()[key] || original.value;
+          $('defaults-state').textContent = '保存失败，请重新选择';
+          toast('保存失败 ' + e.message);
+        }
+        updateFoldSummaries();
+      });
     };
   }
   $('ar-threads').value = $('ex-threads').value;
   syncArchiveFormatOptions({quiet:true});
   packSummary();
 }
-for (const card of document.querySelectorAll('#panel-settings .card')) {
-  const head = card.querySelector('.card-head');
-  if (!head) continue;
-  const toggle = document.createElement('button');
-  toggle.type = 'button'; toggle.className = 'ghost fold'; toggle.textContent = '收起';
-  toggle.setAttribute('aria-expanded','true');
-  toggle.onclick = () => {
-    const folded = card.classList.toggle('folded');
-    const info = head.querySelector('small');
-    if (info) {
-      if (folded) {
-        info.dataset.previous = info.textContent;
-        const s = currentSettings();
-        info.textContent = card.querySelector('#vault-list') ? vault.length + ' 条记录' :
-          card.querySelector('#set-recursive') ? (s.recursiveExtract ? s.recursiveDepth + ' 层 · ' + s.recursiveLimit + ' 个包' : '递归关闭') +
-            (s.deleteOriginal ? ' · 全部成功后删除原包' : ' · 保留原包') :
-            (s.autoPassword ? '自动尝试开启' : '自动尝试关闭') + (s.autoStartFromOpen ? ' · 自动解压开启' : '');
-      } else info.textContent = info.dataset.previous;
+// 折叠摘要与保存状态分开，避免后台返回时覆盖摘要或展开后恢复旧状态。
+const settingCards = document.querySelectorAll('#panel-settings .card');
+function updateFoldSummaries() {
+  const s = currentSettings();
+  for (const card of settingCards) {
+    if (!card.classList.contains('folded')) continue;
+    const summary = card.querySelector('.fold-summary');
+    if (card.classList.contains('defaults')) {
+      summary.textContent = [...card.querySelectorAll('select')].map(el => {
+        const text = el.selectedOptions[0]?.textContent || '';
+        if (el.id === 'pref-defaultThreads') return '线程 ' + text;
+        return el.id === 'pref-defaultFormat' ? text.toUpperCase() : text;
+      }).filter(Boolean).join(' · ');
+    } else if (card.querySelector('#vault-list')) {
+      summary.textContent = vaultLoaded ? vault.length + ' 条记录' : '当前账号的密码';
+    } else if (card.querySelector('#set-recursive')) {
+      summary.textContent = (s.recursiveExtract ? s.recursiveDepth + ' 层 · ' + s.recursiveLimit +
+        ' 个包' + (s.cleanupNested ? ' · 清理中间包' : '') : '递归关闭') +
+        (s.deleteOriginal ? ' · 全部成功后删除原包' : ' · 保留原包');
+    } else {
+      summary.textContent = (s.autoPassword ? '自动尝试开启' : '自动尝试关闭') +
+        (s.autoStartFromOpen ? ' · 自动解压开启' : ' · 自动解压关闭');
     }
-    toggle.textContent = folded ? '展开' : '收起';
-    toggle.setAttribute('aria-expanded',String(!folded));
-    if (folded) maskVaultPasswords();
+  }
+}
+for (const card of settingCards) {
+  const head = card.querySelector('.card-head');
+  const summary = document.createElement('small');
+  summary.className = 'fold-summary';
+  const toggle = document.createElement('button');
+  const title = head.querySelector('h2').textContent;
+  toggle.type = 'button';
+  toggle.className = 'ghost fold';
+  const setExpanded = expanded => {
+    card.classList.toggle('folded', !expanded);
+    toggle.textContent = expanded ? '收起' : '展开';
+    toggle.setAttribute('aria-label',toggle.textContent + title);
+    toggle.setAttribute('aria-expanded',String(expanded));
   };
-  head.append(toggle);
+  toggle.onclick = () => {
+    setExpanded(card.classList.contains('folded'));
+    if (card.classList.contains('folded')) {
+      if (card.querySelector('#vault-list')) maskVaultPasswords();
+      updateFoldSummaries();
+    }
+  };
+  head.append(summary,toggle);
+  setExpanded(true);
 }

@@ -281,7 +281,7 @@ function addSourcesFromInput() {
 }
 $('btn-add-src').onclick = addSourcesFromInput;
 $('src-path').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); addSourcesFromInput(); }
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); addSourcesFromInput(); }
 });
 $('src-path').addEventListener('input', syncArchiveButton);
 $('archive-fmt').onchange = () => { syncArchiveFormatOptions(); syncArchiveButton(); };
@@ -423,12 +423,12 @@ $('btn-archive-pwd').onclick = () => {
     // 空密码即不加密，编码一并清掉；非 zip 固定 UTF-8，避免保留误选
     archivePwdEnc = (archivePwd && archiveCaps().passwordEncoding) ? (encoding || '') : '';
     syncArchivePwdButton();
-    packSummary();
     // 先给本次操作的反馈；随后回算分卷若另有提示，会覆盖成更紧急的那条
     if (archivePwd) toast('压缩密码已设置');
     else if (had) toast('已清除压缩密码');
     // 设密码可能使分卷失效，立刻回算
     syncArchiveFormatOptions();
+    packSummary();
   }, 'archive');
 };
 $('btn-archive').onclick = async () => {

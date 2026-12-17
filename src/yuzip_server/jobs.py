@@ -3,7 +3,8 @@ def _clearable(job):
     result = job.get("result") or {}
     return (job.get("done") and job.get("ok") and not job.get("cancelled")
             and not result.get("partial") and not result.get("nestedPartial")
-            and not result.get("skipped") and not job.get("_nested_retry"))
+            and not result.get("skipped") and not result.get("originalDeleteError")
+            and not job.get("_nested_retry"))
 
 
 def sweep_jobs():
