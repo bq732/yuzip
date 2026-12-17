@@ -255,7 +255,7 @@ $('browse-ok').onclick = () => {
     const picked = [...browseSelection];
     if (picked.length) {
       if (browseTarget === $('src-path')) {
-        
+
         sources = [...new Set([...sources, ...picked])];
         browseTarget.value = '';
         refreshSources();
