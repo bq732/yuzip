@@ -865,20 +865,20 @@ function consumeAutoStartAfterList(path, result) {
 
 const SETTING_DEFAULTS = {
   autoPassword: false,
-  passwordOrder: 'smart',
-  batchPassword: true,
+  passwordOrder: 'saved',
+  batchPassword: false,
   nestedBudgetMiB: 0,
-  protectResources: true,
-  pairVolumes: true,
+  protectResources: false,
+  pairVolumes: false,
   autoPasswordCache: true,
-  autoPasswordCacheTtl: 1440,
+  autoPasswordCacheTtl: 60,
   autoStartFromOpen: false,
   recursiveExtract: false,
-  detectHiddenArchives: true,
+  detectHiddenArchives: false,
   recursiveDepth: 3,
   recursiveLimit: 200,
   cleanupNested: true,
-  keepHiddenCarriers: true,
+  keepHiddenCarriers: false,
   deleteOriginal: false,
 };
 function currentSettings() {
@@ -895,7 +895,7 @@ function syncFeatureOptionState() {
   for (const id of ['set-hidden-archives', 'set-recursive-depth', 'set-recursive-limit', 'set-nested-budget',
     'set-protect-resources', 'set-pair-volumes', 'set-cleanup-nested']) {
     const el = $(id);
-    if (el) setMuted(el, !recursive, recursive ? '' : '开启「自动解压内层压缩包」后可调');
+    if (el) setMuted(el, !recursive, recursive ? '' : '开启「自动递归解压内层压缩包」后可调');
   }
   const archEl = $('set-hidden-archives');
   const showCarriers = recursive && !!(archEl && archEl.checked);
@@ -905,7 +905,7 @@ function syncFeatureOptionState() {
   const cleanup = !!(cleanEl && cleanEl.checked);
   const keepMuted = !showCarriers || !cleanup;
   setMuted($('set-keep-carriers'), keepMuted, keepMuted
-    ? (showCarriers ? '开启「解压成功后删除中间压缩包」后可调' : '开启「自动解压内层压缩包」和「识别并解压隐藏压缩包」后可调') : '');
+    ? (showCarriers ? '开启「成功后清理中间压缩包」后可调' : '开启递归解压并识别隐写包后可调') : '');
 }
 function renderSettingsForm() {
   const s = currentSettings();
@@ -926,7 +926,7 @@ function renderSettingsForm() {
   setChecked('set-delete-original', s.deleteOriginal);
   const cacheTtl = $('set-auto-password-cache-ttl');
   if (cacheTtl) {
-    const val = String(Math.max(1, Math.min(1440, Number(s.autoPasswordCacheTtl) || 1440)));
+    const val = String(Math.max(1, Math.min(1440, Number(s.autoPasswordCacheTtl) || 60)));
     if (![...cacheTtl.options].some(o => o.value === val)) {
       const opt = document.createElement('option');
       opt.value = val; opt.textContent = val + ' 分钟';
@@ -952,7 +952,7 @@ function collectSettingsPatch() {
     pairVolumes: $('set-pair-volumes').checked,
     autoPassword: !!($('set-auto-password') && $('set-auto-password').checked),
     autoPasswordCache: !!($('set-auto-password-cache') && $('set-auto-password-cache').checked),
-    autoPasswordCacheTtl: Number($('set-auto-password-cache-ttl') && $('set-auto-password-cache-ttl').value) || 1440,
+    autoPasswordCacheTtl: Number($('set-auto-password-cache-ttl') && $('set-auto-password-cache-ttl').value) || 60,
     autoStartFromOpen: !!($('set-auto-start') && $('set-auto-start').checked),
     recursiveExtract: !!($('set-recursive') && $('set-recursive').checked),
     detectHiddenArchives: $('set-hidden-archives').checked,
@@ -3668,7 +3668,7 @@ function updateDestination() {
     ($('once-clean').checked ? '清理中间包' : '保留中间包') +
     ($('once-protect-resources').checked ? ' · 跳过资源目录' : '') +
     ($('once-pair-volumes').checked ? ' · 配对分卷' : '') +
-    ($('once-hidden').checked ? ' · 识别隐藏包' : '');
+    ($('once-hidden').checked ? ' · 识别隐写包' : '');
   $('once-carriers').parentElement.hidden = !$('once-hidden').checked;
   $('once-carriers').disabled = !$('once-clean').checked;
 }
