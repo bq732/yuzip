@@ -1,4 +1,4 @@
-/* 界面样式：浅色默认/深色跟随系统，桌面顶栏/手机底栏，4px 栅格。 */
+/* 界面样式：浅色默认/跟随飞牛或手动指定主题，桌面顶栏/手机底栏，4px 栅格。 */
 
 :root{
   /* 中性色 */
@@ -31,8 +31,9 @@
   --nav-h:0px;
 }
 
-@media (prefers-color-scheme:dark){
-  :root{
+:root{color-scheme:light}
+:root[data-theme="dark"]{
+    color-scheme:dark;
     --bg:#0b1220;
     --bg-elev:#131c2e;
     --bg-sunken:#0f172a;
@@ -52,8 +53,9 @@
     --shadow-1:0 1px 2px rgba(0,0,0,.4);
     --shadow-2:0 4px 16px rgba(0,0,0,.45);
     --shadow-3:0 24px 60px rgba(0,0,0,.6);
-  }
 }
+#theme-toggle{display:inline-flex;align-items:center;gap:6px;margin-left:auto;font-size:13px;color:var(--ink-2);min-height:40px}
+@media(max-width:640px){.topbar:has(#theme-toggle){position:static}}
 
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}

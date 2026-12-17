@@ -223,3 +223,41 @@ test('任务列表区分等待密码、部分完成和完成', () => {
   assert.equal(ctx.jobStatus({ done: true, ok: true, result: { nestedPartial: true } }).text, '部分完成');
   assert.equal(ctx.jobStatus({ done: true, ok: true }).text, '完成');
 });
+
+test('主题跟随飞牛，手动固定时忽略宿主变化', async () => {
+  const ctx = setup();
+  let change;
+  ctx.app = { getPlatformConfig: async () => ({ theme: 'dark' }), $on: (event, fn) => {
+    assert.equal(event, 'os/theme'); change = fn;
+  } };
+  ctx.window = ctx.document;
+  ctx.document.addEventListener = () => {};
+  ctx.document.documentElement = { dataset: {} };
+  for (const id of ['theme-icon', 'theme-toggle']) ctx.$(id).setAttribute = () => {};
+  const file = path.join(__dirname, '../src/app_modules/02-theme.js');
+  vm.runInContext(fs.readFileSync(file, 'utf8'), ctx);
+  await new Promise(resolve => setImmediate(resolve));
+  const state = ctx.document.documentElement.dataset;
+  assert.equal(state.theme, 'dark');
+  change('light'); assert.equal(state.theme, 'light');
+  ctx.$('theme-toggle').onclick(); change('light'); assert.equal(state.theme, 'dark');
+  ctx.$('theme-toggle').onclick(); change('dark'); assert.equal(state.theme, 'light');
+  ctx.$('theme-toggle').onclick(); assert.equal(state.theme, 'dark');
+});
+
+test('飞牛取消选择不补弹，接口失败仍可使用内置浏览器', async () => {
+  const ctx = setup();
+  ctx.app = { pickFile: async () => [] };
+  const file = path.join(__dirname, '../src/app_modules/12-browser.js');
+  vm.runInContext(fs.readFileSync(file, 'utf8'), ctx);
+  let fallback = 0;
+  ctx.openBrowser = () => { fallback++; };
+  for (const cancel of [undefined, [], null, {code:-1}, 'cancel', {name:'AbortError'}, new Error('用户取消')]) {
+    ctx.app.pickFile = async () => { if (Array.isArray(cancel)) return cancel; throw cancel; };
+    await ctx.$('btn-pick').onclick();
+  }
+  assert.equal(fallback, 0);
+  ctx.app.pickFile = async () => { throw new Error('unsupported'); };
+  await ctx.$('btn-pick').onclick();
+  assert.equal(fallback, 1);
+});

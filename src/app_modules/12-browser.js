@@ -1,6 +1,12 @@
 // —— 职责：fnOS 文件选择器与内置浏览器 ——
 const PICK_CANCELLED = 'cancelled';
 const PICK_FAILED = 'failed';
+function pickerCancelled(error) {
+  if (error == null || error === false || error === '') return true;
+  if (error === -1 || error?.code === -1 || error?.code === '-1') return true;
+  return [error, error?.name, error?.code, error?.message, error?.msg, error?.status, error?.reason]
+    .some(v => typeof v === 'string' && /cancel|abort|dismiss|用户关闭|取消|关闭选择器/i.test(v));
+}
 async function pickInto(target, directory, multiple) {
   let picked;
   try {
@@ -8,12 +14,12 @@ async function pickInto(target, directory, multiple) {
     picked = await app.pickFile({ multiple: !!multiple, directory: !!directory });
   } catch (e) {
     
-    if (e && e.message === 'cancel') return PICK_CANCELLED;
-    
-    toast('打开选择器失败，请手动输入路径');
+    if (pickerCancelled(e)) return PICK_CANCELLED;
+    toast('飞牛选择器不可用，已切换至内置浏览器');
     return PICK_FAILED;
   }
-  if (picked && picked.length) {
+  if (!Array.isArray(picked) || !picked.length) return PICK_CANCELLED;
+  {
     if (target === $('open-path')) {
       // 选中的包进 chip（显示文件名），输入框不堆路径；已选的继续保留
       addExtractPicked(picked);
@@ -27,8 +33,7 @@ async function pickInto(target, directory, multiple) {
       target.value = [...new Set(picked)].join(', ');
     }
   }
-  // 手动关闭返回 undefined，不再补弹
-  return picked && picked[0];
+  return picked[0];
 }
 
 let browseTarget = null;
@@ -238,10 +243,13 @@ for (const [btnId, target, isDir, multi] of [
   const btn = $(btnId);
   if (!btn) continue;
   if (typeof app.pickFile === 'function') {
-    btn.onclick = () => pickInto(target, isDir, multi).then(p => {
-      
-      if (p === PICK_FAILED) openBrowser(target, '', multi, isDir);
-    });
+    btn.onclick = async () => {
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try {
+        if (await pickInto(target, isDir, multi) === PICK_FAILED) await openBrowser(target, '', multi, isDir);
+      } finally { btn.disabled = false; }
+    };
   } else {
     btn.onclick = () => openBrowser(target, '', multi, isDir);
   }
