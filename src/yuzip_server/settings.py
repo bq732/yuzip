@@ -9,6 +9,11 @@ FEATURE_DEFAULTS = {
     "autoPassword": False,       # 自动尝试密码：当前输入按设定编码 + 密码库（UTF-8）
     "autoPasswordCache": True,   # 缓存已匹配密码（仅内存，按压缩包；仅 autoPassword 开启时生效）
     "autoPasswordCacheTtl": 60,  # 缓存有效期（分钟，1-1440）
+    "batchPassword": False,      # 同批次复用已验证的密码
+    "passwordOrder": "saved",
+    "nestedBudgetMiB": 0,       # 0 表示只保留原有的单包限制
+    "protectResources": False,
+    "pairVolumes": False,
     "autoStartFromOpen": False,  # 从文件管理器打开后自动开始解压
     "recursiveExtract": False,   # 自动解压内层压缩包
     "detectHiddenArchives": False,  # 递归时按内容识别伪装或无后缀的内层压缩包
@@ -18,10 +23,10 @@ FEATURE_DEFAULTS = {
     "keepHiddenCarriers": False,  # 清理中间包时保留隐写载体
     "deleteOriginal": False,     # 顶层与全部内层都成功后删除原始压缩包
 }
-_BOOL_KEYS = ("autoPassword", "autoPasswordCache", "autoStartFromOpen",
+_BOOL_KEYS = ("batchPassword", "protectResources", "pairVolumes", "autoPassword", "autoPasswordCache", "autoStartFromOpen",
               "recursiveExtract", "detectHiddenArchives", "cleanupNested",
               "keepHiddenCarriers", "deleteOriginal")
-INT_MINMAX = {"autoPasswordCacheTtl": (1, 1440),
+INT_MINMAX = {"nestedBudgetMiB": (0, 1048576), "autoPasswordCacheTtl": (1, 1440),
               "recursiveDepth": (1, 8), "recursiveLimit": (1, 10000)}
 
 
@@ -30,6 +35,8 @@ class NestedPasswordSkipped(RuntimeError):
 
 
 def _coerce_setting(key, value):
+    if key == "passwordOrder" and value in ("saved", "recent", "frequent", "smart"):
+        return value
     if key in _BOOL_KEYS:
         if isinstance(value, bool):
             return value
@@ -110,6 +117,14 @@ def update_settings(patch, uid=None):
             raise
         if not updated.get("autoPassword") or not updated.get("autoPasswordCache"):
             auto_password_cache_clear(uid)
+        if not updated["batchPassword"] or not updated["autoPassword"]:
+            with JOBS_LOCK:
+                batches = {j["_batch"] for j in JOBS.values()
+                           if j.get("_batch") and j["uid"] == str(uid)}
+            for batch in batches:
+                with batch.lock:
+                    batch.share = False
+                    batch.passwords.clear()
         return updated
 
 
@@ -168,7 +183,21 @@ def _password_sources(uid, password, settings):
         sources.append((password, "input"))
     if settings.get("autoPassword") and valid_uid(uid):
         try:
-            for item in vault_list(uid):
+            items = vault_list(uid)
+            order = settings.get("passwordOrder", "saved")
+            if order in ("recent", "frequent", "smart"):
+                now = time.time()
+                def rank(item):
+                    hits = int(item.get("hits") or 0)
+                    recent = float(item.get("lastHit") or 0)
+                    if order == "recent":
+                        return (recent, hits)
+                    if order == "frequent":
+                        return (hits, recent)
+                    # 每过一周降低历史次数的权重，未命中项仍按保存顺序。
+                    return (hits / (1 + max(0, now - recent) / 604800), recent)
+                items.sort(key=rank, reverse=True)
+            for item in items:
                 pwd = item.get("password") if isinstance(item, dict) else ""
                 if isinstance(pwd, str) and pwd and all(pwd != existing for existing, _ in sources):
                     sources.append((pwd, "vault"))
@@ -224,6 +253,8 @@ def auto_password_source_label(source, uid=None, password=None):
             except Exception:
                 pass
         return "缓存"
+    if src == "batch":
+        return "本批次"
     if src == "manual":
         return "手动输入"
     if src.startswith("vault"):
@@ -371,6 +402,7 @@ def _retry_passwords(uid, path, params, settings, extra=None, job=None):
     if extra:
         candidates.append(extra)
     if auto_on:
+        candidates.extend(_batch_candidates(job, uid, settings))
         candidates.extend(password_candidates(uid, password, encoding, settings))
     out = []
     for cand in candidates:
@@ -514,6 +546,7 @@ def auto_list_with_password(job, params):
             except PasswordRequired:
                 continue
             auto_password_cache_put(uid, path, cand, settings=settings, job=job)
+            _record_vault_hit(uid, cand, settings)
             label = auto_password_source_label(cand["source"], uid=uid,
                                                password=cand.get("password"))
             result = dict(result)

@@ -211,7 +211,7 @@ def parse_threads(value):
 def job_slot_kind(fn, params):
     """按格式/线程数判断槽位类别：heavy 自身多线程占满核，light 单线程可多开。不嗅探文件。"""
     name = getattr(fn, "__name__", "")
-    if name == "do_extract":
+    if name in ("do_extract", "do_volume_set"):
         # -mmt 来自用户线程选择：显式 1 线程才可多开，自动/多线程会吃满核，必须随解压包一起限并发，否则多个 light 解压各占全核导致超订阅。
         return "light" if parse_threads(params.get("threads")) == 1 else "heavy"
     if name != "do_archive":

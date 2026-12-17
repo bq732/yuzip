@@ -94,6 +94,7 @@ def worker(jid, fn, params):
     _job_update(job, queued=False)
     # 排队中被取消则不起子进程，覆盖「已出队未开始」竞态。
     if job.get("cancelled"):
+        _finish_batch_job(job)
         _job_update(job, error="任务已取消", done=True, finished=time.time(),
                     proc=None, procs=[])
         return
@@ -117,6 +118,7 @@ def worker(jid, fn, params):
         log("job %s failed: %s" % (jid, msg))
     finally:
         _job_pop(job, "_partial_cleanup")
+        _finish_batch_job(job)
         _job_update(job, done=True, finished=time.time(), proc=None, procs=[])
         _release_claim(_job_pop(job, "_claim"))
         for tmp in _job_pop(job, "tempfiles", []):

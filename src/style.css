@@ -347,6 +347,13 @@ pre{
 .task-status.done{color:var(--ok)}
 .task-status.cancelled{color:var(--muted)}
 .task-status.failed{color:var(--danger)}
+.task-status.partial,.nested-warning{color:var(--warn)}
+.task-row.partial .task-fill{background:var(--warn)}
+.nested-details{font-size:13px;margin-top:8px}
+.nested-details summary{color:var(--accent);cursor:pointer}
+.nested-row{display:flex;align-items:center;gap:8px;padding:6px 0;line-height:1.5}
+.nested-row span{flex:1;min-width:0;overflow-wrap:anywhere}
+.nested-row button{flex:none}
 .task-bar{margin-top:9px;height:7px}
 .task-fill{height:100%;width:0;background:var(--accent);border-radius:99px;transition:width .3s var(--ease)}
 .task-fill.cancelled{background:var(--muted)}
@@ -606,6 +613,7 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
 /* ---------- 设置页 ---------- */
 .settings-list{display:flex;flex-direction:column;gap:8px}
 .settings-list .check{font-weight:500}
+#recursive-options:not([hidden]),#auto-password-cache-options:not([hidden]),#hidden-carrier-options:not([hidden]){display:flex;flex-direction:column;gap:8px;min-width:0}
 .settings-list .hint{margin:-4px 0 6px;line-height:1.5}
 #hidden-carrier-options{margin-left:10px;padding-left:14px;border-left:2px solid var(--line)}
 #hidden-carrier-options .hint{margin-top:4px}

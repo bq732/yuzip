@@ -43,6 +43,9 @@ def _resubmit_job(job, params, uid, **overrides):
     submit_params["uid"] = uid
     submit_params.update(overrides)
     new_id = new_job(job["kind"], job.get("title", ""), uid, submit_params)
+    if job.get("_retry_identity"):
+        with JOBS_LOCK:
+            JOBS[new_id].update(_retry_identity=job["_retry_identity"], _retry_nested=True)
     submit_job(new_id, route_fn, submit_params)
     return new_id
 
@@ -295,9 +298,13 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(paths, list) or not paths:
                 error(self, 400, "paths 必须是非空数组")
                 return
-            ids = []
+            if not all(isinstance(p, str) and p for p in paths):
+                error(self, 400, "批次路径不能为空")
+                return
+            ids, requests = [], []
             for path_item in paths:
                 params = dict(data)
+                params.pop("paths", None)
                 params["path"] = path_item
                 params["uid"] = data["uid"]  # 保持与通用 /api/extract 一致的 int uid
                 # autoRename 以用户勾选为准；未传时保持旧的批量默认（自动重命名）。
@@ -305,8 +312,14 @@ class Handler(BaseHTTPRequestHandler):
                 # 每个子任务用各自压缩包文件名作标题，与单个解压「解压 xxx.zip」一致，队列里一眼看出是哪一包。
                 file_title = "解压 " + os.path.basename(str(path_item))
                 jid = new_job("extract", file_title, uid, params)
-                submit_job(jid, do_extract, params)
                 ids.append(jid)
+                requests.append(params)
+            batch = ExtractionBatch(uid, ids, get_settings(uid))
+            with JOBS_LOCK:
+                for jid in ids:
+                    JOBS[jid]["_batch"] = batch
+            for jid, params in zip(ids, requests):
+                submit_job(jid, do_extract, params)
             json_response(self, 202, {"ok": True, "ids": ids, "count": len(ids)})
             return
 
@@ -327,14 +340,18 @@ class Handler(BaseHTTPRequestHandler):
                     pass
             # 排队中直接摘除，并同步收尾状态，避免永久留在队列中无法回收。
             with PARALLEL_LOCK:
-                for queued in [item for item in _JOB_QUEUE if item[0] == jid]:
+                removed = False
+                for queued in [item for item in _JOB_QUEUE if job and item[0] == jid]:
                     try:
                         _JOB_QUEUE.remove(queued)
+                        removed = True
                     except ValueError:
                         pass
-                if job and job.get("queued"):
+                if removed:
                     _job_update(job, done=True, finished=time.time(),
                                 error="任务已取消", queued=False)
+            if removed:
+                _finish_batch_job(job)
             if proc and proc not in procs:
                 procs.append(proc)
             alive = [p for p in procs if p and p.poll() is None]
@@ -390,6 +407,15 @@ class Handler(BaseHTTPRequestHandler):
                 error(self, 400, str(exc))
                 return
             json_response(self, 200, {"ok": True, "action": "continued", "id": new_id})
+            return
+
+        if path == "/api/retry-nested":
+            try:
+                jid = retry_nested(data.get("id"), data.get("token"), uid)
+            except (OSError, ValueError) as exc:
+                error(self, 400, str(exc))
+                return
+            json_response(self, 200, {"ok": True, "id": jid})
             return
 
         if path == "/api/job-retry":

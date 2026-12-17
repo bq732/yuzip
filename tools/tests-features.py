@@ -1164,6 +1164,247 @@ def _delete_requires_full_extract():
     assert not result["originalDeleted"] and os.path.exists(arc)
 check("keep original after selection or partial skip", _delete_requires_full_extract)
 
+
+def _batch_post(uid, paths, **kw):
+    h = _FakeHandler("/api/batch-extract", dict(kw, paths=paths), str(uid))
+    server.Handler.do_POST(h)
+    assert h.code == 202, h.response_json()
+    return h.response_json()["ids"]
+
+
+def _await_jobs(ids, uid, extra=0):
+    deadline = time.monotonic() + 18
+    while time.monotonic() < deadline:
+        jobs = server.list_jobs(uid)
+        relevant = [j for j in jobs if j["id"] in ids or (extra and j["title"].startswith("分卷配对 "))]
+        if len(relevant) == len(ids) + extra and all(j["done"] for j in relevant):
+            return relevant
+        time.sleep(.03)
+    raise AssertionError([(j["title"], j["stage"], j["error"]) for j in jobs])
+
+
+def _batch_shared():
+    uid = 6011
+    settings(uid, batchPassword=True, recursiveExtract=True)
+    d = Path(fresh_dir(ROOT + "/batchshared"))
+    d.mkdir()
+    secret = "same-pass-987"
+    inner = str(d / "inner.zip")
+    server.do_archive(job(), {"sources": [ROOT + "/src/hello.txt"], "output": inner,
+                              "fmt": "zip", "password": secret})
+    paths = [make_zip(str(d / (name + ".zip")), [("child.zip", Path(inner).read_bytes())])
+             for name in ("one", "two", "three")]
+    with patch.object(server, "_prompt_nested_password",
+                      return_value={"action": "ok", "password": secret}) as prompt:
+        ids = _batch_post(uid, paths)
+        jobs = _await_jobs(ids, uid)
+        assert prompt.call_count == 1, prompt.call_count
+        assert all(j["ok"] and j["result"].get("nestedCount") == 1 for j in jobs), jobs
+        assert all("_batch" not in server.JOBS[i] for i in ids)
+        assert secret not in json.dumps(jobs)
+        assert not server.vault_list(uid)
+        assert not server.auto_password_cache_get(uid, inner, settings=server.get_settings(uid))
+        # 新批次不复用，且不会把其他用户的候选带入。
+        ids = _batch_post(uid, paths[:2], dest=str(d / "second"))
+        _await_jobs(ids, uid)
+        assert prompt.call_count == 2
+check("batch prompts once and clears shared passwords", _batch_shared)
+
+
+def _share_isolation():
+    s = settings(6012, batchPassword=True)
+    j = job()
+    j.update(uid="6012", _batch=server.ExtractionBatch(6012, [j["id"]], s))
+    server.JOBS[j["id"]] = j
+    try:
+        server._verified_hit(j, 6012, {"password": "a", "encoding": "utf-8"}, s)
+        assert server._batch_candidates(j, 6012, s)
+        assert not server._batch_candidates(j, 6013, s)
+        server.update_settings({"batchPassword": False}, 6012)
+        assert not server._batch_candidates(j, 6012, s)
+    finally:
+        server.JOBS.pop(j["id"])
+check("shared password opt-out and uid isolation", _share_isolation)
+
+
+def _vault_order():
+    uid = 6014
+    s = settings(uid, passwordOrder="frequent")
+    for pwd in ("first", "second", "third"):
+        server.vault_remember(uid, pwd)
+    for pwd in ("second", "second", "third"):
+        server._record_vault_hit(uid, {"password": pwd}, s)
+    def values(order):
+        return [c["password"] for c in server.password_candidates(uid, settings=dict(s, passwordOrder=order))]
+    assert values("saved") == ["first", "second", "third"]
+    assert values("recent")[0] == "third"
+    assert values("frequent")[0] == values("smart")[0] == "second"
+    assert [i["password"] for i in server.vault_list(uid)] == values("saved")
+    raises(ValueError, lambda: server.update_settings({"passwordOrder": "invalid"}, uid))
+check("password order is independent from vault display", _vault_order)
+
+
+def _budget_and_protection():
+    uid = 6015
+    d = Path(fresh_dir(ROOT + "/budget"))
+    d.mkdir()
+    small = Path(make_zip(str(d / "child.zip"), [("file.txt", b"small")])).read_bytes()
+    outer = make_zip(str(d / "root.zip"), [("app/start.exe", b"MZP"), ("app/data.zip", small),
+                                          ("other/data.zip", small), ("extra.zip", small)])
+    settings(uid, recursiveExtract=True, protectResources=True, cleanupNested=True, deleteOriginal=True)
+    result = server.do_extract(job(), {"path": outer, "uid": uid})
+    assert result["nestedCount"] == 2 and result["nestedPartial"] and Path(outer).exists(), result
+    assert any(i["state"] == "protected" and i["path"] == "app/data.zip"
+               for i in result["nestedDetails"]), result
+    assert (d / "root/app/data.zip").exists()
+    assert (d / "root/other/data/file.txt").exists()
+    child = Path(make_zip(str(d / "big.zip"), [("file.txt", b"x" * 640000)])).read_bytes()
+    package = make_zip(str(d / "both.zip"), [("one.zip", child), ("two.zip", child)])
+    settings(uid, recursiveExtract=True, nestedBudgetMiB=1, deleteOriginal=True)
+    r = server.do_extract(job(), {"path": package, "uid": uid})
+    assert r["nestedCount"] == 1 and r["nestedPartial"] and r["expandedBytes"] < 1048576, r
+    assert not (d / "both/two/file.txt").exists() and Path(package).exists()
+    assert any("累计" in i["reason"] for i in r["nestedDetails"]), r
+    assert server._nested_cycle(job(), str(d / "both/two.zip"), [str(d / "big.zip")])
+    raises(ValueError, lambda: server.update_settings({"nestedBudgetMiB": -1}, uid))
+check("protect program folders, byte budget, identical siblings and ancestors", _budget_and_protection)
+
+
+def _nested_retry():
+    uid = 6016
+    settings(uid, recursiveExtract=True, deleteOriginal=True)
+    d = Path(fresh_dir(ROOT + "/retry"))
+    d.mkdir()
+    inner = str(d / "password.zip")
+    server.do_archive(job(), {"sources": [ROOT + "/src/hello.txt"], "output": inner,
+                              "fmt": "zip", "password": "redo"})
+    outer = make_zip(str(d / "out.zip"), [(name + "/same.zip", Path(inner).read_bytes())
+                                          for name in ("left", "right")])
+    with patch.object(server, "_prompt_nested_password", return_value={"action": "skip"}):
+        jid = _batch_post(uid, [outer])[0]
+        view = _await_jobs([jid], uid)[0]
+    items = view["result"]["nestedDetails"]
+    left, right = items
+    assert left["path"] == "left/same.zip" and right["path"] == "right/same.zip"
+    raises(ValueError, lambda: server.retry_nested(jid, left["token"], uid + 1))
+    (d / "out/right/same.zip").write_bytes(b"changed")
+    raises(ValueError, lambda: server.retry_nested(jid, right["token"], uid))
+    with patch.object(server, "_prompt_nested_password", return_value={"action": "ok", "password": "redo"}):
+        req = _FakeHandler("/api/retry-nested", {"id": jid, "token": left["token"]}, str(uid))
+        server.Handler.do_POST(req)
+        assert req.code == 200
+        new_id = req.response_json()["id"]
+        res = _await_jobs([new_id], uid)[0]
+        assert res["ok"], res
+        raises(ValueError, lambda: server.retry_nested(jid, left["token"], uid))
+    assert (d / "out/left/same.zip").exists() and Path(outer).exists()
+    assert list((d / "out/left").rglob("hello.txt"))
+check("nested retry checks uid, identity, one-shot and preserves source", _nested_retry)
+
+
+def _batch_parts():
+    uid = 6017
+    settings(uid, recursiveExtract=True, pairVolumes=True, deleteOriginal=True, cleanupNested=True)
+    d = Path(fresh_dir(ROOT + "/batchparts"))
+    d.mkdir()
+    whole = Path(make_zip(str(d / "joined.zip"), [("joined.txt", b"test payload")])).read_bytes()
+    paths = [make_zip(str(d / ("part%d.zip" % i)), [("joined.zip.%03d" % i, body)])
+             for i, body in [(2, whole[64:]), (1, whole[:64])]]
+    with patch.object(server, "heavy_limit", return_value=1):
+        ids = _batch_post(uid, paths)
+        results = _await_jobs(ids, uid, 1)
+    assert all(j["ok"] for j in results), [(j["title"], j["error"]) for j in results]
+    assert list((d / "part1").rglob("joined.txt"))
+    assert all(Path(p).exists() for p in paths)
+    assert (d / "part2/joined.zip.002").exists()
+    assert not list(d.rglob(".yuzip-stage-*"))
+    first = server._original_identity(str(d / "part1/joined.zip.001"))
+    raises(ValueError, lambda: server._check_volume_set([(1, first)], uid), "不完整")
+    raises(ValueError, lambda: server._check_volume_set([(1, first), (1, first)], uid), "冲突")
+check("pair volumes out of order with a single worker and preserve sources", _batch_parts)
+
+def _encrypted_batch_parts():
+    uid = 6020
+    settings(uid, batchPassword=True, recursiveExtract=True, pairVolumes=True)
+    d = Path(fresh_dir(ROOT + "/encparts"))
+    d.mkdir()
+    password = "volume-answer"
+    whole = str(d / "secure.7z")
+    server.do_archive(job(), {"sources": [ROOT + "/src/hello.txt"], "output": whole,
+                              "fmt": "7z", "password": password})
+    data = Path(whole).read_bytes()
+    paths = []
+    for i, content in enumerate([data[:64], data[64:]], 1):
+        part = d / ("secure.7z.%03d" % i)
+        part.write_bytes(content)
+        output = str(d / ("outer%d.zip" % i))
+        server.do_archive(job(), {"sources": [str(part)], "output": output,
+                                  "fmt": "zip", "password": password})
+        paths.append(output)
+    with patch.object(server, "_prompt_nested_password",
+                      return_value={"action": "ok", "password": password}) as prompt:
+        jobs = _await_jobs(_batch_post(uid, paths), uid, 1)
+    assert all(j["ok"] for j in jobs), [(j["title"], j["error"]) for j in jobs]
+    assert prompt.call_count == 1, prompt.call_args_list
+    assert len(list(d.rglob("hello.txt"))) == 1
+    assert not list(d.rglob(".yuzip-stage-*"))
+check("encrypted 7z volumes inherit the verified outer password", _encrypted_batch_parts)
+
+
+def _batch_mixed_passwords():
+    uid = 6018
+    settings(uid, batchPassword=True)
+    d = Path(fresh_dir(ROOT + "/mixedpwd"))
+    d.mkdir()
+    paths = []
+    answers = {}
+    for i, (password, encoding) in enumerate([("密码甲", "gbk"), ("alternate", ""), ("密码甲", "gbk")]):
+        path = str(d / ("input%d.zip" % i))
+        server.do_archive(job(), {"sources": [ROOT + "/src/hello.txt"], "output": path,
+                                  "fmt": "zip", "password": password, "passwordEncoding": encoding})
+        paths.append(path)
+        answers[path] = {"action": "ok", "password": password, "passwordEncoding": encoding}
+    with patch.object(server, "_prompt_nested_password", side_effect=lambda j, p, why: answers[p]) as prompt:
+        jobs = _await_jobs(_batch_post(uid, paths), uid)
+    assert all(j["ok"] for j in jobs) and prompt.call_count == 2, jobs
+    assert any(j["result"]["autoPassword"]["source"] == "本批次" for j in jobs)
+    assert len(list(d.rglob("hello.txt"))) == 3
+    assert all(secret not in json.dumps(jobs, ensure_ascii=False) for secret in ("密码甲", "alternate"))
+check("mixed batch passwords, verified GBK candidate and no duplicate outputs", _batch_mixed_passwords)
+
+
+def _batch_cancel_and_origin():
+    uid = 6019
+    s = settings(uid, batchPassword=True, recursiveExtract=True, pairVolumes=True)
+    d = Path(fresh_dir(ROOT + "/cancelparts"))
+    d.mkdir()
+    outer = make_zip(str(d / "first.zip"), [("data.zip.001", b"PK"), ("data.zip.002", b"data")])
+    with patch.object(server, "heavy_limit", return_value=0):
+        ids = _batch_post(uid, [outer, str(d / "second.zip")])
+        batch = server.JOBS[ids[0]]["_batch"]
+        for who in (uid + 1, uid):
+            h = _FakeHandler("/api/cancel", {"id": ids[1]}, str(who))
+            server.Handler.do_POST(h)
+            assert h.response_json()["cancelled"] == (who == uid)
+            assert (ids[1] in batch.pending) == (who != uid)
+    server.pump_jobs()
+    jobs = _await_jobs(ids, uid, 1)
+    assert not batch.pending and batch.incomplete and not batch.groups and not batch.passwords
+    assert any("未完成" in (j["error"] or "") for j in jobs), jobs
+    assert (d / "first/data.zip.001").exists()
+    j = job()
+    j["_batch"] = server.ExtractionBatch(uid, [j["id"]], s)
+    stats = {"root": str(d), "details": [], "total": 0, "skipped": [], "registered": 0}
+    stray = str(d / "first/data.zip.002")
+    server._collect_batch_volumes(j, [stray], s, set(), stats)
+    assert not j["_batch"].groups and stats["skipped"]
+    for i in range(120):
+        server._nested_detail(j, stats, str(d / str(i)), 1, "done")
+    server._nested_detail(j, stats, stray, 1, "failed")
+    assert len(stats["details"]) == 100 and stats["details"][-1]["state"] == "failed"
+check("cancel queued item, ignore unrelated volumes and cap details", _batch_cancel_and_origin)
+
+
 server._AUTO_PWD_CACHE.clear()
 print("\n%d pass, %d fail" % (len(ok), len(fail)))
 if fail:

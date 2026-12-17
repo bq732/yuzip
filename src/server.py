@@ -77,6 +77,7 @@ _FRAGMENTS = (
     "jobs.py",
     "splitstream.py",
     "extract.py",
+    "batch.py",
     "nested.py",
     "archive.py",
     "http_server.py",

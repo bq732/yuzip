@@ -178,7 +178,9 @@ async function onBatchExtract() {
     const needPwd = !!(pre && pre.needPassword) || wrongList.length > 0;
     let password = cachedPwd || '';
     let encoding = cachedEnc || '';
-    if (needPwd) {
+    // 选择批次复用时先逐包自动尝试，让后台在候选耗尽后统一询问。
+    const settings = currentSettings();
+    if (needPwd && !(settings.autoPassword && settings.batchPassword)) {
       const wrongNames = wrongList.map(x => String((x && x.path) || x).split('/').pop()).filter(Boolean).slice(0, 5).join('、');
       const desc = wrongList.length
         ? '有 ' + wrongList.length + ' 个压缩包密码错误' + (wrongNames ? '（' + wrongNames + '）' : '') + '，请重新输入解压密码；将用于本批次全部压缩包。'

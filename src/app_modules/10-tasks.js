@@ -16,13 +16,13 @@ function handleActiveJobPrompt(j) {
       id: j.id, promptId: prompt.id, password: pwd, passwordEncoding: encoding || ''
     }).catch(e => {
       promptedJobPrompts.delete(prompt.id);
-      toast('提交内层包密码失败: ' + e.message);
+      toast('提交压缩包密码失败: ' + e.message);
     });
   }, 'extract', () => {
     api('/api/job-password', 'POST', { id: j.id, promptId: prompt.id, action: 'skip' })
       .catch(e => {
         promptedJobPrompts.delete(prompt.id);
-        toast('跳过内层包失败: ' + e.message);
+        toast('跳过压缩包失败: ' + e.message);
       });
   });
 }
@@ -64,9 +64,11 @@ function describe(j) {
 
 function jobStatus(j) {
   if (j.queued && !j.done) return { text: '排队中', cls: 'queued' };
+  if (!j.done && j.passwordPrompt) return { text: '等待密码', cls: 'queued' };
   if (!j.done) return { text: '进行中', cls: 'running' };
   if (j.confirmResolved === 'continued') return { text: '已继续', cls: 'done' };
   if (j.confirmResolved === 'cancelled' || j.cancelled || (j.error && j.error.indexOf('已取消') >= 0)) return { text: '已停止', cls: 'cancelled' };
+  if (j.ok && (j.result?.nestedPartial || j.result?.partial)) return { text: '部分完成', cls: 'partial' };
   if (j.ok) return { text: '完成', cls: 'done' };
   if (j.needConfirm) return { text: '待确认', cls: 'queued' };
   if (j.needPassword) return { text: '需要密码', cls: 'failed' };
@@ -88,6 +90,48 @@ function taskMetaText(j) {
   if (j.started) s += ' · 用时 ' + fmtElapsed(j.elapsed);
   if (!j.done) s += ' · 正在处理，可随时停止';
   return s;
+}
+
+function renderNestedDetails(row, j) {
+  const result = j.result;
+  if (!result?.nestedDetails?.length || row.querySelector('.nested-details')) return;
+  const details = document.createElement('details');
+  details.className = 'nested-details';
+  const summary = document.createElement('summary');
+  const total = result.nestedTotal;
+  const shown = result.nestedDetails.length;
+  const counts = '解开 ' + (result.nestedCount || 0) + '，保留 ' + (result.nestedKept || 0);
+  summary.textContent = '内层解压明细（' + counts + (shown < total ? '，显示 ' + shown + ' / ' + total : '') + '）';
+  details.appendChild(summary);
+  for (const item of result.nestedDetails) {
+    const line = document.createElement('div');
+    line.className = 'nested-row';
+    const text = document.createElement('span');
+    text.textContent = '第 ' + item.depth + ' 层 · ' + item.path + ' · ' + item.reason;
+    if (item.state !== 'done') text.className = 'nested-warning';
+    line.appendChild(text);
+    if (item.token) {
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'ghost';
+      retry.textContent = '单独重试';
+      retry.title = '新建任务，自动重命名并保留此压缩包';
+      retry.onclick = async () => {
+        retry.disabled = true;
+        try {
+          await api('/api/retry-nested', 'POST', { id: j.id, token: item.token });
+          retry.textContent = '已提交';
+          startMonitor();
+        } catch (e) {
+          retry.disabled = false;
+          toast('无法重试 ' + e.message);
+        }
+      };
+      line.appendChild(retry);
+    }
+    details.appendChild(line);
+  }
+  row.querySelector('.task-detail').after(details);
 }
 
 function taskRow(j, expanded) {
@@ -184,6 +228,7 @@ function taskRow(j, expanded) {
   console_.textContent = jobLogText(j);
 
   row.append(head, bar, meta, detail, actions, console_);
+  renderNestedDetails(row, j);
   return row;
 }
 
@@ -207,6 +252,7 @@ function updateTaskRow(row, j) {
   }
   const detail = row.querySelector('.task-detail');
   if (detail) { const t = describe(j); if (detail.textContent !== t) detail.textContent = t; }
+  renderNestedDetails(row, j);
   const actions = row.querySelector('.task-actions');
   if (actions) {
     const wantRetry = !!(j.done && j.needPassword && !j.ok);
@@ -322,7 +368,7 @@ async function refreshTasks() {
           rememberJob(j.id);
         } else {
           rememberJob(j.id);
-          toast(j.ok ? '任务完成: ' + (j.title || j.kind) : (j.cancelled ? '任务已停止' : '任务失败: ' + (j.error || '')));
+          toast(j.ok ? '任务' + jobStatus(j).text + ' · ' + (j.title || j.kind) : (j.cancelled ? '任务已停止' : '任务失败: ' + (j.error || '')));
         }
       }
     }

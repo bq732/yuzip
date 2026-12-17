@@ -300,6 +300,7 @@ def _zip_extract_plan(path, dest, members, name_codec, job, size_confirmed):
             need = selected
     if not size_confirmed and need > EXTRACT_MAX_BYTES:
         raise SizeConfirmRequired(need)
+    _check_budget(job, need)
     _check_free_space(dest, need, job=job)
     return zinfos, need, wanted
 
@@ -1062,6 +1063,7 @@ def extract_tar_stream(job, path, dest, members, overwrite, threads, password, c
     _set_cleanup_allowed(job, None if tar_entries is None else
                          [e.get("Path") or e.get("Name") for e in tar_entries],
                          prefix, codec)
+    _check_budget(job, _tar_total)
     _check_free_space(dest, _tar_total, job=job)
     tar_files = sum(1 for e in tar_entries if not e.get("Folder")) if tar_entries else None
     if members:
@@ -1823,6 +1825,15 @@ def _merge_stage_into(source, target, overwrite):
     return written, skipped
 
 
+def _raise_walk_error(error):
+    raise error
+
+
+def _check_budget(job, size):
+    if job and job.get("_budget") and job["_expanded"] + size > job["_budget"]:
+        raise ExtractLimitExceeded("超过任务累计展开体积上限（%s）" % _human_bytes(job["_budget"]))
+
+
 def _commit_stage(layout, stage, job=None, overwrite=False):
     """把暂存目录内容提交到最终目录：覆盖时逐个原子替换，不覆盖时跳过同名文件，失败整棵删除。返回 (写入数, 跳过数)。"""
     if not stage or not os.path.isdir(stage):
@@ -1831,6 +1842,26 @@ def _commit_stage(layout, stage, job=None, overwrite=False):
     try:
         if not os.listdir(stage):
             return 0, 0
+        pair = getattr((job or {}).get("_batch"), "pair", False)
+        if job and (job.get("_budget") or pair):
+            # 暂存文件仅统计一次，改名或合并不重复扣减，声明体积不准时拒绝提交。
+            size = 0
+            for folder, _, files in os.walk(stage, onerror=_raise_walk_error):
+                if job.get("cancelled"):
+                    raise RuntimeError("任务已取消")
+                for name in files:
+                    volume = pair and _volume_key(name)
+                    if not volume and not job.get("_budget"):
+                        continue
+                    st = os.lstat(os.path.join(folder, name))
+                    if volume:
+                        # 同盘提交只改名。记录文件身份，排除目标目录中并发写入的分卷。
+                        job.setdefault("_volume_ids", set()).add(
+                            (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
+                    size += st.st_size
+                _check_budget(job, size)
+            if job.get("_budget"):
+                job["_expanded"] += size
         source = stage
         if layout["single"]:
             root_src = os.path.join(stage, layout["root"])
@@ -1871,14 +1902,14 @@ def _prompt_nested_password(job, path, reason=""):
     """
     name = os.path.basename(path)
     if reason:
-        msg = "%s；点「取消」将跳过该包并保留原文件。" % reason
+        msg = "「%s」%s，取消将保留该包。" % (name, reason)
     else:
         msg = "内层压缩包「%s」需要密码；点「取消」将跳过该包并保留原文件。" % name
     wait = {"event": threading.Event(), "promptId": uuid.uuid4().hex[:8],
             "path": path, "name": name, "message": msg, "result": None}
     job["_pwd_wait"] = wait
-    _job_update(job, stage="等待输入内层包密码：%s" % name)
-    _job_log(job, "内层压缩包需要密码，等待输入：%s" % name)
+    _job_update(job, stage="等待输入压缩包密码：%s" % name)
+    _job_log(job, "压缩包需要密码，等待输入：%s" % name)
     try:
         while True:
             if job.get("cancelled"):
@@ -1961,90 +1992,116 @@ def _extract_with_auto_password(job, params, settings, nested=False):
             remember_verified_password(params.get("uid"), params.get("path"),
                                        params.get("password"), params.get("passwordEncoding"),
                                        settings=settings, job=job)
+        if (params.get("password") and job.get("_encrypted_input") and not got[0].get("partial")
+                and got[0].get("files") and not got[0].get("skipped")):
+            _verified_hit(job, params.get("uid"), {"password": params["password"],
+                          "encoding": params.get("passwordEncoding") or "utf-8"}, settings)
         return got
     except PasswordRequired as first_exc:
         auto_on = auto_password_enabled(settings)
-        if not auto_on and not nested:
+        if not auto_on and not nested and not job.get("_retry_nested"):
             raise
         try:
             path = safe_path(params.get("path"), must_exist=True)
         except Exception:
             raise first_exc from None
         uid = params.get("uid")
-        candidates = _retry_passwords(uid, path, params, settings,
-                                      extra=_task_password_candidate(job), job=job)
-        if candidates:
-            if auto_on:
-                _job_log(job, ("内层包" if nested else "") +
-                         "密码不可用，开始自动尝试密码候选（共 %d 个）" % len(candidates))
-            else:
-                _job_log(job, "内层包密码与已试密码不同，尝试一次任务当前输入密码")
-        for idx, cand in enumerate(candidates):
-            if job.get("cancelled"):
-                raise RuntimeError("任务已取消")
-            _job_update(job, stage="正在尝试候选密码（%d/%d）" % (idx + 1, len(candidates)))
-            got = _extract_attempt_trial(job, params, path, uid, cand, settings=settings)
-            if got is None:
-                continue
+        batch = _batch_session(job, uid, settings)
+        with _password_turn(job, batch):
+            return _retry_extract_password(job, params, settings, nested, path, uid, first_exc, batch)
+
+
+def _retry_extract_password(job, params, settings, nested, path, uid, first_exc, batch):
+    auto_on = auto_password_enabled(settings)
+    candidates = _retry_passwords(uid, path, params, settings,
+                                  extra=_task_password_candidate(job), job=job)
+    if candidates:
+        if auto_on:
+            _job_log(job, ("内层包" if nested else "") +
+                     "密码不可用，开始自动尝试密码候选（共 %d 个）" % len(candidates))
+        else:
+            _job_log(job, "内层包密码与已试密码不同，尝试一次任务当前输入密码")
+    for idx, cand in enumerate(candidates):
+        if job.get("cancelled"):
+            raise RuntimeError("任务已取消")
+        _job_update(job, stage="正在尝试候选密码（%d/%d）" % (idx + 1, len(candidates)))
+        got = _extract_attempt_trial(job, params, path, uid, cand, settings=settings)
+        if got is None:
+            continue
+        result, trial, new_files = got
+        if result.get("partial") or result.get("skipped") or not result.get("files"):
+            return got
+        auto_password_cache_put(uid, path, cand, settings=settings, job=job)
+        _verified_hit(job, uid, cand, settings)
+        label = auto_password_source_label(cand["source"], uid=uid,
+                                           password=cand.get("password"))
+        enc_label = "" if (cand.get("encoding") or "utf-8") == "utf-8" else cand.get("encoding")
+        _job_update(job, stage="已自动匹配密码")
+        _job_log(job, ("内层包" if nested else "") + "已自动匹配密码（来源：%s%s）" % (
+            label, ("，编码：" + enc_label) if enc_label else ""))
+        result["autoPassword"] = {"used": True, "source": label,
+                                  "encoding": enc_label}
+        return result, trial, new_files
+    if not nested and batch is None and not job.get("_retry_nested"):
+        raise first_exc
+
+    # 内层包：所有自动尝试失败后，才弹窗等待用户输入（可取消跳过该包）。
+    if candidates:
+        reason = "密码自动尝试未成功" if auto_on else "密码不正确，请重新输入"
+    else:
+        reason = "该内层包已加密"
+    while True:
+        if job.get("cancelled"):
+            raise RuntimeError("任务已取消")
+        if not nested:
+            reason = "请输入正确的密码"
+        answer = _prompt_nested_password(job, path, reason)
+        if (answer.get("action") or "skip") != "ok":
+            if not nested:
+                raise RuntimeError("已跳过密码输入，保留压缩包")
+            raise NestedPasswordSkipped("用户跳过内层包密码输入")
+        pwd = answer.get("password") or ""
+        enc = (answer.get("passwordEncoding") or "").strip() or "utf-8"
+        cand = {"password": pwd, "encoding": enc, "source": "manual"}
+        got = _extract_attempt_trial(job, params, path, uid, cand, settings=settings)
+        if got is not None:
             result, trial, new_files = got
-            if result.get("partial") or not result.get("files"):
+            if result.get("partial") or result.get("skipped") or not result.get("files"):
                 return got
             auto_password_cache_put(uid, path, cand, settings=settings, job=job)
-            label = auto_password_source_label(cand["source"], uid=uid,
-                                               password=cand.get("password"))
+            _verified_hit(job, uid, cand, settings)
+            _set_task_password(job, pwd, enc, "manual")
             enc_label = "" if (cand.get("encoding") or "utf-8") == "utf-8" else cand.get("encoding")
-            _job_update(job, stage="已自动匹配密码")
-            _job_log(job, ("内层包" if nested else "") + "已自动匹配密码（来源：%s%s）" % (
-                label, ("，编码：" + enc_label) if enc_label else ""))
-            result["autoPassword"] = {"used": True, "source": label,
+            _job_update(job, stage="已匹配内层包密码" if nested else "已匹配压缩包密码")
+            _job_log(job, "压缩包已用手动密码解开（手动输入%s）" % (
+                ("，编码：" + enc_label) if enc_label else ""))
+            result["autoPassword"] = {"used": True, "source": "手动输入",
                                       "encoding": enc_label}
             return result, trial, new_files
-        if not nested:
-            raise first_exc
-
-        # 内层包：所有自动尝试失败后，才弹窗等待用户输入（可取消跳过该包）。
-        if candidates:
-            reason = "密码自动尝试未成功" if auto_on else "密码不正确，请重新输入"
-        else:
-            reason = "该内层包已加密"
-        while True:
-            if job.get("cancelled"):
-                raise RuntimeError("任务已取消")
-            answer = _prompt_nested_password(job, path, reason)
-            if (answer.get("action") or "skip") != "ok":
-                raise NestedPasswordSkipped("用户跳过内层包密码输入")
-            pwd = answer.get("password") or ""
-            enc = (answer.get("passwordEncoding") or "").strip() or "utf-8"
-            cand = {"password": pwd, "encoding": enc, "source": "manual"}
-            got = _extract_attempt_trial(job, params, path, uid, cand, settings=settings)
-            if got is not None:
-                result, trial, new_files = got
-                if result.get("partial") or not result.get("files"):
-                    return got
-                auto_password_cache_put(uid, path, cand, settings=settings, job=job)
-                _set_task_password(job, pwd, enc, "manual")
-                enc_label = "" if (cand.get("encoding") or "utf-8") == "utf-8" else cand.get("encoding")
-                _job_update(job, stage="已匹配内层包密码")
-                _job_log(job, "内层包已用手动密码解开（手动输入%s）" % (
-                    ("，编码：" + enc_label) if enc_label else ""))
-                result["autoPassword"] = {"used": True, "source": "手动输入",
-                                          "encoding": enc_label}
-                return result, trial, new_files
-            reason = "密码或编码不正确，请重新输入"
+        reason = "密码或编码不正确，请重新输入"
 
 
 def do_extract(job, params):
     """解压入口：自动密码、失败清理与可选嵌套/清理/删原包后处理。"""
     settings = get_settings(params.get("uid"))
+    if job.get("_retry_nested"):
+        settings["deleteOriginal"] = False
+        if job.get("_retry_identity"):
+            _validate_retry_file(job["_retry_identity"], params["uid"])
+    if settings.get("recursiveExtract") and settings.get("nestedBudgetMiB"):
+        job["_budget"] = settings["nestedBudgetMiB"] * 1024 ** 2
+        job["_expanded"] = 0
     original = _original_identity(params.get("path")) if settings.get("deleteOriginal") else None
     try:
         result, eff_params, new_files = _extract_with_auto_password(job, params, settings)
         if result and not params.get("_nested"):
             _apply_post_extract_options(job, eff_params, result, new_files, settings, original)
+            if "_budget" in job:
+                result["expandedBytes"] = job["_expanded"]
         return result
     finally:
         for _key in ("_task_password", "_task_passwordEncoding", "_task_passwordSource",
-                     "_pwd_cache"):
+                     "_pwd_cache", "_volume_ids", "_encrypted_input"):
             job.pop(_key, None)
 
 
@@ -2096,6 +2153,9 @@ def _do_extract_impl(job, params):
         _job_update(job, stage="正在检查压缩包")
         _premerge_size_check(path, job, password=pwd_arg)
     layout_entries, zpath = _smart_entries(path, params, job)
+    job["_encrypted_input"] = not params.get("members") and any(
+        e.get("Encrypted") == "+" and not e.get("Folder") and str(e.get("Size")) != "0"
+        for e in layout_entries or ())
     layout = _smart_layout(path, params, container, layout_entries, job)
     final_dest = layout["final"]
     # 最终目录必须仍落在容器（解压到哪一层）内，绝不能沿软链写到容器外。
@@ -2236,6 +2296,7 @@ def _do_extract_impl(job, params):
     _job_update(job, stage="正在检查压缩包")
     _total, entries = _archive_size_guard(zpath, job=job, password=pwd_arg, forced_type=forced_type,
                                           size_confirmed=size_confirmed, members=members)
+    _check_budget(job, _total)
     _check_free_space(dest, _total, job=job)
     # 归档内文件总数（不含目录），用于精确计算被跳过的同名文件数。
     archive_files = sum(1 for e in entries if not e.get("Folder")) if entries else None

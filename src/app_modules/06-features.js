@@ -18,6 +18,11 @@ function consumeAutoStartAfterList(path, result) {
 
 const SETTING_DEFAULTS = {
   autoPassword: false,
+  passwordOrder: 'saved',
+  batchPassword: false,
+  nestedBudgetMiB: 0,
+  protectResources: false,
+  pairVolumes: false,
   autoPasswordCache: true,
   autoPasswordCacheTtl: 60,
   autoStartFromOpen: false,
@@ -40,7 +45,8 @@ function syncFeatureOptionState() {
   const recursive = !!(recEl && recEl.checked);
   const recursiveOptions = $('recursive-options');
   if (recursiveOptions) recursiveOptions.hidden = !recursive;
-  for (const id of ['set-hidden-archives', 'set-recursive-depth', 'set-recursive-limit', 'set-cleanup-nested']) {
+  for (const id of ['set-hidden-archives', 'set-recursive-depth', 'set-recursive-limit', 'set-nested-budget',
+    'set-protect-resources', 'set-pair-volumes', 'set-cleanup-nested']) {
     const el = $(id);
     if (el) setMuted(el, !recursive, recursive ? '' : '开启「自动递归解压内层压缩包」后可调');
   }
@@ -58,6 +64,12 @@ function renderSettingsForm() {
   const s = currentSettings();
   const setChecked = (id, value) => { const el = $(id); if (el) el.checked = !!value; };
   setChecked('set-auto-password', s.autoPassword);
+  setChecked('set-batch-password', s.batchPassword);
+  setChecked('set-protect-resources', s.protectResources);
+  setChecked('set-pair-volumes', s.pairVolumes);
+  $('set-password-order').value = s.passwordOrder;
+  const budget = $('set-nested-budget');
+  budget.value = budget.defaultValue = s.nestedBudgetMiB;
   setChecked('set-auto-password-cache', s.autoPasswordCache);
   setChecked('set-auto-start', s.autoStartFromOpen);
   setChecked('set-recursive', s.recursiveExtract);
@@ -86,6 +98,11 @@ function renderSettingsForm() {
 }
 function collectSettingsPatch() {
   return {
+    batchPassword: $('set-batch-password').checked,
+    passwordOrder: $('set-password-order').value,
+    nestedBudgetMiB: $('set-nested-budget').valueAsNumber,
+    protectResources: $('set-protect-resources').checked,
+    pairVolumes: $('set-pair-volumes').checked,
     autoPassword: !!($('set-auto-password') && $('set-auto-password').checked),
     autoPasswordCache: !!($('set-auto-password-cache') && $('set-auto-password-cache').checked),
     autoPasswordCacheTtl: Number($('set-auto-password-cache-ttl') && $('set-auto-password-cache-ttl').value) || 60,
@@ -124,6 +141,13 @@ function onSettingsChanged() {
     return;
   }
   // 在事件发生时读取表单，避免等待上一次请求时把尚未输完的数字一并提交。
+  const budget = $('set-nested-budget');
+  if (!budget.validity.valid) {
+    budget.value = budget.defaultValue;
+    toast('累计展开上限应为 0–1048576 MiB 的整数，已恢复原值');
+    return;
+  }
+  budget.defaultValue = budget.value;
   const patch = collectSettingsPatch();
   latestSettingsPatch = patch;
   limit.defaultValue = limit.value;

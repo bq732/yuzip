@@ -229,6 +229,9 @@ def vault_update(uid, entry_id, password, label):
         # 与别的条目重复时删掉那条，避免重复密码。
         items = [it for it in items
                  if it is target or not (isinstance(it, dict) and it.get("password") == password)]
+        if target.get("password") != password:
+            target.pop("hits", None)
+            target.pop("lastHit", None)
         target["password"] = password
         if label is not None:
             target["label"] = (label or "未命名").strip()
@@ -245,3 +248,21 @@ def vault_forget(uid, entry_id):
         data[key] = items
         _vault_save(data)
     return True
+
+
+def _record_vault_hit(uid, cand, settings):
+    """只为选用排序的用户记录已命中的库条目，不添加密码、不调整保存顺序。"""
+    if (not valid_uid(uid) or settings.get("passwordOrder", "saved") == "saved"
+            or not settings.get("autoPassword")):
+        return
+    try:
+        with VAULT_LOCK:
+            data = _vault_load()
+            for item in data.get(_vault_key(uid), []):
+                if item.get("password") == cand["password"]:
+                    item["hits"] = int(item.get("hits") or 0) + 1
+                    item["lastHit"] = time.time()
+                    _vault_save(data)
+                    break
+    except (OSError, ValueError, TypeError):
+        log("无法保存密码库使用统计")

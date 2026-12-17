@@ -9,6 +9,7 @@ def _pwd_arg(password):
 def _zip_listing_entries(zf):
     """把 zipfile 成员转换为统一的列表条目结构。"""
     return [{"Path": zi.filename, "Size": str(zi.file_size),
+             "Encrypted": "+" if zi.flag_bits & 1 else "-",
              "Folder": zi.is_dir(), "Attributes": "D" if zi.is_dir() else ""}
             for zi in zf.infolist()]
 

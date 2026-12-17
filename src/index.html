@@ -199,11 +199,20 @@
           <label class="check"><input type="checkbox" id="set-auto-start" autocomplete="off"> 从文件管理器打开后自动开始解压</label>
           <p class="hint">确认格式并列出内容后开始解压。仅凭扩展名尝试打开时只预览。</p>
           <label class="check"><input type="checkbox" id="set-auto-password" autocomplete="off"> 自动尝试密码</label>
-          <p class="hint">先尝试当前密码（按设置的编码），再按顺序尝试密码库中的密码。全部失败后提示输入，可手动选择其他编码。</p>
+          <p class="hint">优先使用当前输入和已验证的密码，再按所选顺序尝试密码库。全部失败后提示输入，可手动选择其他编码。</p>
           <p class="hint warn">密码库条目按 UTF-8 尝试。密码越多，等待时间越长。</p>
           <div id="auto-password-cache-options" hidden>
+            <label class="inline-field" for="set-password-order">密码库尝试顺序
+              <select id="set-password-order">
+                <option value="saved">保存顺序</option><option value="recent">最近成功优先</option>
+                <option value="frequent">成功次数优先</option><option value="smart">综合次数与时间</option>
+              </select>
+            </label>
+            <p class="hint">选择其他顺序时记录命中次数和时间，密码库的显示顺序不变。</p>
+            <label class="check"><input type="checkbox" id="set-batch-password"> 同批次复用已验证的密码</label>
+            <p class="hint">同一批任务逐包验密，批次结束后清空共享列表。此项独立于下方的单包缓存。</p>
             <label class="check"><input type="checkbox" id="set-auto-password-cache" autocomplete="off"> 缓存已匹配密码</label>
-            <p class="hint">开启后，匹配或手动验证成功的密码会在内存中按压缩包记住一段时间，再次打开或解压同一文件时优先尝试；关闭本开关或「自动尝试密码」时立即失效。关闭时缓存只在当前解压任务内生效。</p>
+            <p class="hint">开启后，匹配或手动验证成功的密码会在内存中按压缩包记住一段时间，再次打开或解压同一文件时优先尝试；关闭本开关或「自动尝试密码」时立即失效。关闭后不再按文件跨任务缓存，批次复用由上方开关控制。</p>
             <label class="inline-field" for="set-auto-password-cache-ttl">缓存有效期
               <select id="set-auto-password-cache-ttl">
                 <option value="5">5 分钟</option><option value="15">15 分钟</option><option value="30">30 分钟</option>
@@ -238,6 +247,14 @@
               <input type="number" id="set-recursive-limit" min="1" max="10000" step="1" value="200" required inputmode="numeric" autocomplete="off" aria-describedby="recursive-limit-hint">
             </label>
             <p class="hint" id="recursive-limit-hint">每个任务可处理 1–10000 个，默认 200 个。各层合计，普通文件不计入。超出时保留剩余压缩包和原包。</p>
+            <label class="inline-field" for="set-nested-budget">累计展开上限（MiB）
+              <input type="number" id="set-nested-budget" value="0" min="0" max="1048576" step="1" required inputmode="numeric" autocomplete="off">
+            </label>
+            <p class="hint">每个任务合计外层和各内层解出的文件大小，0 表示不额外限制。超限时保留未完成的包。</p>
+            <label class="check"><input type="checkbox" id="set-protect-resources"> 跳过程序资源目录</label>
+            <p class="hint">发现普通 EXE、DLL、动态库或 macOS 应用标记时，保留该目录及子目录中的压缩包。</p>
+            <label class="check"><input type="checkbox" id="set-pair-volumes"> 配对批量解压得到的分卷</label>
+            <p class="hint">收集本批外包解出的 .001、.002 或 .part1.rar 等分卷，另建任务解到首卷旁。需额外暂存空间，保留来源包和分卷。</p>
             <label class="check"><input type="checkbox" id="set-hidden-archives" autocomplete="off" aria-describedby="hidden-archives-hint"> 识别并解压内层隐写包</label>
             <p class="hint" id="hidden-archives-hint">按内容检查图片、音视频和无后缀等文件。扫描大量文件时可能较慢。</p>
             <div id="hidden-carrier-options" hidden>

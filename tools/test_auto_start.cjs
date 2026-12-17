@@ -191,3 +191,35 @@ test('单包预览后可手动解压，探测期间增加第二个包不自动�
   assert.equal(calls[1].data.overwrite, true);
   assert.equal(calls[1].data.autoRename, false);
 });
+
+test('批次复用启用后由后台逐包验密，默认仍在预检时询问', async () => {
+  for (const share of [false, true]) {
+    const ctx = setup();
+    ctx.cfg.settings = { autoPassword: true, batchPassword: share };
+    ctx.extractSelection = () => ['/one.zip', '/two.zip'];
+    ctx.syncExtractMode = ctx.startMonitor = () => {};
+    const sent = [];
+    ctx.api = async (url, data, payload) => {
+      if (url === '/api/batch-precheck') return { needPassword: true };
+      assert.equal(url, '/api/batch-extract');
+      sent.push(payload);
+      return { ids: [] };
+    };
+    const pending = ctx.onBatchExtract();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ctx.asks.length, share ? 0 : 1);
+    if (!share) ctx.asks[0].ok('legacy', '');
+    await pending;
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].password, share ? '' : 'legacy');
+  }
+});
+
+test('任务列表区分等待密码、部分完成和完成', () => {
+  const ctx = setup();
+  const file = path.join(__dirname, '../src/app_modules/10-tasks.js');
+  vm.runInContext(fs.readFileSync(file, 'utf8'), ctx, { filename: file });
+  assert.equal(ctx.jobStatus({ passwordPrompt: {} }).text, '等待密码');
+  assert.equal(ctx.jobStatus({ done: true, ok: true, result: { nestedPartial: true } }).text, '部分完成');
+  assert.equal(ctx.jobStatus({ done: true, ok: true }).text, '完成');
+});
