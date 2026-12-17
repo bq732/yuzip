@@ -17,7 +17,7 @@ function updateDestination() {
     ($('once-clean').checked ? '清理中间包' : '保留中间包') +
     ($('once-protect-resources').checked ? ' · 跳过资源目录' : '') +
     ($('once-pair-volumes').checked ? ' · 配对分卷' : '') +
-    ($('once-hidden').checked ? ' · 识别隐写包' : '');
+    ($('once-hidden').checked ? ' · 识别隐藏包' : '');
   $('once-carriers').parentElement.hidden = !$('once-hidden').checked;
   $('once-carriers').disabled = !$('once-clean').checked;
 }
