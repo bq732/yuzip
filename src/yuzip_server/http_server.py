@@ -597,6 +597,20 @@ def _post_list_page(handler, data, uid):
     return
 
 
+@_value_error_as_400
+def _post_authorizations(handler, data, uid):
+    action = data.get("action", "list")
+    path = None
+    if action == "revoke":
+        content_type = handler.headers.get("Content-Type", "").split(";")[0].strip().lower()
+        path = data.get("path")
+        if content_type != "application/json" or not isinstance(path, str) or not path:
+            raise ValueError("请指定要撤销的个人授权目录")
+    elif action != "list":
+        raise ValueError("未知的授权操作")
+    _yz_http_helpers.json_response(handler, 200, _yz_acl.authorizations(uid, path))
+
+
 # do_POST 路由表：path → 处理函数(handler, data, uid)。
 # 公共部分（/api/ 前缀、JSON 解析、网关校验、未知接口 404）在 do_POST 统一处理，
 # 各处理函数只负责参数校验与业务；/api/extract、/api/archive 留在末尾。
@@ -621,6 +635,7 @@ _POST_ROUTES = {
     "/api/browse": _post_browse,
     "/api/stat": _post_stat,
     "/api/vault": _post_vault,
+    "/api/authorizations": _post_authorizations,
 }
 
 class Handler(BaseHTTPRequestHandler):
@@ -677,6 +692,7 @@ class Handler(BaseHTTPRequestHandler):
                 "archiveCapabilities": {f: _yz_archive.archive_format_capabilities(f) for f in formats},
                 "extractOnly": ["rar", "rar5", "arj", "lzh", "iso", "cab", "wim"],
                 "home": home, "canSetParallel": _can_set_parallel(uid),
+                "canRequestAccess": bool(os.environ.get("TRIM_API_TOKEN")),
                 "browseRoots": _yz_pathutil.authorized_roots(uid),
                 "settings": _yz_settings.get_settings(uid),
             })

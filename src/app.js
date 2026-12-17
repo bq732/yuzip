@@ -115,7 +115,7 @@ function showTab(name) {
   }
   const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   if (changed) window.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
-  if (name === 'settings') loadVault();
+  if (name === 'settings') { loadVault(); loadAuthorizations(); }
   else if (changed) maskVaultPasswords();
   if (name === 'tasks') { startMonitor(); loadRecoveries(); }
   else if (!monitorRunning) stopMonitor();
@@ -782,9 +782,15 @@ async function loadConfig() {
   syncArchiveFormatOptions();
 }
 
-function initFromUrl() {
+async function initFromUrl() {
   const p = new URLSearchParams(location.search).get('path');
   if (!p) return;
+  // 先申请再读取文件统计。等待时若用户改选，不启动来源于旧链接的任务。
+  if (cfg?.canRequestAccess) {
+    const seq = listGuard.next();
+    if (!await authorizeSelection([p], false) || !listGuard.isCurrent(seq) ||
+        extractSelection().length || $('panel-extract').hidden) return;
+  }
   // 只进 chip，输入框留空，避免把长路径摊在界面上
   addExtractPicked([p]);
   showTab('extract');
@@ -1054,6 +1060,147 @@ for (const el of document.querySelectorAll('#panel-settings .settings-list input
   if (el.type === 'number') {
     el.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing) el.blur(); });
   }
+}
+
+// —— 职责：飞牛当前账号的目录授权、撤销与选择器联动 ——
+let grantRoots = [];
+let grantAvailable = false;
+let grantBusy = false;
+const coversDirectory = (root, path) => path === root || path.startsWith(root + '/');
+const grantHelp = '请在飞牛中打开雨压缩，或在应用中心管理目录权限。';
+
+function renderAuthorizations(result) {
+  const items = result.items || [];
+  grantRoots = [...new Set(items.map(item => item.path))];
+  grantAvailable = !!result.available && !app.isStandaloneWeb;
+  const list = $('grant-list');
+  list.replaceChildren();
+  $('grant-count').textContent = result.available ? grantRoots.length + ' 个已授权目录' :
+    (items.length ? items.length + ' 个应用授权目录' : '个人授权不可用');
+  const status = $('grant-status');
+  status.textContent = grantAvailable ? (items.length ? '' : '暂无已授权目录') :
+    [result.message, grantHelp].filter(Boolean).join('。');
+  for (const {path, personal} of items) {
+    const row = document.createElement('li');
+    const text = document.createElement('div');
+    const note = document.createElement('small');
+    note.textContent = personal ? '个人授权' : '应用授权 · 在飞牛应用中心管理';
+    text.append(path, note);
+    row.append(text);
+    if (personal) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'ghost danger';
+      button.textContent = '撤销';
+      button.setAttribute('aria-label', '撤销授权 ' + path);
+      button.onclick = () => showConfirm(
+        '撤销对以下目录的个人授权？不会删除文件。若上级目录或应用仍有授权，此目录仍可访问。\n' + path,
+        () => loadAuthorizations(path), null, '撤销目录授权', '撤销授权');
+      row.append(button);
+    }
+    list.append(row);
+  }
+  updateFoldSummaries();
+}
+
+async function readAuthorizations(revoke) {
+  const body = revoke ? {action:'revoke', path:revoke} : {action:'list'};
+  const result = await api('/api/authorizations', 'POST', body);
+  renderAuthorizations(result);
+  if (revoke) {
+    for (let i = browseRecent.length - 1; i >= 0; i--) {
+      if (coversDirectory(revoke, browseRecent[i])) browseRecent.splice(i, 1);
+    }
+    cfg.browseRoots = (cfg.browseRoots || []).filter(r => !coversDirectory(revoke, r.path));
+    toast('已撤销个人授权');
+  }
+  return result;
+}
+
+// 避免刷新回包盖掉撤销结果，或同时打开多个飞牛授权框。
+async function withGrantControls(work) {
+  if (grantBusy) { toast('正在处理目录授权，请稍后重试'); return false; }
+  grantBusy = true;
+  const controls = busy => {
+    $('grant-add').disabled = busy || !grantAvailable || typeof app.pickUserFile !== 'function';
+    $('grant-refresh').disabled = busy;
+    for (const b of $('grant-list').querySelectorAll('button')) b.disabled = busy;
+  };
+  controls(true);
+  try {
+    return await work();
+  } catch (e) {
+    if (!pickerCancelled(e)) {
+      const message = e.message || '未能完成授权，请刷新列表后重试';
+      $('grant-status').textContent = message;
+      toast(message);
+    }
+    return false;
+  } finally {
+    grantBusy = false;
+    controls(false);
+  }
+}
+
+function loadAuthorizations(revoke) {
+  if (grantBusy && !revoke) return;
+  return withGrantControls(() => readAuthorizations(revoke));
+}
+
+$('grant-refresh').onclick = () => loadAuthorizations();
+$('grant-add').onclick = () => withGrantControls(async () => {
+  const result = await app.pickUserFile({directory:true, multiple:true, title:'选择要授权的目录'});
+  const paths = result?.data;
+  if (!Array.isArray(paths) || !paths.length) {
+    if (result?.msg && !pickerCancelled(result)) throw Error(result.msg);
+    return;
+  }
+  await readAuthorizations();
+  if (!paths.every(p => grantRoots.some(root => coversDirectory(root, p.replace(/\/+$/, ''))))) {
+    throw Error('飞牛尚未确认全部目录授权，请刷新列表核对');
+  }
+  toast('已更新目录授权');
+});
+
+async function authorizeSelection(paths, directory) {
+  if (!cfg?.canRequestAccess || app.isStandaloneWeb) return true;
+  return withGrantControls(async () => {
+    const folders = new Set();
+    for (const path of paths) {
+      if (typeof path !== 'string' || !/^\/vol\d+\//.test(path) || /\/\.{1,2}(\/|$)|\/\/|[\r\n\0]/.test(path)) {
+        throw Error('请选择有效的飞牛存储路径');
+      }
+      folders.add(directory ? path.replace(/\/+$/, '') : path.slice(0, path.lastIndexOf('/')));
+    }
+    const result = await readAuthorizations();
+    const pending = [];
+    for (const folder of [...folders].sort((a,b) => a.length - b.length)) {
+      if (grantRoots.some(root => coversDirectory(root, folder)) ||
+          pending.some(root => coversDirectory(root, folder))) continue;
+      if (/^\/vol\d+$/.test(folder)) throw Error('不能自动申请整个存储卷，请先在设置中管理目录授权');
+      pending.push(folder);
+    }
+    if (!pending.length) return true;
+    if (!result.available || typeof app.authorizeUserFile !== 'function') throw Error(grantHelp);
+    let changed = false;
+    try {
+      for (const path of pending) {
+        const response = await app.authorizeUserFile(path);
+        if (response?.data !== true) {
+          toast(response?.msg || '未获得目录授权，已取消本次选择');
+          return false;
+        }
+        changed = true;
+      }
+    } finally {
+      // 即使后续目录被拒绝，也要同步此前已确认的授权。
+      if (changed) await readAuthorizations();
+    }
+    if (!pending.every(p => grantRoots.some(root => coversDirectory(root, p)))) {
+      throw Error('飞牛尚未确认目录授权，请在设置中刷新后重试');
+    }
+    return true;
+  });
 }
 
 // —— 职责：列目录与日志/大小格式化 ——
@@ -2971,8 +3118,12 @@ $('btn-archive').onclick = async () => {
   sources = allSources; $('src-path').value = ''; refreshSources();
   archiving = true; $('btn-archive').disabled = true;
   try {
+    // 压缩文件夹时，默认输出在它的上级目录。只在用户提交时申请该输出位置。
+    const output = out || defaultOut();
+    if (!out && cfg?.canRequestAccess && !grantRoots.some(root => coversDirectory(root, currentDir())) &&
+        !await authorizeSelection([output], false)) return;
     await startJob('/api/archive', {
-      sources: allSources, output: out || defaultOut(), fmt: $('archive-fmt').value,
+      sources: allSources, output, fmt: $('archive-fmt').value,
       level: Number($('level').value), threads: Number($('ar-threads').value),
       volume: volume,
       password: caps.password ? (archivePwd || null) : null,
@@ -3032,6 +3183,7 @@ async function pickInto(target, directory, multiple) {
     return PICK_FAILED;
   }
   if (!Array.isArray(picked) || !picked.length) return PICK_CANCELLED;
+  if (!await authorizeSelection(picked, directory)) return PICK_CANCELLED;
   {
     if (target === $('open-path')) {
       // 选中的包进 chip（显示文件名），输入框不堆路径；已选的继续保留
@@ -3092,11 +3244,15 @@ function renderBrowseRoots() {
   const box = $('browse-quick');
   const list = $('browse-quick-list');
   if (!box || !list) return;
-  const roots = [...(cfg?.browseRoots || []), ...browseRecent.map(path => ({path,label:'最近 · ' + path.split('/').pop()}))];
+  const roots = [...grantRoots.map(path => ({ path, label:'授权 · ' + path.split('/').pop() })),
+    ...(cfg?.browseRoots || []), ...browseRecent.map(path => ({path,label:'最近 · ' + path.split('/').pop()}))];
+  const seen = new Set();
   list.innerHTML = '';
   if (!roots.length) { box.hidden = true; return; }
   box.hidden = false;
   for (const root of roots) {
+    if (seen.has(root.path)) continue;
+    seen.add(root.path);
     const b = document.createElement('button');
     b.className = 'browse-root'; b.type = 'button';
     b.textContent = root.label || root.path;
@@ -3111,9 +3267,9 @@ async function openBrowser(target, startPath, multi, isDir) {
   browseMulti = !!multi;
   browseDirOnly = !!isDir;
   browseSelection = new Set(
-    browseMulti ? normalizePathList(target.value) : []
+    browseMulti && !browseDirOnly ? normalizePathList(target.value) : []
   );
-  $('browse-hint').hidden = !browseMulti;
+  $('browse-hint').hidden = !browseMulti || browseDirOnly;
   $('browse-current-folder').hidden = !browseMulti;
   $('browse-ok').textContent = browseMulti ? '确定' : '选择此路径';
   // 起点取首段路径的父目录，别整串按 / 切
@@ -3122,6 +3278,15 @@ async function openBrowser(target, startPath, multi, isDir) {
   renderPickedPaths();
   renderBrowseRoots();
   openModal('browse-modal', '#browse-path');
+  if (cfg?.canRequestAccess) {
+    const seq = browseGuard.next();
+    await loadAuthorizations();
+    if (!browseGuard.isCurrent(seq) || browseTarget !== target) return;
+    renderBrowseRoots();
+    if (grantRoots.length && !grantRoots.some(root => coversDirectory(root, browsePath))) {
+      browsePath = grantRoots[0];
+    }
+  }
   await renderBrowser(browsePath);
 }
 let searchTimer;
@@ -3296,6 +3461,7 @@ $('browse-ok').onclick = () => {
 for (const [btnId, target, isDir, multi] of [
   ['btn-pick', $('open-path'), false, true],
   ['btn-pick-src', $('src-path'), false, true],
+  ['btn-pick-src-dir', $('src-path'), true, true],
   ['btn-pick-dest', $('extract-dest'), true, false],
   ['btn-pick-out', $('archive-out'), true, false],
 ]) {
@@ -3464,7 +3630,9 @@ function loadDefaults() {
 }
 // 折叠摘要与保存状态分开，避免后台返回时覆盖摘要或展开后恢复旧状态。
 const foldControls = [];
-const settingCards = document.querySelectorAll('#panel-settings .card');
+// 现有五栏的折叠位已持久化，新增栏使用第 6 位，不随显示顺序变化。
+const settingCards = [...document.querySelectorAll('#panel-settings .card:not(.authorizations)'),
+  document.querySelector('#panel-settings .authorizations')];
 function updateFoldSummaries() {
   const s = currentSettings();
   for (const card of settingCards) {
@@ -3479,6 +3647,8 @@ function updateFoldSummaries() {
         if (el.id === 'pref-defaultThreads') return '线程 ' + text;
         return el.id === 'pref-defaultFormat' ? text.toUpperCase() : text;
       }).filter(Boolean).join(' · ');
+    } else if (card.classList.contains('authorizations')) {
+      summary.textContent = $('grant-count').textContent;
     } else if (card.querySelector('#vault-list')) {
       summary.textContent = vaultLoaded ? vault.length + ' 条记录' : '当前账号的密码';
     } else if (card.querySelector('#set-recursive')) {

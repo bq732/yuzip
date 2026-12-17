@@ -1,6 +1,6 @@
 # —— 职责：ACL 实现：缓存、check_acl、路径权限复核 ——
 import collections
-import contextlib
+from http.client import HTTPResponse
 import json
 import os
 import socket
@@ -51,6 +51,48 @@ def _acl_cache_store(cache_key, value):
         _ACL_CACHE.pop(cache_key, None)
         _ACL_CACHE[cache_key] = (now + ACL_CACHE_TTL, value)
 
+def _trim_file(method, data):
+    """仅服务端可调用的飞牛开放接口。网关拒绝、异常响应和超时均不能视作授权。"""
+    token = os.environ.get("TRIM_API_TOKEN")
+    if not token:
+        raise ValueError("未连接飞牛授权服务")
+    payload = {
+        "reqId": str(time.time_ns()),
+        "req": method,
+        "appName": _yz_config.APP_NAME,
+        "data": data,
+    }
+    body = json.dumps(payload).encode("utf-8")
+    req = (
+        "POST /api/v1/trimapp HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Content-Type: application/json\r\n"
+        "Authorization: Bearer %s\r\n"
+        "Content-Length: %d\r\n"
+        "Connection: close\r\n\r\n" % (token, len(body))
+    ).encode("utf-8") + body
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(5)
+            sock.connect(_yz_config.API_SOCKET)
+            sock.sendall(req)
+            with HTTPResponse(sock) as response:
+                response.begin()
+                if response.status != 200:
+                    raise ValueError("网关拒绝请求")
+                limit = 4 * 1024 * 1024
+                raw = response.read(limit + 1)
+                if len(raw) > limit:
+                    raise ValueError("响应过大")
+                result = json.loads(raw)
+                if result.get("code") != 0:
+                    raise ValueError("接口调用失败")
+                return result["data"]
+    except Exception as exc:
+        _yz_http_helpers.log("%s failed (%s)" % (method, type(exc).__name__))
+        raise ValueError("飞牛授权服务不可用，请检查系统版本和应用权限") from exc
+
+
 def check_acl(path, uid, mode="read"):
     """调 trim.file.checkUserACL：True 允许 / False 拒绝，默认失败关闭；开发开关且无 token 时返回 None。"""
     token = os.environ.get("TRIM_API_TOKEN", "")
@@ -69,40 +111,8 @@ def check_acl(path, uid, mode="read"):
         cached = _acl_cached(cache_key)
         if cached is not None:
             return cached
-    payload = {
-        "reqId": str(int(time.time() * 1000)),
-        "req": "trim.file.checkUserACL",
-        "appName": _yz_config.APP_NAME,
-        "data": {"uid": int(uid), "path": path},
-    }
-    body = json.dumps(payload).encode("utf-8")
-    req = (
-        "POST /api/v1/trimapp HTTP/1.1\r\n"
-        "Host: localhost\r\n"
-        "Content-Type: application/json\r\n"
-        "Authorization: Bearer %s\r\n"
-        "Content-Length: %d\r\n"
-        "Connection: close\r\n\r\n" % (token, len(body))
-    ).encode("utf-8") + body
     try:
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        with contextlib.closing(s):
-            s.settimeout(5)
-            s.connect(_yz_config.API_SOCKET)
-            s.sendall(req)
-            chunks = []
-            while True:
-                chunk = s.recv(65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-        raw = b"".join(chunks)
-        payload = raw.split(b"\r\n\r\n", 1)[-1]
-        result = json.loads(payload.decode("utf-8", "replace"))
-        if result.get("code") != 0:
-            _yz_http_helpers.log("ACL check failed: %s" % result.get("msg"))
-            return False
-        data = result.get("data") or {}
+        data = _trim_file("trim.file.checkUserACL", {"uid": int(uid), "path": path})
         if isinstance(data, list) and data:
             data = data[0]
         if not isinstance(data, dict):
@@ -243,7 +253,7 @@ def _authorized_roots():
         mtime = os.stat(paths_file).st_mtime
     except OSError:
         mtime = None
-    sig = (env_a, env_s, mtime)
+    sig = (env_a, env_s, paths_file, mtime, _dev_no_acl())
     cached = _AUTH_ROOTS_CACHE
     with _AUTH_ROOTS_LOCK:
         if cached["sig"] == sig:
@@ -287,25 +297,99 @@ def _authorized_roots():
         return roots
 
 
-def _within_authorized(path):
-    """路径是否在授权根内：True 界内 / False 越界或零授权 / None 无配置来源（dev/test）。"""
+# 个人目录只来自飞牛，不写入全局 accessible_paths。按 UID 分锁，同一账号的刷新与撤销串行。
+# 每个槽最多缓存一个账号的读结果，避免浏览目录时为每个文件重复查授权清单。
+_GRANT_SLOTS = [(threading.Lock(), {}) for _ in range(64)]
+
+
+def _personal_roots(uid, *, fresh=False, revoke=None):
+    if not _yz_core.valid_uid(uid):
+        raise ValueError("缺少有效的网关用户身份")
+    uid = int(uid)
+    lock, cache = _GRANT_SLOTS[uid % len(_GRANT_SLOTS)]
+    with lock:
+        if (not fresh and revoke is None and cache.get("uid") == uid
+                and cache["expires"] > time.monotonic()):
+            return cache["paths"]
+        previous = cache.get("paths") if cache.get("uid") == uid else None
+        cache.clear()
+
+        def fetch():
+            data = _trim_file("trim.file.getUserAccessibleFolders", {"uid": uid})
+            if not isinstance(data, dict) or not isinstance(data.get("paths"), (list, type(None))):
+                raise ValueError("无法识别飞牛返回的授权列表")
+            paths = {}
+            for path in data.get("paths") or []:
+                if not isinstance(path, str) or "\0" in path:
+                    continue
+                path = path.rstrip("/")
+                if _yz_config.VOL_RE.match(path) and os.path.normpath(path) == path:
+                    paths[path] = None
+            return tuple(paths)
+
+        try:
+            paths = fetch()
+        except ValueError:
+            # 只短暂缓存拒绝结果，避免旧系统或网关离线时每个目录项都重复等待超时。
+            cache.update(uid=uid, paths=(), expires=time.monotonic() + 2)
+            raise
+        if revoke is not None:
+            if not isinstance(revoke, str) or revoke not in paths:
+                raise ValueError("当前账号没有此项个人授权，请刷新列表")
+            result = _trim_file("trim.file.delUserAccessibleFolder", {"uid": uid, "path": revoke})
+            if not isinstance(result, dict) or result.get("suc") is not True:
+                raise ValueError("飞牛未确认撤销，请刷新列表")
+            paths = fetch()
+            if revoke in paths:
+                raise ValueError("飞牛未确认撤销，请刷新列表")
+        if paths != previous or revoke is not None:
+            with _ACL_CACHE_LOCK:
+                for key in list(_ACL_CACHE):
+                    if str(key[2]) == str(uid):
+                        del _ACL_CACHE[key]
+        cache.update(uid=uid, paths=paths, expires=time.monotonic() + 2)
+        return paths
+
+
+def authorizations(uid, revoke=None):
+    """只允许管理当前网关账号自己的授权，应用级目录还需确认该账号可读才能展示。"""
+    message = ""
+    try:
+        personal = _personal_roots(uid, fresh=True, revoke=revoke)
+    except ValueError as exc:
+        if revoke is not None:
+            raise
+        personal = ()
+        message = str(exc)
+    items = [{"path": p, "personal": True} for p in personal]
+    for path in _authorized_roots() or ():
+        if _yz_config.VOL_RE.match(path) and check_acl(path, uid) is True:
+            items.append({"path": path, "personal": False})
+    return {"ok": True, "items": items, "available": not message, "message": message}
+
+
+def _within_authorized(path, uid=None, mode="read"):
+    """应用授权与当前账号授权取并集，实际访问仍须通过 checkUserACL。"""
     roots = _authorized_roots()
     if roots is None:
         return None
     try:
         real = os.path.realpath(path)
+        if any(real == r or real.startswith(r.rstrip("/") + "/") for r in roots):
+            return True
+        if uid is None or not os.environ.get("TRIM_API_TOKEN") or not _yz_config.VOL_RE.match(real):
+            return False
+        # 对比原始授权根，不能把被替换成符号链接的授权目录扩大到链接目标。
+        return any(real == r or real.startswith(r + "/")
+                   for r in _personal_roots(uid, fresh=mode != "read"))
     except (OSError, ValueError):
         return False
-    for root in roots:
-        if real == root or real.startswith(root.rstrip("/") + "/"):
-            return True
-    return False
 
 
 def acl_denied(path, uid, mode="read"):
     """网关 ACL 明确拒绝即拦下；新目标问最近已存在父目录；不做属主/进程权限兜底。"""
     # 授权根边界：checkUserACL 只反映 OS 权限，界外一律拒绝。
-    within = _within_authorized(path)
+    within = _within_authorized(path, uid, mode)
     if within is False:
         _yz_http_helpers.log("ACL denied: %s uid=%s mode=%s (outside authorized roots)" % (path, uid, mode))
         return True
@@ -325,7 +409,7 @@ def acl_denied(path, uid, mode="read"):
         target = nearest_existing(path)
         if target != path and check_acl(target, uid, mode) is True:
             # 回退到的父目录也必须仍在授权边界内，避免经父目录越权写到边界外。
-            if _within_authorized(target) is not False:
+            if _within_authorized(target, uid, mode) is not False:
                 return False
         # 子目录取证仅对已存在目标生效，防子目录授权覆盖父目录拒绝。
         if target == path and _children_prove_grant(target, uid, mode):

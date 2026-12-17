@@ -45,7 +45,7 @@ FEATURE_DEFAULTS = {
 _BOOL_KEYS = ("batchPassword", "protectResources", "pairVolumes", "autoPassword", "autoPasswordCache", "autoStartFromOpen",
               "recursiveExtract", "detectHiddenArchives", "cleanupNested",
               "keepHiddenCarriers", "deleteOriginal")
-INT_MINMAX = {"foldedSettings": (0, 31), "nestedBudgetMiB": (0, 1048576), "autoPasswordCacheTtl": (1, 1440),
+INT_MINMAX = {"foldedSettings": (0, 63), "nestedBudgetMiB": (0, 1048576), "autoPasswordCacheTtl": (1, 1440),
               "recursiveDepth": (1, 8), "recursiveLimit": (1, 10000)}
 
 

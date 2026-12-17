@@ -187,7 +187,7 @@ def _settings_ui_autosave_contract():
     assert re.findall(r'data-tab="([^"]+)"', html) == ["extract", "create", "tasks", "settings"]
     assert 'id="panel-vault"' not in html
     panel = html.split('id="panel-settings"', 1)[1].split('</main>', 1)[0]
-    assert re.findall(r"<h2>([^<]+)</h2>", panel) == ["密码库", "自动解压与密码", "清理与嵌套", "默认压缩与解压行为", "外观"]
+    assert re.findall(r"<h2>([^<]+)</h2>", panel) == ["密码库", "授权管理", "自动解压与密码", "清理与嵌套", "默认压缩与解压行为", "外观"]
     for style in ("navStyle", "uiStyle"):
         options = panel.split('id="pref-%s"' % style, 1)[1].split('</select>', 1)[0]
         assert re.findall(r'<option value="([^"]+)"', options) == ["flat", "glass"]
@@ -746,7 +746,7 @@ class _FakeHandler:
         self.path = path
         self._data = data
         body = b"" if data is None else json.dumps(data).encode("utf-8")
-        self.headers = {"Content-Length": str(len(body))}
+        self.headers = {"Content-Length": str(len(body)), "Content-Type": "application/json"}
         self.rfile = _FakeRFile(body)
         self.wfile = _FakeWFile()
         self._uid_val = uid
@@ -1782,6 +1782,110 @@ def _cancel_budget():
     _new_api("settings",dict(foldedSettings=7))
     assert server.get_settings(8022)["foldedSettings"] == 7 and server.get_settings(8023)["foldedSettings"] == 24
 check("precheck cancellation, concurrency permission and fold isolation",_cancel_budget)
+
+
+def _grant_gateway():
+    import socketserver
+    from http.server import BaseHTTPRequestHandler
+    from yuzip_server import acl, config
+    root = Path(_real, "grants")
+    personal = str(root / "docs")
+    shared = str(root / "shared")
+    for folder in (personal, shared, personal + "-other"):
+        Path(folder).mkdir(parents=True)
+    child = Path(personal, "a.txt")
+    child.write_text("test")
+    Path(personal, "link").symlink_to(personal + "-other")
+    grants = {8022: [personal], 8023: [personal + "-other"]}
+    calls = []
+
+    class Gateway(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            assert self.path == "/api/v1/trimapp" and self.headers["Authorization"] == "Bearer test"
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert req["appName"] == config.APP_NAME and req["reqId"]
+            data = req["data"]
+            uid = data["uid"]
+            calls.append((req["req"], uid))
+            if req["req"] == "trim.file.getUserAccessibleFolders":
+                reply = {"paths": grants[uid]}
+            elif req["req"] == "trim.file.delUserAccessibleFolder":
+                grants[uid].remove(data["path"])
+                reply = {"suc": True}
+            else:
+                assert req["req"] == "trim.file.checkUserACL"
+                reply = [{"readable": data["path"] != str(root / "hidden"),
+                          "writable": True, "deletable": False}]
+            body = json.dumps({"code": 0, "data": reply}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as td, \
+            patch.dict(os.environ, {"TRIM_API_TOKEN":"test", "TRIM_PKGVAR":td,
+                                    "TRIM_DATA_ACCESSIBLE_PATHS":shared + ":" + str(root / "hidden"),
+                                    "TRIM_DATA_SHARE_PATHS":""}), \
+            patch.object(config, "API_SOCKET", td + "/gateway"), \
+            socketserver.UnixStreamServer(config.API_SOCKET, Gateway) as gateway:
+        thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+        thread.start()
+        try:
+            result = _new_api("authorizations", {"uid":8023})
+            assert result["available"] and result["items"] == [
+                {"path":personal,"personal":True}, {"path":shared,"personal":False}], result
+            assert all(uid == 8022 for _, uid in calls)
+            assert not acl.acl_denied(str(child), "8022")
+            assert acl.acl_denied(personal + "-other", "8022")
+            assert acl.acl_denied(personal + "/link", "8022")
+            assert not acl.acl_denied(personal + "/new", 8022, "write")
+            assert acl.acl_denied(personal, 8022, "delete")
+            assert acl.acl_denied(personal, 8023)
+            assert not acl.acl_denied(personal + "-other", 8023)
+            assert len(_new_api("browse", {"path":personal})["entries"]) == 1
+            _new_api("browse", {"path":str(root)}, status=400)
+            for bad in (shared, personal + "/..", personal + "-other", str(child), None):
+                _new_api("authorizations", dict(action="revoke", path=bad, uid=8023), status=400)
+            _new_api("authorizations", dict(action="grant", path=shared), status=400)
+            result = _new_api("authorizations", dict(action="revoke", path=personal, uid=8023))
+            assert result["items"] == [{"path":shared,"personal":False}]
+            assert grants == {8022:[], 8023:[personal + "-other"]} and child.exists()
+            assert acl.acl_denied(str(child), 8022) and not acl.acl_denied(shared, 8022)
+            grants[8022].append(personal)
+            assert _new_api("authorizations", {})["available"]
+            assert not acl.acl_denied(str(child), 8022)
+            grants[8022].clear()
+            assert acl.acl_denied(personal, 8022, "write")
+        finally:
+            gateway.shutdown()
+            thread.join()
+
+
+def _grant_failures():
+    from yuzip_server import acl
+    path = str(Path(_real, "grant-failure"))
+    with patch.dict(os.environ, {"TRIM_API_TOKEN":"test"}), \
+            patch.object(acl, "_authorized_roots", return_value=[]), \
+            patch.object(acl, "check_acl", return_value=True), \
+            patch.object(acl, "_trim_file", return_value={"paths":[path]}) as request:
+        assert _new_api("authorizations", {})["available"]
+        assert not acl.acl_denied(path, 8022)
+        _new_api("authorizations", {"action":"revoke", "path":path}, status=400)
+        request.return_value = {"paths":"wrong type"}
+        assert not _new_api("authorizations", {})["available"]
+        assert acl.acl_denied(path, 8022)
+        request.side_effect = ValueError("unavailable")
+        assert acl.acl_denied(path, 8022, "write")
+        _new_api("authorizations", {"action":"revoke", "path":path}, status=400)
+    _new_api("settings", {"foldedSettings":63})
+    assert server.get_settings(8022)["foldedSettings"] == 63
+
+
+check("fnOS socket, grant ownership, app roots, symlinks, revoke and browse", _grant_gateway)
+check("invalid grants, unconfirmed revoke, gateway failure and folds", _grant_failures)
 
 
 print("\n%d pass, %d fail" % (len(ok), len(fail)))

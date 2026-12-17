@@ -71,9 +71,15 @@ async function loadConfig() {
   syncArchiveFormatOptions();
 }
 
-function initFromUrl() {
+async function initFromUrl() {
   const p = new URLSearchParams(location.search).get('path');
   if (!p) return;
+  // 先申请再读取文件统计。等待时若用户改选，不启动来源于旧链接的任务。
+  if (cfg?.canRequestAccess) {
+    const seq = listGuard.next();
+    if (!await authorizeSelection([p], false) || !listGuard.isCurrent(seq) ||
+        extractSelection().length || $('panel-extract').hidden) return;
+  }
   // 只进 chip，输入框留空，避免把长路径摊在界面上
   addExtractPicked([p]);
   showTab('extract');

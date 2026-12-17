@@ -129,7 +129,8 @@
         </div>
         <div class="src-row">
           <textarea id="src-path" rows="1" placeholder="粘贴文件或文件夹路径，每行一项" aria-label="文件或文件夹路径，每行一项"></textarea>
-          <button id="btn-pick-src" class="ghost" type="button" title="多选文件">选择来源</button>
+          <button id="btn-pick-src" class="ghost" type="button" title="多选文件">选文件</button>
+          <button id="btn-pick-src-dir" class="ghost" type="button" title="多选文件夹">选文件夹</button>
           <button id="btn-add-src" class="primary" type="button">添加</button>
         </div>
         <div class="chips" id="src-chips"></div>
@@ -225,6 +226,20 @@
         <div class="tree-tools"><input type="search" placeholder="搜索密码备注" id="vault-search" aria-label="搜索密码备注"><small id="vault-count"></small>
         <button class="ghost" id="vault-export">导出</button><button class="ghost" id="vault-import">导入</button><input type="file" accept=".json" id="vault-file" hidden></div>
         <div class="vault-list" id="vault-list"></div>
+      </section>
+
+      <section class="card authorizations">
+        <div class="card-head">
+          <div class="head-main"><h2>授权管理</h2></div>
+          <small id="grant-count">当前账号的目录权限</small>
+        </div>
+        <div class="grant-tools">
+          <button class="primary" id="grant-add" type="button" disabled>添加目录</button>
+          <button class="ghost" id="grant-refresh" type="button">刷新</button>
+        </div>
+        <p class="hint">选择文件时申请所在目录，选择文件夹时只申请该文件夹。已有授权覆盖的目录不会重复申请。</p>
+        <p id="grant-status" class="hint" role="status"></p>
+        <ul id="grant-list" aria-label="已授权目录"></ul>
       </section>
 
       <section class="card">

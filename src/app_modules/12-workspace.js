@@ -141,7 +141,9 @@ function loadDefaults() {
 }
 // 折叠摘要与保存状态分开，避免后台返回时覆盖摘要或展开后恢复旧状态。
 const foldControls = [];
-const settingCards = document.querySelectorAll('#panel-settings .card');
+// 现有五栏的折叠位已持久化，新增栏使用第 6 位，不随显示顺序变化。
+const settingCards = [...document.querySelectorAll('#panel-settings .card:not(.authorizations)'),
+  document.querySelector('#panel-settings .authorizations')];
 function updateFoldSummaries() {
   const s = currentSettings();
   for (const card of settingCards) {
@@ -156,6 +158,8 @@ function updateFoldSummaries() {
         if (el.id === 'pref-defaultThreads') return '线程 ' + text;
         return el.id === 'pref-defaultFormat' ? text.toUpperCase() : text;
       }).filter(Boolean).join(' · ');
+    } else if (card.classList.contains('authorizations')) {
+      summary.textContent = $('grant-count').textContent;
     } else if (card.querySelector('#vault-list')) {
       summary.textContent = vaultLoaded ? vault.length + ' 条记录' : '当前账号的密码';
     } else if (card.querySelector('#set-recursive')) {

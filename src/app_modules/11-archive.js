@@ -492,8 +492,12 @@ $('btn-archive').onclick = async () => {
   sources = allSources; $('src-path').value = ''; refreshSources();
   archiving = true; $('btn-archive').disabled = true;
   try {
+    // 压缩文件夹时，默认输出在它的上级目录。只在用户提交时申请该输出位置。
+    const output = out || defaultOut();
+    if (!out && cfg?.canRequestAccess && !grantRoots.some(root => coversDirectory(root, currentDir())) &&
+        !await authorizeSelection([output], false)) return;
     await startJob('/api/archive', {
-      sources: allSources, output: out || defaultOut(), fmt: $('archive-fmt').value,
+      sources: allSources, output, fmt: $('archive-fmt').value,
       level: Number($('level').value), threads: Number($('ar-threads').value),
       volume: volume,
       password: caps.password ? (archivePwd || null) : null,

@@ -724,7 +724,7 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
 .card-head h2{font-size:17px}
 input[type=search],textarea{background:var(--bg-sunken);border:1px solid var(--line-strong);color:var(--ink);font:inherit;line-height:22px;padding:9px 12px;min-width:0;border-radius:10px;flex:1;min-height:42px;resize:vertical}
 textarea:focus,input[type=search]:focus{outline:2px solid var(--accent)}
-#btn-pick-src{background:var(--accent-weak);color:var(--accent-ink);border-color:var(--accent-weak);font-weight:600}
+#btn-pick-src,#btn-pick-src-dir{background:var(--accent-weak);color:var(--accent-ink);border-color:var(--accent-weak);font-weight:600}
 #panel-settings,#panel-tasks{max-width:940px;margin:auto}
 #panel-settings .card-head{flex-wrap:wrap;gap:8px}
 #panel-settings small{flex:1;min-width:120px}
@@ -976,3 +976,13 @@ input[type=checkbox]{accent-color:#1869e3}
 #restore-list button,#alert-message,#size-confirm-message,#target-preview{overflow-wrap:anywhere;white-space:pre-wrap}
 #restore-list button{max-width:100%;height:auto;text-align:left}
 #alert-message,#size-confirm-message{overflow:auto;max-height:52vh}
+
+
+/* 目录授权 */
+.grant-tools,#grant-list li{display:flex;align-items:center;gap:10px}
+#grant-list{padding:0;margin:10px 0 0;list-style:none;max-height:min(40vh,330px);overflow:auto}
+#grant-list:empty,#grant-status:empty{display:none}
+#grant-list li{padding:10px 0;border-top:1px solid var(--line)}
+#grant-list li>div{flex:1;min-width:0;overflow-wrap:anywhere;white-space:pre-wrap}
+#grant-list small{display:block;color:var(--muted);margin-top:3px}
+#grant-list button{flex:none}

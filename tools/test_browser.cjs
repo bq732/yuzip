@@ -12,6 +12,13 @@ const path = require('node:path');
     let paged = false, recovered = false;
     let submitted, browsed = 0, rejectStyle = false;
     const settings = {deleteOriginal:true,defaultFormat:'7z'};
+    const grants = new Set(), asked = [];
+    await page.exposeFunction('authorize', (folder, explicit) => {
+      if (!explicit) asked.push(folder);
+      if (folder.endsWith('/拒绝')) return false;
+      if (!folder.endsWith('/未确认')) grants.add(folder);
+      return true;
+    });
     page.on('pageerror', e => errors.push(e.message));
     await page.route('**/*', r => {
       const url = new URL(r.request().url());
@@ -20,8 +27,15 @@ const path = require('node:path');
       if (name.startsWith('api/')) {
         const obj = {ok:true};
         if (name === 'api/config') Object.assign(obj, {
-          settings,codepages:[{label:'自动',value:''}],formats:['7z','zip'],extractOnly:[]
+          canRequestAccess:true,settings,codepages:[{label:'自动',value:''}],formats:['7z','zip'],extractOnly:[]
         });
+        if (name === 'api/authorizations') {
+          const body = r.request().postDataJSON();
+          if (body.action === 'revoke') grants.delete(body.path);
+          obj.available = true;
+          obj.items = [...grants].map(path=>({path,personal:true}));
+          obj.items.push({path:'/vol1/shared',personal:false});
+        }
         if (name === 'api/jobs') obj.jobs = [];
         if (name === 'api/browse') browsed++;
         if (name === 'api/vault') obj.items = [{id:'ref',label:'常用'}];
@@ -62,7 +76,17 @@ const path = require('node:path');
           isWeb = !location.search.includes('mobileHost');
           getPlatformConfig(){ return {theme:window.mode||'dark'} }
           $on(e,f){ if(!this.isWeb) throw Error('mobile'); if(e==='os/theme') window.change=f }
-          async pickFile(){ throw {msg:'Cancelled'} }
+          async pickFile(opts){
+            if (!window.pick) throw {msg:'Cancelled'};
+            window.options = opts;
+            return window.pick;
+          }
+          async authorizeUserFile(path){ return {data:await window.authorize(path,false)} }
+          async pickUserFile(opts){
+            if (!opts.directory) throw Error('expected directory picker');
+            for (const path of window.pick) await window.authorize(path,true);
+            return {data:window.pick};
+          }
         }`
       });
       if (['index.html','app.js','style.css'].includes(name)) return r.fulfill({path:path.resolve('src',name)});
@@ -94,7 +118,7 @@ const path = require('node:path');
     assert.equal(await page.inputValue('#pwd-saved'),'');
     await page.click('#pwd-ok');
     await page.click('#tab-settings');
-    assert.equal(await page.locator('#panel-settings .fold').count(),5);
+    assert.equal(await page.locator('#panel-settings .fold').count(),6);
     assert.equal(await page.locator('.card.folded').count(),2);
     await page.click('.defaults .fold');
     await page.click('.appearance .fold');
@@ -112,6 +136,7 @@ const path = require('node:path');
         await page.evaluate(theme => window.change(theme),theme);
         for (const width of [320,390,640,641,768,1366]) {
           await page.setViewportSize({width,height:800});
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
           assert.deepEqual(await appearance(),[nav === 'glass',ui === 'glass']);
           const geom = await page.evaluate(() => {
             const bar = document.querySelector('.tabs').getBoundingClientRect();
@@ -152,7 +177,7 @@ const path = require('node:path');
         rows:new Set([...document.querySelectorAll('.tab')].map(t=>t.offsetTop)).size,
         hints:[...document.querySelectorAll('#panel-settings .card-head small')].filter(el=>el.offsetHeight).length
       }));
-      assert.deepEqual(geometry,{overflow:0,rows:1,hints:5},'folded settings at '+width+' '+JSON.stringify(geometry));
+      assert.deepEqual(geometry,{overflow:0,rows:1,hints:6},'folded settings at '+width+' '+JSON.stringify(geometry));
     }
     await page.click('.defaults .fold');
     assert(await page.isVisible('#pref-defaultPolicy'));
@@ -164,7 +189,7 @@ const path = require('node:path');
     assert.equal(await page.inputValue('#archive-fmt'),'zip');
     await page.check('#once-keep');
     await page.click('#tab-settings');
-    assert.equal(await page.locator('.card.folded').count(),4);
+    assert.equal(await page.locator('.card.folded').count(),5);
     await page.click('.card:has(#set-auto-password) .fold');
     await page.check('#set-auto-password');
     await page.waitForFunction(() => document.querySelector('#save-state').textContent==='已保存');
@@ -235,6 +260,62 @@ const path = require('node:path');
     assert.equal(await mode(),'light');
     await page.evaluate(() => { window.mode='dark'; });
     await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark',null,{timeout:6500});
+    asked.length = 0;
+    grants.clear();
+    const pick = async (selector, files) => {
+      await page.evaluate(files => { window.pick = files; }, files);
+      await page.click(selector);
+      await page.waitForSelector(selector+':enabled');
+    };
+    await page.setViewportSize({width:360,height:750});
+    await pick('#btn-pick',['/vol1/u/abc/a.zip','/vol1/u/abc/b.7z','/vol1/shared/c.zip']);
+    assert.deepEqual(asked,['/vol1/u/abc']);
+    assert.match(await page.textContent('#extract-chips'),/b.7z/);
+    await pick('#btn-pick',['/vol1/u/abc/sub/d.zip']);
+    assert.equal(asked.length,1);
+    await pick('#btn-pick',['/vol1/u/拒绝/no.zip']);
+    await pick('#btn-pick',['/vol1/u/未确认/no.zip']);
+    await pick('#btn-pick',['/vol1/never.zip']);
+    assert.equal(asked.length,3);
+    assert.doesNotMatch(await page.textContent('#extract-chips'),/no.zip|never.zip/);
+    assert(await page.isHidden('#browse-modal'));
+    await page.click('#tab-create');
+    await pick('#btn-pick-src-dir',['/vol1/u/abcd/子目录','/vol1/u/abcd']);
+    assert.deepEqual(await page.evaluate(()=>window.options),{multiple:true,directory:true});
+    assert.equal(asked.length,4);
+    assert.equal(asked.at(-1),'/vol1/u/abcd');
+    await pick('#btn-pick-out',['/vol1/u/拒绝']);
+    assert.equal(await page.inputValue('#archive-out'),'');
+    await pick('#btn-pick-out',['/vol1/u/out']);
+    assert.equal(await page.inputValue('#archive-out'),'/vol1/u/out');
+    assert.equal(asked.at(-1),'/vol1/u/out');
+    await page.click('#tab-settings');
+    assert.equal(await page.locator('#panel-settings .card h2').nth(1).textContent(),'授权管理');
+    await page.click('.authorizations.folded .fold');
+    const longPath = '/vol1/u/<a>'+'长目录'.repeat(40);
+    await pick('#grant-add',[longPath]);
+    assert((await page.textContent('#grant-list')).includes(longPath));
+    assert.equal(await page.locator('#grant-list a').count(),0);
+    assert.equal(await page.locator('#grant-list button').count(),4);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
+    const revoke = page.getByRole('button',{name:'撤销授权 /vol1/u/abc',exact:true});
+    await revoke.click();
+    await page.click('#size-confirm-cancel');
+    assert(grants.has('/vol1/u/abc'));
+    await revoke.click();
+    await page.click('#size-confirm-ok');
+    await revoke.waitFor({state:'detached'});
+    assert(!grants.has('/vol1/u/abc'));
+    assert(grants.has('/vol1/u/abcd'));
+    grants.clear();
+    await page.click('#grant-refresh');
+    await page.waitForSelector('#grant-list button',{state:'detached'});
+    await page.goto('http://yuzip.test/index.html?path=/vol1/u/来自文件管理器/doc.zip',{waitUntil:'networkidle'});
+    assert.equal(asked.at(-1),'/vol1/u/来自文件管理器');
+    assert.match(await page.textContent('#extract-chips'),/doc.zip/);
+    await page.goto('http://yuzip.test/index.html?path=/vol1/u/拒绝/doc.zip',{waitUntil:'networkidle'});
+    assert.equal(await page.textContent('#extract-chips'),'');
+    console.log('PASS directory selection, parent deduplication, decline, gateway confirmation, add, refresh and revoke');
     assert.deepEqual(errors,[]);
     console.log('PASS four appearance combinations, reload, failed save, fnOS theme, cancel, vault, settings, 9 widths, keep original, 30k tree, paged search, selection, overwrite preview, recovery and mobile theme without event bus');
   } finally {

@@ -125,6 +125,8 @@ def browse_dirs(path, uid, *, offset=0, limit=0, query="", dirs_only=False):
     real = os.path.realpath(path)
     if not _yz_config.VOL_RE.match(real) and not _yz_config.VOL_ROOT_RE.match(real):
         raise ValueError("路径指向存储区域之外")
+    if _yz_acl.acl_denied(real, uid, "read"):
+        raise ValueError("无权浏览此目录，请先在设置中添加授权")
     if not os.path.isdir(real):
         raise ValueError("不是目录: %s" % path)
     entries = []

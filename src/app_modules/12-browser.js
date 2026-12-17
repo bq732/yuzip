@@ -19,6 +19,7 @@ async function pickInto(target, directory, multiple) {
     return PICK_FAILED;
   }
   if (!Array.isArray(picked) || !picked.length) return PICK_CANCELLED;
+  if (!await authorizeSelection(picked, directory)) return PICK_CANCELLED;
   {
     if (target === $('open-path')) {
       // 选中的包进 chip（显示文件名），输入框不堆路径；已选的继续保留
@@ -79,11 +80,15 @@ function renderBrowseRoots() {
   const box = $('browse-quick');
   const list = $('browse-quick-list');
   if (!box || !list) return;
-  const roots = [...(cfg?.browseRoots || []), ...browseRecent.map(path => ({path,label:'最近 · ' + path.split('/').pop()}))];
+  const roots = [...grantRoots.map(path => ({ path, label:'授权 · ' + path.split('/').pop() })),
+    ...(cfg?.browseRoots || []), ...browseRecent.map(path => ({path,label:'最近 · ' + path.split('/').pop()}))];
+  const seen = new Set();
   list.innerHTML = '';
   if (!roots.length) { box.hidden = true; return; }
   box.hidden = false;
   for (const root of roots) {
+    if (seen.has(root.path)) continue;
+    seen.add(root.path);
     const b = document.createElement('button');
     b.className = 'browse-root'; b.type = 'button';
     b.textContent = root.label || root.path;
@@ -98,9 +103,9 @@ async function openBrowser(target, startPath, multi, isDir) {
   browseMulti = !!multi;
   browseDirOnly = !!isDir;
   browseSelection = new Set(
-    browseMulti ? normalizePathList(target.value) : []
+    browseMulti && !browseDirOnly ? normalizePathList(target.value) : []
   );
-  $('browse-hint').hidden = !browseMulti;
+  $('browse-hint').hidden = !browseMulti || browseDirOnly;
   $('browse-current-folder').hidden = !browseMulti;
   $('browse-ok').textContent = browseMulti ? '确定' : '选择此路径';
   // 起点取首段路径的父目录，别整串按 / 切
@@ -109,6 +114,15 @@ async function openBrowser(target, startPath, multi, isDir) {
   renderPickedPaths();
   renderBrowseRoots();
   openModal('browse-modal', '#browse-path');
+  if (cfg?.canRequestAccess) {
+    const seq = browseGuard.next();
+    await loadAuthorizations();
+    if (!browseGuard.isCurrent(seq) || browseTarget !== target) return;
+    renderBrowseRoots();
+    if (grantRoots.length && !grantRoots.some(root => coversDirectory(root, browsePath))) {
+      browsePath = grantRoots[0];
+    }
+  }
   await renderBrowser(browsePath);
 }
 let searchTimer;
@@ -283,6 +297,7 @@ $('browse-ok').onclick = () => {
 for (const [btnId, target, isDir, multi] of [
   ['btn-pick', $('open-path'), false, true],
   ['btn-pick-src', $('src-path'), false, true],
+  ['btn-pick-src-dir', $('src-path'), true, true],
   ['btn-pick-dest', $('extract-dest'), true, false],
   ['btn-pick-out', $('archive-out'), true, false],
 ]) {
