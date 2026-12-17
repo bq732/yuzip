@@ -1,4 +1,13 @@
 # —— 职责：密码库与临时产物：密钥重建、加解密、落盘与日志清理 ——
+import base64
+import json
+import os
+import tempfile
+import threading
+import time
+import uuid
+from . import config as _yz_config
+
 def mask_secrets(argv):
     """在记录命令行之前隐藏 -p<password> 的值。"""
     out = []
@@ -15,7 +24,7 @@ def mask_secrets(argv):
 # 密码库：按网关用户分别存储，权限 0600。
 
 VAULT_FILE = os.environ.get("YUZIP_VAULT", os.path.join(
-    os.environ.get("TRIM_PKGVAR") or APPDEST,
+    os.environ.get("TRIM_PKGVAR") or _yz_config.APPDEST,
     "passwords.json"))
 VAULT_KEY_FILE = VAULT_FILE + ".key"
 VAULT_LOCK = threading.RLock()  # 可重入：_vault_key_bytes 会在已持锁的 _vault_load/_vault_save 内被调用
@@ -37,7 +46,7 @@ def _vault_key_bytes():
                 raise ValueError("短密钥")
         except (OSError, ValueError):
             # 旧 key 文件可能残留（损坏/过短）：O_EXCL 会因已存在抛 FileExistsError，必须先删掉再原子重建，否则每次启动都在这里崩溃。
-            log("vault key 文件缺失或已损坏，正在重建")
+            _yz_http_helpers.log("vault key 文件缺失或已损坏，正在重建")
             key = os.urandom(32)
             directory = os.path.dirname(VAULT_KEY_FILE)
             if directory:
@@ -70,20 +79,7 @@ def _temp_journal_add(path):
 
 def _temp_journal_remove(path):
     """成功清理后从日志去掉对应行；路径不在日志里时不动文件。"""
-    try:
-        with _TEMP_JOURNAL_LOCK:
-            try:
-                with open(TEMP_JOURNAL, "r", encoding="utf-8") as fh:
-                    lines = fh.readlines()
-            except OSError:
-                return
-            rest = [ln for ln in lines if ln.rstrip("\n") != path]
-            if len(rest) == len(lines):
-                return
-            with open(TEMP_JOURNAL, "w", encoding="utf-8") as fh:
-                fh.writelines(rest)
-    except OSError:
-        pass
+    _temp_journal_remove_many((path,))
 
 def _unlink_quiet(path):
     """尽力删除；不存在或无权删除时静默忽略（清理路径不应盖过原始错误）。"""
@@ -95,7 +91,7 @@ def _unlink_quiet(path):
 
 def _vault_ctr_xor(key, iv, data):
     """密码库用的 AES-ECB 计数器流异或：iv 按大端整数从 1 递增（与老版本密码库格式兼容）。"""
-    stream = b"".join(_aes_ecb_encrypt(key, (int.from_bytes(iv, "big") + i).to_bytes(16, "big"))
+    stream = b"".join(_yz_extract._aes_ecb_encrypt(key, (int.from_bytes(iv, "big") + i).to_bytes(16, "big"))
                       for i in range(1, len(data) // 16 + 2))
     return (int.from_bytes(data, "big") ^ int.from_bytes(stream[:len(data)], "big")).to_bytes(len(data), "big")
 
@@ -119,7 +115,7 @@ def _vault_dec(value):
         iv, body = raw[:16], raw[16:]
         return _vault_ctr_xor(key, iv, body).decode("utf-8")
     except Exception as exc:
-        log("密码库条目解密失败，按空密码处理: %s" % exc)
+        _yz_http_helpers.log("密码库条目解密失败，按空密码处理: %s" % exc)
         return ""
 
 def _vault_enc(text):
@@ -144,7 +140,7 @@ def _flush_vault_hits():
         try:
             _vault_save(_vault_load())
         except (OSError, ValueError, TypeError):
-            log("无法保存密码库使用统计")
+            _yz_http_helpers.log("无法保存密码库使用统计")
 
 
 def _vault_load():
@@ -279,7 +275,7 @@ def vault_forget(uid, entry_id):
 
 def _record_vault_hit(uid, cand, settings):
     """只为选用排序的用户记录已命中的库条目，不添加密码、不调整保存顺序。"""
-    if (not valid_uid(uid) or settings.get("passwordOrder", "saved") == "saved"
+    if (not _yz_core.valid_uid(uid) or settings.get("passwordOrder", "saved") == "saved"
             or not settings.get("autoPassword")):
         return
     try:
@@ -296,4 +292,38 @@ def _record_vault_hit(uid, cand, settings):
                         _hit_timer.start()
                     break
     except (OSError, ValueError, TypeError):
-        log("无法保存密码库使用统计")
+        _yz_http_helpers.log("无法保存密码库使用统计")
+
+
+def _temp_journal_remove_many(paths):
+    """成功清理后批量从日志去掉对应行：一次读写整文件，避免批量清理 O(n²)。"""
+    targets = {p for p in paths if p}
+    if not targets:
+        return
+    try:
+        with _TEMP_JOURNAL_LOCK:
+            try:
+                with open(TEMP_JOURNAL, "r", encoding="utf-8") as fh:
+                    lines = fh.readlines()
+            except OSError:
+                return
+            rest = [ln for ln in lines if ln.rstrip("\n") not in targets]
+            if len(rest) == len(lines):
+                return
+            with open(TEMP_JOURNAL, "w", encoding="utf-8") as fh:
+                fh.writelines(rest)
+    except OSError:
+        pass
+
+
+def _unlink_many_quiet(paths):
+    """批量删除并一次性更新 journal。"""
+    removed = []
+    for path in paths:
+        try:
+            os.unlink(path)
+            removed.append(path)
+        except OSError:
+            pass
+    if removed:
+        _temp_journal_remove_many(removed)

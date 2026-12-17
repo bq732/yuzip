@@ -8,6 +8,7 @@ function pickerCancelled(error) {
     .some(v => typeof v === 'string' && /cancel|abort|dismiss|用户关闭|取消|关闭选择器/i.test(v));
 }
 async function pickInto(target, directory, multiple) {
+  if (app.isStandaloneWeb) return PICK_FAILED;
   let picked;
   try {
     

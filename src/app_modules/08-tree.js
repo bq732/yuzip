@@ -252,6 +252,7 @@ function paintTree() {
   const stop = Math.min(flatRows.length, start + Math.max(48, Math.ceil(fl.clientHeight / ROW_HEIGHT) + 24));
   const spacer = n => {
     const el = document.createElement('div');
+    el.className = 'tree-pad';
     el.style.height = n * ROW_HEIGHT + 'px';
     return el;
   };
@@ -260,9 +261,9 @@ function paintTree() {
     if (node) node._row = null;
   }
   const fragment = document.createDocumentFragment();
-  fragment.append(spacer(start));
+  if (start) fragment.append(spacer(start));
   for (let i = start; i < stop; i++) fragment.append(makeTreeRow(...flatRows[i]));
-  fragment.append(spacer(flatRows.length - stop));
+  if (stop < flatRows.length) fragment.append(spacer(flatRows.length - stop));
   if (!flatRows.length) fragment.append('没有匹配的文件');
   fl.replaceChildren(fragment);
 }

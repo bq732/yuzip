@@ -90,58 +90,38 @@ function updatePasswordButton() {
 
 // 多条提示排队，避免后一条覆盖前一条的回调
 let alertOnClose = null;
-const alertQueue = [];
-function showAlert(title, message, onClose) {
-  if (alertOnClose || !$('alert-modal').hidden) {
-    alertQueue.push({ title, message, onClose });
-    return;
-  }
-  showAlertNow(title, message, onClose);
-}
-function showAlertNow(title, message, onClose) {
-  $('alert-title').textContent = title || '提示';
-  $('alert-message').textContent = message || '';
-  alertOnClose = onClose || null;
+const alertQueue = createCallbackQueue((item) => {
+  $('alert-title').textContent = item.title || '提示';
+  $('alert-message').textContent = item.message || '';
+  alertOnClose = item.onClose || null;
   openModal('alert-modal', '#alert-ok');
+});
+function showAlert(title, message, onClose) {
+  alertQueue.push({ title, message, onClose });
 }
 $('alert-ok').onclick = () => {
   closeModal('alert-modal');
   const cb = alertOnClose; alertOnClose = null;
-  try { if (cb) cb(); } finally {
-    const next = alertQueue.shift();
-    if (next) showAlertNow(next.title, next.message, next.onClose);
-  }
+  try { if (cb) cb(); } finally { alertQueue.finish(); }
 };
 
-
 // 按到达顺序排队，避免后到者覆盖回调导致串任务
-
-const confirmQueue = [];
-let confirmCurrent = null;
-
+const confirmQueue = createCallbackQueue((item) => {
+  $('size-confirm-message').textContent = item.message;
+  openModal('size-confirm-modal', '#size-confirm-ok');
+});
 function showConfirm(message, onOk, onCancel) {
   confirmQueue.push({ message: message || '', onOk: onOk || null, onCancel: onCancel || null });
-  pumpConfirm();
-}
-
-function pumpConfirm() {
-  if (confirmCurrent) return;          
-  const next = confirmQueue.shift();
-  if (!next) return;
-  confirmCurrent = next;
-  $('size-confirm-message').textContent = next.message;
-  openModal('size-confirm-modal', '#size-confirm-ok');
 }
 
 function settleConfirm(which) {
-  const cur = confirmCurrent;
-  confirmCurrent = null;
+  const cur = confirmQueue.current;
   closeModal('size-confirm-modal');
   // 回调无论是否抛错都要推进队列，否则后续任务永远等不到确认
   try {
     if (cur && cur[which]) cur[which]();
   } finally {
-    pumpConfirm();
+    confirmQueue.finish();
   }
 }
 

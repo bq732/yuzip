@@ -9,7 +9,7 @@ const path = require('node:path');
     const page = await browser.newPage({viewport:{width:390,height:844},colorScheme:'light'});
     page.setDefaultTimeout(8000);
     const errors = [];
-    let submitted, browsed = 0;
+    let submitted, browsed = 0, rejectStyle = false;
     const settings = {deleteOriginal:true,defaultFormat:'7z'};
     page.on('pageerror', e => errors.push(e.message));
     await page.route('**/*', r => {
@@ -25,6 +25,7 @@ const path = require('node:path');
         if (name === 'api/browse') browsed++;
         if (name === 'api/vault') obj.items = [{id:'ref',label:'常用'}];
         if (name === 'api/settings') {
+          if (rejectStyle) return r.fulfill({status:400,json:{ok:false,error:'拒绝修改'}});
           Object.assign(settings,r.request().postDataJSON());
           obj.settings = settings;
         }
@@ -77,11 +78,50 @@ const path = require('node:path');
     assert.equal(await page.inputValue('#pwd-saved'),'');
     await page.click('#pwd-ok');
     await page.click('#tab-settings');
-    assert.equal(await page.locator('#panel-settings .fold').count(),4);
+    assert.equal(await page.locator('#panel-settings .fold').count(),5);
+    const appearance = () => page.evaluate(() => {
+      const nav = getComputedStyle(document.querySelector('.tabs'), '::before');
+      const card = getComputedStyle(document.querySelector('.appearance'));
+      return [nav.content !== 'none', card.backgroundImage !== 'none'];
+    });
+    assert.deepEqual(await appearance(), [false,false]);
+    for (const [nav,ui] of [['glass','flat'],['glass','glass'],['flat','glass'],['flat','flat']]) {
+      await page.selectOption('#pref-navStyle',nav);
+      await page.selectOption('#pref-uiStyle',ui);
+      await page.waitForFunction(() => document.querySelector('#appearance-state').textContent === '已保存');
+      for (const theme of ['light','dark']) {
+        await page.evaluate(theme => window.change(theme),theme);
+        for (const width of [320,390,640,641,768,1366]) {
+          await page.setViewportSize({width,height:800});
+          assert.deepEqual(await appearance(),[nav === 'glass',ui === 'glass']);
+          const geom = await page.evaluate(() => {
+            const bar = document.querySelector('.tabs').getBoundingClientRect();
+            const toggle = document.querySelector('#theme-toggle').getBoundingClientRect();
+            return [document.documentElement.scrollWidth <= innerWidth,
+              innerWidth <= 640 ? bar.top > toggle.bottom : bar.right <= toggle.left,
+              innerWidth > 640 || bar.width === innerWidth];
+          });
+          assert.deepEqual(geom,[true,true,width > 640 || nav === 'flat'],[width,theme,nav,ui].join(' '));
+        }
+      }
+    }
+    await page.selectOption('#pref-navStyle','glass');
+    await page.waitForFunction(() => document.querySelector('#appearance-state').textContent === '已保存');
+    await page.reload({waitUntil:'networkidle'});
+    assert.deepEqual(await appearance(),[true,false]);
+    await page.click('#tab-settings');
+    rejectStyle = true;
+    await page.selectOption('#pref-uiStyle','glass');
+    await page.waitForFunction(() => document.querySelector('#appearance-state').textContent.includes('失败'));
+    assert.deepEqual(await appearance(),[true,false]);
+    rejectStyle = false;
+    await page.selectOption('#pref-uiStyle','glass');
+    await page.waitForFunction(() => document.querySelector('#appearance-state').textContent === '已保存');
     await page.selectOption('#pref-defaultFormat','zip');
     await page.waitForFunction(() => document.querySelector('#defaults-state').textContent.includes('已保存'));
     await page.locator('#panel-settings .fold').evaluateAll(buttons => buttons.forEach(b=>b.click()));
     assert.match(await page.textContent('.defaults .fold-summary'),/ZIP/);
+    assert.match(await page.textContent('.appearance .fold-summary'),/导航栏 液体玻璃 · 界面 液体玻璃/);
     assert(await page.isHidden('#pref-defaultPolicy'));
     for (const width of [320,360,390,430,640,641,768,1024,1366]) {
       await page.setViewportSize({width,height:800});
@@ -90,7 +130,7 @@ const path = require('node:path');
         rows:new Set([...document.querySelectorAll('.tab')].map(t=>t.offsetTop)).size,
         hints:[...document.querySelectorAll('#panel-settings .card-head small')].filter(el=>el.offsetHeight).length
       }));
-      assert.deepEqual(geometry,{overflow:0,rows:1,hints:4},'folded settings at '+width+' '+JSON.stringify(geometry));
+      assert.deepEqual(geometry,{overflow:0,rows:1,hints:5},'folded settings at '+width+' '+JSON.stringify(geometry));
     }
     await page.click('.defaults .fold');
     assert(await page.isVisible('#pref-defaultPolicy'));
@@ -121,7 +161,7 @@ const path = require('node:path');
     assert.deepEqual(submitted.selection,{id:'test-ref',ids:[29999],exclude:true});
     assert(!('members' in submitted));
     assert.deepEqual(errors,[]);
-    console.log('PASS fnOS theme, cancel, vault, settings, 9 widths, keep original, 30k tree and compact request');
+    console.log('PASS four appearance combinations, reload, failed save, fnOS theme, cancel, vault, settings, 9 widths, keep original, 30k tree and compact request');
   } finally {
     await browser.close();
   }

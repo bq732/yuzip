@@ -1,4 +1,11 @@
 # —— 批次生命周期。对象只挂在服务端 job 上，不接受前端传入的会话标识或分卷清单。 ——
+import contextlib
+import fcntl
+import os
+import re
+import tempfile
+import threading
+
 class ExtractionBatch:
     def __init__(self, uid, ids, settings):
         self.owner = str(uid)
@@ -26,31 +33,31 @@ class ExtractionBatch:
             passwords, self.passwords = self.passwords, []
         if not groups:
             return
-        children = [(new_job("extract", "分卷配对 " + name, self.owner), parts)
+        children = [(_yz_jobs.new_job("extract", "分卷配对 " + name, self.owner), parts)
                     for name, parts in groups.items()]
         # 分卷任务之间也共享新验证的密码，但不再从它们的产物派生新的配对任务。
-        with SETTINGS_LOCK:
-            session = ExtractionBatch(self.owner, [jid for jid, _ in children], get_settings(self.owner))
+        with _yz_settings.SETTINGS_LOCK:
+            session = ExtractionBatch(self.owner, [jid for jid, _ in children], _yz_settings.get_settings(self.owner))
             session.pair = False
             session.share = self.share and session.share
             if session.share:
                 session.passwords = passwords
-            with JOBS_LOCK:
+            with _yz_core.JOBS_LOCK:
                 for jid, parts in children:
-                    JOBS[jid].update(_volume_set=(parts, self.incomplete), _batch=session,
+                    _yz_core.JOBS[jid].update(_volume_set=(parts, self.incomplete), _batch=session,
                                      params={"uid": int(self.owner), "threads": 0})
         for jid, _ in children:
-            submit_job(jid, do_volume_set, {"uid": int(self.owner), "threads": 0})
+            _yz_jobs.submit_job(jid, do_volume_set, {"uid": int(self.owner), "threads": 0})
 
 
 def _finish_batch_job(job):
-    batch = _job_pop(job, "_batch")
+    batch = _yz_core._job_pop(job, "_batch")
     if batch:
         try:
             batch.finish(job)
         except Exception as exc:
             # 即使调度失败也必须让 worker 释放目录认领并收尾。
-            _job_log(job, "分卷配对未完成，已保留来源：" + _nested_short_error(exc))
+            _yz_core._job_log(job, "分卷配对未完成，已保留来源：" + _yz_nested._nested_short_error(exc))
 
 
 def _batch_session(job, uid, settings):
@@ -72,14 +79,14 @@ def _batch_candidates(job, uid, settings):
 def _verified_hit(job, uid, cand, settings):
     if not cand.get("password"):
         return
-    _record_vault_hit(uid, cand, settings)
+    _yz_vault._record_vault_hit(uid, cand, settings)
     batch = _batch_session(job, uid, settings)
     if batch:
         with batch.lock:
             if batch.share:
-                raw = candidate_raw(cand)
+                raw = _yz_settings.candidate_raw(cand)
                 batch.passwords = [dict(cand, source="batch")] + [
-                    c for c in batch.passwords if candidate_raw(c) != raw][:15]
+                    c for c in batch.passwords if _yz_settings.candidate_raw(c) != raw][:15]
 
 
 @contextlib.contextmanager
@@ -89,8 +96,8 @@ def _password_turn(job, batch):
         yield
         return
     if not batch.prompt.acquire(blocking=False):
-        _job_update(job, stage="等待本批次密码验证")
-        with _yield_slot(job):
+        _yz_core._job_update(job, stage="等待本批次密码验证")
+        with _yz_jobs._yield_slot(job):
             while not batch.prompt.acquire(timeout=0.25):
                 if job.get("cancelled"):
                     raise RuntimeError("任务已取消")
@@ -125,10 +132,10 @@ def _collect_batch_volumes(job, paths, settings, protected, stats):
         held.add(path)
         reason = ""
         try:
-            identity = _original_identity(path)
+            identity = _yz_nested._original_identity(path)
             if identity[1:5] not in staged:
                 reason = "无法确认分卷来自本任务"
-            elif _under_protection(path, protected):
+            elif _yz_nested._under_protection(path, protected):
                 reason = "程序资源目录"
         except (OSError, ValueError):
             reason = "分卷已改变"
@@ -139,7 +146,7 @@ def _collect_batch_volumes(job, paths, settings, protected, stats):
                 batch.groups.setdefault(name, []).append((number, identity))
         if reason:
             stats["skipped"].append((path, reason))
-            _nested_detail(job, stats, path, 1, "skipped", reason + "，保留分卷")
+            _yz_nested._nested_detail(job, stats, path, 1, "skipped", reason + "，保留分卷")
         else:
             stats["registered"] += 1
     return held
@@ -154,8 +161,8 @@ def _check_volume_set(parts, uid):
         raise ValueError("分卷不完整，已保留全部文件")
     for _, identity in parts:
         path = identity[0]
-        if (_original_identity(path) != identity or os.path.islink(path)
-                or acl_denied(path, uid, "read")):
+        if (_yz_nested._original_identity(path) != identity or os.path.islink(path)
+                or _yz_acl.acl_denied(path, uid, "read")):
             raise ValueError("分卷已改变或没有读取权限")
     return [i[0] for _, i in parts]
 
@@ -168,17 +175,17 @@ def do_volume_set(job, params):
     uid = params["uid"]
     paths = _check_volume_set(parts, uid)
     folder = os.path.dirname(paths[0])
-    if acl_denied(folder, uid, "write"):
+    if _yz_acl.acl_denied(folder, uid, "write"):
         raise ValueError("首卷所在目录不可写")
     estimate = sum(os.path.getsize(p) for p in paths)
-    _job_log(job, "分卷暂存预计最多占用 " + _human_bytes(estimate))
-    _check_free_space(folder, estimate, job=job)
+    _yz_core._job_log(job, "分卷暂存预计最多占用 " + _yz_extract._human_bytes(estimate))
+    _yz_acl._check_free_space(folder, estimate, job=job)
     stage = tempfile.mkdtemp(prefix=".yuzip-stage-", dir=folder)
-    _temp_journal_add(stage)
+    _yz_vault._temp_journal_add(stage)
     try:
         for i, path in enumerate(paths):
-            recheck_path(path)
-            _job_update(job, stage="暂存分卷 %d/%d" % (i + 1, len(paths)))
+            _yz_pathutil.recheck_path(path)
+            _yz_core._job_update(job, stage="暂存分卷 %d/%d" % (i + 1, len(paths)))
             target = os.path.join(stage, os.path.basename(path))
             with open(path, "rb") as src, open(target, "xb") as dest:
                 # 支持写时复制的文件系统上使用独立快照，其他卷继续隔离复制。
@@ -198,14 +205,14 @@ def do_volume_set(job, params):
                     dest.write(block)
         _check_volume_set(parts, uid)
         first = os.path.join(stage, os.path.basename(paths[0]))
-        if not detect_format(first):
+        if not _yz_format.detect_format(first):
             raise ValueError("首卷内容未识别，已保留所有分卷")
         params = dict(params, path=first, dest=folder, autoRename=True)
         job["_retry_nested"] = True
-        _release_space(job)
-        result = do_extract(job, params)
+        _yz_acl._release_space(job)
+        result = _yz_extract.do_extract(job, params)
         result["note"] = (result.get("note") or "") + " 已配对 %d 卷，保留来源文件" % len(paths)
         return result
     finally:
-        _release_space(job)
-        _discard_stage(stage)
+        _yz_acl._release_space(job)
+        _yz_commit._discard_stage(stage)

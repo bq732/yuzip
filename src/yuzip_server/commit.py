@@ -1,3 +1,8 @@
+import json
+import os
+import shutil
+import tempfile
+
 # 同盘提交。只信任暂存中的文件，不将目标目录的外部变化当成任务产物。
 def _discard_stage(stage):
     if not stage:
@@ -7,9 +12,9 @@ def _discard_stage(stage):
     except FileNotFoundError:
         pass
     except OSError as exc:
-        log("暂存清理未完成，保留日志：%s" % exc)
+        _yz_http_helpers.log("暂存清理未完成，保留日志：%s" % exc)
         return
-    _temp_journal_remove(stage)
+    _yz_vault._temp_journal_remove(stage)
 
 
 def _raise_walk_error(error):
@@ -18,7 +23,7 @@ def _raise_walk_error(error):
 
 def _check_budget(job, size):
     if job and job.get("_budget") and job["_expanded"] + size > job["_budget"]:
-        raise ExtractLimitExceeded("超过任务累计展开体积上限（%s）" % _human_bytes(job["_budget"]))
+        raise _yz_extract.ExtractLimitExceeded("超过任务累计展开体积上限（%s）" % _yz_extract._human_bytes(job["_budget"]))
 
 
 def _stamp(path):
@@ -62,7 +67,7 @@ def _merge_stage_into(source, final, overwrite, job, files, dirs):
     keep = False
     try:
         for directory in dirs:
-            recheck_path(directory)
+            _yz_pathutil.recheck_path(directory)
             if not os.path.lexists(directory):
                 os.mkdir(directory)
                 created.append(directory)
@@ -72,7 +77,7 @@ def _merge_stage_into(source, final, overwrite, job, files, dirs):
             if job.get("cancelled"):
                 raise RuntimeError("任务已取消")
             src = os.path.join(source, os.path.relpath(dest, final))
-            recheck_path(dest)
+            _yz_pathutil.recheck_path(dest)
             old = None
             if os.path.lexists(dest):
                 if not overwrite:
@@ -112,7 +117,7 @@ def _merge_stage_into(source, final, overwrite, job, files, dirs):
         leftovers = []
         for dest, old, stamp in reversed(undo):
             try:
-                recheck_path(dest)
+                _yz_pathutil.recheck_path(dest)
                 if os.path.lexists(dest):
                     actual = _stamp(dest)
                     if actual[:4] != stamp[:4] or (dest in written and actual != written[dest]):
@@ -153,23 +158,23 @@ def _commit_stage(layout, stage, job=None, overwrite=False):
             if os.path.isdir(candidate) and not os.path.islink(candidate):
                 source = candidate
         files, dirs, size = _stage_inventory(source, final, job)
-        recheck_path(final)
+        _yz_pathutil.recheck_path(final)
         if job.get("cancelled"):
             raise RuntimeError("任务已取消")
-        _job_update(job, stage="正在提交文件")
+        _yz_core._job_update(job, stage="正在提交文件")
         if not os.path.lexists(final):
             if source == stage:
                 os.chmod(stage, 0o755)
             os.rename(source, final)
             if source == stage:
-                _temp_journal_remove(stage)
+                _yz_vault._temp_journal_remove(stage)
                 stage = None
             written = files
         else:
             written = _merge_stage_into(source, final, overwrite, job, files, dirs)
         job["_last_new_files"] = written
         if getattr(job.get("_batch"), "pair", False):
-            job["_volume_ids"] = {stamp[:4] for p, stamp in written.items() if _volume_key(p)}
+            job["_volume_ids"] = {stamp[:4] for p, stamp in written.items() if _yz_batch._volume_key(p)}
         if job.get("_budget"):
             job["_expanded"] += sum(stamp[2] for stamp in written.values())
         return len(written), len(files) - len(written)

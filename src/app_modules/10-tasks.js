@@ -556,7 +556,6 @@ function stopMonitor() {
   monitorRunning = false;
   monitorKick = false;
   clearTimeout(monitorTimer); monitorTimer = null;
-  stopStatus();
 }
 function scheduleMonitor(delay) {
   clearTimeout(monitorTimer);
@@ -591,7 +590,6 @@ function startMonitor(skipRefresh) {
   }
   monitorRunning = true;
   monitorDelay = POLL_ACTIVE_MS;
-  startStatus();
   if (!skipRefresh) refreshTasks();
   scheduleMonitor(monitorDelay);
 }

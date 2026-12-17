@@ -1,4 +1,22 @@
 # —— 职责：路径校验与浏览：safe_path、recheck_path、stat_sources、browse_dirs、safe_join ——
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from . import config as _yz_config
+
+_IO_POOL = None
+_IO_POOL_LOCK = threading.Lock()
+
+def _io_pool():
+    """共享文件/ACL 查询线程池：避免每个请求新建/销毁线程池的固定开销。"""
+    global _IO_POOL
+    with _IO_POOL_LOCK:
+        if _IO_POOL is None:
+            _IO_POOL = ThreadPoolExecutor(
+                max_workers=max(4, min(_yz_acl.ACL_POOL_SIZE, 32)),
+                thread_name_prefix="yuzip-io")
+        return _IO_POOL
+
 def safe_path(path, must_exist=False):
     """校验用户（前端）提供的 /volN/... 路径。"""
     if not isinstance(path, str) or not path.strip():
@@ -7,10 +25,10 @@ def safe_path(path, must_exist=False):
     if not path.startswith("/"):
         raise ValueError("路径必须是 /volN/... 开头的绝对路径")
     norm = os.path.normpath(path)
-    if not VOL_RE.match(norm) or VOL_ROOT_RE.match(norm):
+    if not _yz_config.VOL_RE.match(norm) or _yz_config.VOL_ROOT_RE.match(norm):
         raise ValueError("只允许访问 /volN/ 存储路径（不能直接使用卷根目录）")
     real = os.path.realpath(norm)
-    if not VOL_RE.match(real) or VOL_ROOT_RE.match(real):
+    if not _yz_config.VOL_RE.match(real) or _yz_config.VOL_ROOT_RE.match(real):
         raise ValueError("路径指向存储区域之外")
     if must_exist and not os.path.exists(real):
         raise ValueError("路径不存在: %s" % path)
@@ -26,28 +44,28 @@ def stat_sources(paths, uid):
     """返回每个源文件的大小/类型信息，以便界面显示文件列表。"""
     if not isinstance(paths, list):
         raise ValueError("paths 必须是数组")
-    if len(paths) > STAT_MAX_PATHS:
-        raise ValueError("一次最多统计 %d 个路径" % STAT_MAX_PATHS)
+    if len(paths) > _yz_core.STAT_MAX_PATHS:
+        raise ValueError("一次最多统计 %d 个路径" % _yz_core.STAT_MAX_PATHS)
     def _stat_one(raw):
         item = {"path": raw, "size": 0, "files": 0, "dir": False, "error": ""}
         try:
             p = safe_path(raw, must_exist=True)
             item["path"] = p
-            if acl_denied(p, uid, "read"):
+            if _yz_acl.acl_denied(p, uid, "read"):
                 raise ValueError("没有读取权限")
             if os.path.isdir(p):
                 item["dir"] = True
                 for root, _dirs, files in os.walk(p):
                     for name in files:
-                        if item["files"] >= STAT_MAX_FILES:
-                            item["error"] = "目录文件过多，仅统计前 %d 个" % STAT_MAX_FILES
+                        if item["files"] >= _yz_core.STAT_MAX_FILES:
+                            item["error"] = "目录文件过多，仅统计前 %d 个" % _yz_core.STAT_MAX_FILES
                             break
                         try:
                             item["size"] += os.path.getsize(os.path.join(root, name))
                             item["files"] += 1
                         except OSError:
                             pass
-                    if item["files"] >= STAT_MAX_FILES:
+                    if item["files"] >= _yz_core.STAT_MAX_FILES:
                         break
             else:
                 item["size"] = os.path.getsize(p)
@@ -58,8 +76,7 @@ def stat_sources(paths, uid):
 
     # ACL 查询是网络往返：多个源路径并行核对，避免逐个串行拖慢批量统计。
     if len(paths) > 1:
-        with ThreadPoolExecutor(max_workers=min(ACL_POOL_SIZE, len(paths))) as pool:
-            out = list(pool.map(_stat_one, paths))
+        out = list(_io_pool().map(_stat_one, paths))
     else:
         out = [_stat_one(raw) for raw in paths]
     return out
@@ -74,10 +91,10 @@ def authorized_roots(uid):
         if path in seen or not os.path.isdir(path):
             return
         try:
-            if acl_denied(path, uid, "read"):
+            if _yz_acl.acl_denied(path, uid, "read"):
                 return
         except Exception as exc:
-            log("校验路径权限失败，跳过该根目录: %s" % exc)
+            _yz_http_helpers.log("校验路径权限失败，跳过该根目录: %s" % exc)
             return
         seen.add(path)
         roots.append({"path": path, "label": label})
@@ -96,17 +113,17 @@ def browse_dirs(path, uid, *, offset=0, limit=0, query="", dirs_only=False):
     """列出 /volN/... 下的文件或文件夹供路径选择器使用；允许卷根与用户主目录根本身。"""
     if not path:
         for vol in range(1, 10):
-            guess = "/vol%d/%d" % (vol, int(uid)) if valid_uid(uid) else "/vol%d/1000" % vol
+            guess = "/vol%d/%d" % (vol, int(uid)) if _yz_core.valid_uid(uid) else "/vol%d/1000" % vol
             if os.path.isdir(guess):
                 path = guess
                 break
         if not path:
             raise ValueError("找不到可浏览的目录")
     path = os.path.normpath(path.strip())
-    if not VOL_RE.match(path) and not VOL_ROOT_RE.match(path):
+    if not _yz_config.VOL_RE.match(path) and not _yz_config.VOL_ROOT_RE.match(path):
         raise ValueError("只能浏览 /volN/ 下的目录")
     real = os.path.realpath(path)
-    if not VOL_RE.match(real) and not VOL_ROOT_RE.match(real):
+    if not _yz_config.VOL_RE.match(real) and not _yz_config.VOL_ROOT_RE.match(real):
         raise ValueError("路径指向存储区域之外")
     if not os.path.isdir(real):
         raise ValueError("不是目录: %s" % path)
@@ -131,7 +148,7 @@ def browse_dirs(path, uid, *, offset=0, limit=0, query="", dirs_only=False):
 
     def _visible(item):
         name, child, is_dir = item
-        if acl_denied(child, uid, "read"):
+        if _yz_acl.acl_denied(child, uid, "read"):
             return None
         return {"name": name, "path": child, "dir": is_dir}
 
@@ -140,8 +157,7 @@ def browse_dirs(path, uid, *, offset=0, limit=0, query="", dirs_only=False):
         raise ValueError("无效的目录分页参数")
     todo = scanned[offset:offset+limit] if limit else scanned
     if len(todo) > 1:
-        with ThreadPoolExecutor(max_workers=min(ACL_POOL_SIZE, len(todo))) as pool:
-            entries = [e for e in pool.map(_visible, todo) if e]
+        entries = [e for e in _io_pool().map(_visible, todo) if e]
     else:
         entries = [e for e in (_visible(t) for t in todo) if e]
     result = {"path": real, "entries": entries}

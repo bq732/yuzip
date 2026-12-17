@@ -21,31 +21,16 @@ from unittest.mock import patch
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT_SRC = os.path.join(HERE, os.pardir, "src")
 ROOT_APP = os.path.join(HERE, os.pardir)
-sys.path.insert(0, ROOT_SRC)
+import testlib
+ROOT = testlib.make_root("YuZip-feat-", ("YUZIP_FEATURE_TMP", "YUZIP_TMP"))
+testlib.fresh_dir(ROOT)
+_VAR = testlib.isolate(os.path.join(ROOT, "var"), ROOT_SRC)
 if not os.environ.get("TRIM_API_TOKEN"):
     os.environ["YUZIP_DEV_NO_ACL"] = "1"
-ROOT = os.environ.get("YUZIP_FEATURE_TMP") or os.environ.get("YUZIP_TMP") or tempfile.mkdtemp(prefix="YuZip-feat-", dir="/tmp")
-if not (os.environ.get("YUZIP_FEATURE_TMP") or os.environ.get("YUZIP_TMP")):
-    import atexit
-    atexit.register(shutil.rmtree, ROOT, True)
-_VAR = os.path.join(ROOT, "var")
-os.environ["TRIM_PKGVAR"] = _VAR
-os.environ["YUZIP_TEMP_JOURNAL"] = os.path.join(_VAR, "tempfiles.journal")
-os.environ["YUZIP_VAULT"] = os.path.join(_VAR, "passwords.json")
-os.environ["YUZIP_PARALLEL_FILE"] = os.path.join(_VAR, "parallel.json")
 import server as server  # noqa: E402
 
-server.SEVENZ = os.environ.get("YUZIP_7Z") or next(
-    (p for p in (shutil.which(n) for n in ("7zz", "7zzs", "7z", "7za")) if p),
-    "/tmp/7zmac/7zzs")
-if not os.path.exists(server.SEVENZ):
-    sys.exit("set YUZIP_7Z to a 7-Zip executable")
-
-_real = os.path.realpath(ROOT)
-_names = sorted({os.path.basename(_real), os.path.basename(os.path.dirname(_real)) or "tmp"}, key=len, reverse=True)
-_alt = "|".join(re.escape(n) for n in _names)
-server.VOL_RE = re.compile(r"^/(private/)?(" + _alt + r")(/|$)")
-server.VOL_ROOT_RE = re.compile(r"^/(private/)?(" + _alt + r")$")
+testlib.require_7z(server, "/tmp/7zmac/7zzs")
+_real = testlib.allow_test_root(server, ROOT)
 
 ok, fail = [], []
 
@@ -80,12 +65,7 @@ def raises(exc_type, fn, needle=None):
 
 def fresh_dir(path):
     """清空测试目录；拒绝删除 /、$HOME 或测试根之外的路径。"""
-    real = os.path.realpath(path)
-    dangerous = real in ("/", os.path.expanduser("~"), os.path.dirname(_real))
-    if dangerous or not (real == _real or real.startswith(_real + os.sep)):
-        raise AssertionError("refuse to remove non-test path: %s" % path)
-    shutil.rmtree(path, ignore_errors=True)
-    return path
+    return testlib.fresh_dir(path, _real)
 
 
 def make_zip(path, entries):
@@ -156,7 +136,6 @@ def run_extract_with_prompts(params, answers):
     return j, box, waits
 
 
-fresh_dir(ROOT)
 os.makedirs(ROOT + "/src", exist_ok=True)
 with open(ROOT + "/src/hello.txt", "w", encoding="utf-8") as fh:
     fh.write("hello feature")
@@ -208,7 +187,10 @@ def _settings_ui_autosave_contract():
     assert re.findall(r'data-tab="([^"]+)"', html) == ["extract", "create", "tasks", "settings"]
     assert 'id="panel-vault"' not in html
     panel = html.split('id="panel-settings"', 1)[1].split('</main>', 1)[0]
-    assert re.findall(r"<h2>([^<]+)</h2>", panel) == ["密码库", "自动解压与密码", "清理与嵌套", "默认压缩与解压行为"]
+    assert re.findall(r"<h2>([^<]+)</h2>", panel) == ["密码库", "自动解压与密码", "清理与嵌套", "默认压缩与解压行为", "外观"]
+    for style in ("navStyle", "uiStyle"):
+        options = panel.split('id="pref-%s"' % style, 1)[1].split('</select>', 1)[0]
+        assert re.findall(r'<option value="([^"]+)"', options) == ["flat", "glass"]
     for vault_id in ("vault-pass", "vault-label", "btn-vault-add", "vault-list"):
         assert panel.count('id="%s"' % vault_id) == 1, vault_id
     assert 'id="btn-save-settings"' not in html, "设置页不应保留手动保存按钮"
@@ -783,6 +765,30 @@ class _FakeHandler:
         pass
     def response_json(self):
         return json.loads(self.wfile.buf.decode("utf-8"))
+
+
+def _appearance_settings():
+    uid = 5018
+    server.update_settings({"recursiveDepth": 4}, uid=uid)
+    original = server.get_settings(uid)
+    assert original["navStyle"] == original["uiStyle"] == "flat"
+    for nav, ui in (("glass", "flat"), ("glass", "glass"), ("flat", "glass"), ("flat", "flat")):
+        for key, value in (("navStyle", nav), ("uiStyle", ui)):
+            if server.get_settings(uid)[key] != value:
+                h = _FakeHandler("/api/settings", {key: value}, uid=str(uid))
+                server.Handler.do_POST(h)
+                assert h.response_json()["ok"]
+        saved = server.get_settings(uid)
+        assert (saved["navStyle"], saved["uiStyle"]) == (nav, ui)
+        assert saved["recursiveDepth"] == 4
+        other = server.get_settings(5019)
+        assert other["navStyle"] == other["uiStyle"] == "flat"
+    for key in ("navStyle", "uiStyle"):
+        h = _FakeHandler("/api/settings", {key: "invalid"}, uid=str(uid))
+        server.Handler.do_POST(h)
+        assert h.code == 400
+    return "flat by default, independent, account scoped, validated"
+check("appearance settings", _appearance_settings)
 
 
 def _api_settings():

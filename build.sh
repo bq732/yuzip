@@ -15,26 +15,22 @@ cd "$(dirname "$0")"
 
 ROOT=$PWD
 VERSION=$(grep -E '^version' src/manifest | head -1 | cut -d= -f2 | tr -d ' ')
-SEVENZ_VER="${YUZIP_7Z_VER:-26.06}"
-SDK_PKG=@trimjs/web-app
-SDK_VER=0.7.0
-PYSTANDALONE_TAG=20261201
-PYSTANDALONE_VER=3.12.16
+# 第三方依赖版本/校验和统一来自 deps.lock.sh（与 CI 同一份），避免双份漂移。
+source "$ROOT/deps.lock.sh"
+SEVENZ_VER="${YUZIP_7Z_VER:-$SEVENZ_VER}"
 
-# 固定 sha256 防供应链漂移（与 CI 同一份）。
-SHA_7Z_X64=2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922ea62e
-SHA_7Z_ARM64=edcc408aacce77da5223728f2eceb5e9f6dc713b8a9df934ad21e2a7f7560627
-SHA_TRIMJS=fbb0704664e9a5d23887183fb2132606e4fcd445b55d689840f2bb015fedb86a
-SHA_PY_X64=9c494efad4224aa6f6ed2e0083ff26abd2a743c6698451fd99758974b453a617
-SHA_PY_ARM64=75e8448caee1ad84d8ed3b923e7f48046da746b5f944acc9ff0834b5d27d4f67
+file_sha() {
+  local file=$1
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$file" | cut -d' ' -f1
+  else
+    shasum -a 256 "$file" | cut -d' ' -f1
+  fi
+}
 
 verify_sha() {
   local file=$1 want=$2 got
-  if command -v sha256sum >/dev/null 2>&1; then
-    got=$(sha256sum "$file" | cut -d' ' -f1)
-  else
-    got=$(shasum -a 256 "$file" | cut -d' ' -f1)
-  fi
+  got=$(file_sha "$file")
   [ "$got" = "$want" ] || { rm -f "$file"; die "sha256 mismatch for $file: $got != $want"; }
 }
 
@@ -121,11 +117,16 @@ fetch_python() {
     mv "$tarball.part" "$tarball"
   fi
   verify_sha "$tarball" "$sha"
-  if [ ! -s "$trimmed/bin/python3.12" ]; then
+  # 缓存需随版本/裁剪脚本/校验和失效；否则升级 Python 或改 trim_python.py 后仍静默用旧运行时。
+  local stamp=$trimmed/.trim-stamp
+  local want="$PYSTANDALONE_VER|$PYSTANDALONE_TAG|$sha|$(file_sha tools/trim_python.py)"
+  if [ ! -s "$trimmed/bin/python3.12" ] || [ "$(cat "$stamp" 2>/dev/null || true)" != "$want" ]; then
+    rm -rf "$trimmed"
     mkdir -p "$raw"
     tar -xzf "$tarball" -C "$raw" --strip-components=1
     # 进度走 stderr，免污染命令替换返回值。
     "$PY" tools/trim_python.py "$raw" "$trimmed" >&2
+    printf '%s\n' "$want" > "$stamp"
   fi
   echo "$trimmed"
 }

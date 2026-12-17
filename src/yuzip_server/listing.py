@@ -1,10 +1,21 @@
 # —— 职责：列表解析与体积守卫：7z 列表、缓存、压缩比与预合并检查 ——
+import bisect
+import collections
+import hashlib
+import os
+import re
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from . import config as _yz_config
+
 def _pwd_arg(password):
     """7-Zip -p 载体：-p 传参与缓存键共用同一口径，避免同一密码两种写法互相不命中。"""
-    return sevenz_password_arg(password or "")
+    return _yz_settings.sevenz_password_arg(password or "")
 
-
-# 分片共用同一命名空间（由 server.py 顺序 exec），sevenz_password_arg 直接用 settings 分片的定义。
 
 def _zip_listing_entries(zf):
     """把 zipfile 成员转换为统一的列表条目结构。"""
@@ -49,9 +60,9 @@ class _ListingParser:
         return (self.head + b"\n" + self.tail).decode("utf-8", "surrogateescape")
 
 
-def _stream_listing(args, job):
+def _stream_listing(args, job, stdin_data=None):
     parser = _ListingParser()
-    rc, output = run7z(args, job=job, capture_log=False, listing=parser)
+    rc, output = _yz_runner.run7z(args, job=job, capture_log=False, listing=parser, stdin_data=stdin_data)
     return rc, output, _finish_listing(parser.entries)
 
 
@@ -93,7 +104,7 @@ def _finish_listing(entries):
 
 # 列目录短缓存：同一归档常被列两三次（体积守卫、分卷探测、解压前检查、前端预览），7z l 对大包/网络盘不便宜，
 # tar 流还要整包解压；键含 realpath/size/mtime/密码指纹/强制类型，命中浅拷贝避免调用方污染缓存。
-_LIST_CACHE = {}
+_LIST_CACHE = collections.OrderedDict()
 _LIST_CACHE_LOCK = threading.Lock()
 _LIST_CACHE_TTL = 600.0
 _LIST_CACHE_MAX_KEYS = 24
@@ -107,7 +118,7 @@ def _list_cache_key(path, password="", forced_type=""):
     parts = ()
     if re.search(r"\.\d{3}$", path):
         try:
-            parts = tuple(_original_identity(p) for p in split_volume_parts(path) or ())
+            parts = tuple(_yz_nested._original_identity(p) for p in _yz_splitstream.split_volume_parts(path) or ())
         except (OSError, ValueError):
             return None
     pwd = ""
@@ -127,10 +138,11 @@ def _list_cache_get(key):
         if now - item[0] > _LIST_CACHE_TTL:
             _LIST_CACHE.pop(key, None)
             return None
+        _LIST_CACHE.move_to_end(key)
         return [dict(e) for e in item[1]]
 
 def _list_cache_put(key, entries):
-    if not key or not entries or len(entries) > 80000:
+    if not key or not entries or len(entries) > _LIST_CACHE_MAX_ENTRIES:
         return
     now = time.monotonic()
     # 估计包含字段和路径的内存，限制超长文件名带来的缓存常驻量。
@@ -139,17 +151,16 @@ def _list_cache_put(key, entries):
         return
     with _LIST_CACHE_LOCK:
         _LIST_CACHE[key] = (now, [dict(e) for e in entries], estimate)
+        _LIST_CACHE.move_to_end(key)
         while len(_LIST_CACHE) > _LIST_CACHE_MAX_KEYS:
-            oldest = min(_LIST_CACHE, key=lambda k: _LIST_CACHE[k][0])
-            _LIST_CACHE.pop(oldest, None)
+            _LIST_CACHE.popitem(last=False)
         total = sum(len(v[1]) for v in _LIST_CACHE.values())
         while _LIST_CACHE and (total > _LIST_CACHE_MAX_ENTRIES or sum(v[2] for v in _LIST_CACHE.values()) > 96 * 1024 * 1024):
-            oldest = min(_LIST_CACHE, key=lambda k: _LIST_CACHE[k][0])
-            total -= len(_LIST_CACHE[oldest][1])
-            _LIST_CACHE.pop(oldest, None)
+            _, evicted = _LIST_CACHE.popitem(last=False)
+            total -= len(evicted[1])
 
 # 解压前安全/体积判定缓存：只存两个数；超大归档列完目录后条目不进 _LIST_CACHE，但解压只需「安全 + 总体积」，缓存判定免掉再整包解一遍。
-_LIST_VERDICTS = {}
+_LIST_VERDICTS = collections.OrderedDict()
 _LIST_VERDICT_TTL = 600.0
 _LIST_VERDICT_MAX = 64
 
@@ -164,6 +175,7 @@ def _verdict_get(key):
         if now - item[0] > _LIST_VERDICT_TTL:
             _LIST_VERDICTS.pop(key, None)
             return None
+        _LIST_VERDICTS.move_to_end(key)
         return item[1]
 
 def _verdict_put(key, total):
@@ -171,21 +183,21 @@ def _verdict_put(key, total):
         return
     with _LIST_CACHE_LOCK:
         _LIST_VERDICTS[key] = (time.monotonic(), total)
+        _LIST_VERDICTS.move_to_end(key)
         while len(_LIST_VERDICTS) > _LIST_VERDICT_MAX:
-            oldest = min(_LIST_VERDICTS, key=lambda k: _LIST_VERDICTS[k][0])
-            _LIST_VERDICTS.pop(oldest, None)
+            _LIST_VERDICTS.popitem(last=False)
 
 
 def _tar_list_pipeline(job, path):
     """把外层流展开成 tar 后交给 7z 列目录；返回 -slt 原始输出。"""
-    p1 = subprocess.Popen([SEVENZ, "x", "-y", "-so", path], stdin=subprocess.DEVNULL,
+    p1 = subprocess.Popen([_yz_config.SEVENZ, "x", "-y", "-so", path], stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    p2 = subprocess.Popen([SEVENZ, "l", "-slt", "-ttar", "-si"], stdin=p1.stdout,
+    p2 = subprocess.Popen([_yz_config.SEVENZ, "l", "-slt", "-ttar", "-si"], stdin=p1.stdout,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, errors="surrogateescape")
     p1.stdout.close()
-    _job_update(job, procs=[p1, p2], proc=p2)
-    out = _pump_pipeline(job, [p1, p2], stream=p2.stdout, collect=True)
+    _yz_core._job_update(job, procs=[p1, p2], proc=p2)
+    out = _yz_runner._pump_pipeline(job, [p1, p2], stream=p2.stdout, collect=True)
     if job.get("cancelled"):
         raise RuntimeError("任务已取消")
     if p1.returncode not in (0, 1, None):
@@ -236,10 +248,10 @@ def _ratio_guard(plain, packed):
     """按整包体积与压缩体积之比拦截压缩炸弹；拿不到压缩体积时不做判断；用列表阶段一次性估算，覆盖 7-Zip 主路径与 tar 流路径（自研 zipfile 路径另有逐块守卫）。"""
     if packed <= 0 or plain <= 0:
         return
-    if plain > packed * EXTRACT_MAX_RATIO:
-        raise ExtractLimitExceeded(
+    if plain > packed * _yz_core.EXTRACT_MAX_RATIO:
+        raise _yz_extract.ExtractLimitExceeded(
             "压缩比异常（解压后约 %s，压缩包仅 %s，超过 %d 倍），疑似压缩炸弹，已中止"
-            % (_human_bytes(plain), _human_bytes(packed), EXTRACT_MAX_RATIO))
+            % (_yz_extract._human_bytes(plain), _yz_extract._human_bytes(packed), _yz_core.EXTRACT_MAX_RATIO))
 
 
 def _load_entries(path, job=None, password_arg="", forced_type=""):
@@ -251,13 +263,17 @@ def _load_entries(path, job=None, password_arg="", forced_type=""):
     args = ["l", "-slt"]
     if forced_type:
         args.insert(1, "-t%s" % forced_type)
+    stdin_data = None
     if password_arg:
-        args.append("-p%s" % password_arg)
+        raw = password_arg.encode("utf-8", "surrogateescape")
+        if b"\n" in raw or b"\r" in raw:
+            raise ValueError("密码不支持包含换行符或回车，请修改密码后重试")
+        stdin_data = raw + b"\n"
     args += ["--", path]
-    _rc, out, entries = _stream_listing(args, job)
-    if not entries and is_zip(path):
+    _rc, out, entries = _stream_listing(args, job, stdin_data)
+    if not entries and _yz_format.is_zip(path):
         try:
-            with zip_open(path) as zf:
+            with _yz_splitstream.zip_open(path) as zf:
                 entries = _zip_listing_entries(zf)
         except Exception:
             entries = []
@@ -275,7 +291,7 @@ def _check_archive_members(entries, total, link_getter, size_confirmed=False,
         name = raw.replace("\\", "/")
         parts = [p for p in name.split("/") if p]
         if name.startswith("/") or ".." in parts or link_getter(e):
-            raise ExtractLimitExceeded(unsafe_message)
+            raise _yz_extract.ExtractLimitExceeded(unsafe_message)
         if e.get("Folder"):
             continue
         try:
@@ -299,8 +315,8 @@ def _check_archive_members(entries, total, link_getter, size_confirmed=False,
     # 列表完全拿不到体积时 size 会是 0，静默放行会让超限包绕过确认；用归档磁盘大小作保守下限，宁可多弹一次确认。
     if size <= 0 and fallback_size > 0:
         size = fallback_size
-    if not size_confirmed and size > EXTRACT_MAX_BYTES:
-        raise SizeConfirmRequired(size)
+    if not size_confirmed and size > _yz_core.EXTRACT_MAX_BYTES:
+        raise _yz_extract.SizeConfirmRequired(size)
     return size
 
 def _archive_size_guard(zpath, job=None, password=None, forced_type=None,
@@ -320,7 +336,7 @@ def _archive_size_guard(zpath, job=None, password=None, forced_type=None,
 
 def _premerge_size_check(path, job, password=None):
     """分卷解压前的早期体积检查：直接用首卷列目录估算体积、不合并——合并十几 GB 分卷耗时长，等合并完才守卫会让用户处理很久才看到超限；ZIP 分卷中央目录常在末卷，改用 SplitReader 顺序读；两边都列不出则不阻断。"""
-    if not split_volume_parts(path):
+    if not _yz_splitstream.split_volume_parts(path):
         return
     password_arg = _pwd_arg(password)
     try:
@@ -337,8 +353,8 @@ def _premerge_size_check(path, job, password=None):
             total += int(float(e.get("Size", 0) or 0))
         except (TypeError, ValueError):
             pass
-    if total > EXTRACT_MAX_BYTES:
-        raise SizeConfirmRequired(total)
+    if total > _yz_core.EXTRACT_MAX_BYTES:
+        raise _yz_extract.SizeConfirmRequired(total)
 
 def _split_direct_ok(path, job, password=None):
     """探测 7-Zip 能否从分卷首卷直接列出成员，以决定能否跳过 GB 级临时包合并；tar.gz 等单流分卷直读走「首卷 x -so | 7z l -ttar -si」直接信任，其他分卷以 l -slt 能否列出为准，列不出则回退合并保兼容。"""
@@ -347,7 +363,7 @@ def _split_direct_ok(path, job, password=None):
     cache_key = _list_cache_key(path, password_arg)
     if cache is not None and cache_key is not None and cache_key in cache:
         return cache[cache_key]
-    if tar_wrapper(path):
+    if _yz_format.tar_wrapper(path):
         return True
     ok = False
     # ZIP 分卷的中央目录可能落在末卷：7-Zip 读首卷不一定成功，Python 侧 SplitReader 顺序读总能定位；任一能列出即可直读。
@@ -371,9 +387,9 @@ def _tar_stream_size_guard(path, job=None, size_confirmed=False, members=None, s
                     fh.seek(-4, os.SEEK_END)
                     isize = struct.unpack("<I", fh.read(4))[0]
                     # 按成员解压时 ISIZE 是整流体积、不能代表选中部分，跳过该快速否决，交给下方按选中成员精确估算。
-                    if not members and not size_confirmed and isize > EXTRACT_MAX_BYTES:
-                        raise SizeConfirmRequired(isize)
-        except SizeConfirmRequired:
+                    if not members and not size_confirmed and isize > _yz_core.EXTRACT_MAX_BYTES:
+                        raise _yz_extract.SizeConfirmRequired(isize)
+        except _yz_extract.SizeConfirmRequired:
             raise
         except OSError:
             pass
@@ -385,8 +401,8 @@ def _tar_stream_size_guard(path, job=None, size_confirmed=False, members=None, s
     if entries is None and not members:
         cached_total = _verdict_get(key)
         if cached_total is not None:
-            if not size_confirmed and cached_total > EXTRACT_MAX_BYTES:
-                raise SizeConfirmRequired(cached_total)
+            if not size_confirmed and cached_total > _yz_core.EXTRACT_MAX_BYTES:
+                raise _yz_extract.SizeConfirmRequired(cached_total)
             return cached_total, None
     if entries is None:
         out = _tar_list_pipeline(job, path)
@@ -400,7 +416,7 @@ def _tar_stream_size_guard(path, job=None, size_confirmed=False, members=None, s
         fallback = 0
     # 单流归档的「压缩体积」就是整份文件（tar 成员列表没有 Packed Size），补进条目供压缩比守卫；分卷首卷只是一片，改用全部分卷之和。
     packed = fallback
-    parts = split_volume_parts(path) if split else None
+    parts = _yz_splitstream.split_volume_parts(path) if split else None
     if parts:
         try:
             packed = sum(os.path.getsize(p) for p in parts)
@@ -413,12 +429,12 @@ def _tar_stream_size_guard(path, job=None, size_confirmed=False, members=None, s
             e.get("Symbolic Link") or e.get("Hard Link")
             or "L" in (e.get("Attributes", "") or "").split()),
             size_confirmed=size_confirmed, members=members, fallback_size=fallback)
-    except SizeConfirmRequired as exc:
+    except _yz_extract.SizeConfirmRequired as exc:
         # 体积已知且安全，先记判定；用户确认后重跑不必再解一遍；仅在条目没进列表缓存时留判定，供超大归档免重复解包。
-        if not members and entries and len(entries) > 80000:
+        if not members and entries and len(entries) > _LIST_CACHE_MAX_ENTRIES:
             _verdict_put(key, exc.size_bytes)
         raise
-    if not members and entries and len(entries) > 80000:
+    if not members and entries and len(entries) > _LIST_CACHE_MAX_ENTRIES:
         _verdict_put(key, total)
     return total, entries
 
@@ -433,7 +449,7 @@ def _compact_listing(result, uid):
     names = []
     for e in result["entries"]:
         row = {k: e[k] for k in ("Path", "Size") if k in e}
-        if _entry_is_folder(e):
+        if _yz_extract._entry_is_folder(e):
             row["Folder"] = True
         if e.get("Garbled"):
             row["Garbled"] = True
@@ -446,7 +462,7 @@ def _compact_listing(result, uid):
     if len(entries) < 1000:
         return
     token = uuid.uuid4().hex
-    identity = _original_identity(result["path"])
+    identity = _yz_nested._original_identity(result["path"])
     now = time.monotonic()
     with _SELECTION_LOCK:
         _SELECTIONS[token] = (str(uid), identity, names, now + 1800)
@@ -472,7 +488,7 @@ def _resolve_selection(data, uid):
     with _SELECTION_LOCK:
         row = _SELECTIONS.get(str(spec.get("id")))
     if (not row or row[0] != str(uid) or row[3] <= time.monotonic()
-            or row[1] != _original_identity(data["path"])):
+            or row[1] != _yz_nested._original_identity(data["path"])):
         raise ValueError("归档已变化或目录已过期，请重新打开")
     ids, names = spec["ids"], row[2]
     if any(type(i) is not int or not 0 <= i < len(names) or not names[i] for i in ids):
@@ -486,7 +502,7 @@ def _resolve_selection(data, uid):
 
 
 def _filter_args(job, members, codec):
-    names = member_filters(members, codec)
+    names = _yz_extract.member_filters(members, codec)
     if sum(len(os.fsencode(x)) + 10 for x in names) < 96000:
         return [], names
     if any(isinstance(x, bytes) or "\n" in x or "\r" in x for x in names):

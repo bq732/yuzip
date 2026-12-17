@@ -1,9 +1,18 @@
 # —— 职责：ACL 实现：缓存、check_acl、路径权限复核 ——
+import collections
+import contextlib
+import json
+import os
+import socket
+import threading
+import time
+from . import config as _yz_config
+
 # ACL 读模式短 TTL 缓存：browse 大目录每条目一次 unix-socket 往返，串行千级要数秒；写/删每次实时查询以收紧安全面。
 ACL_CACHE_TTL = float(os.environ.get("YUZIP_ACL_CACHE_TTL", "10"))
 ACL_POOL_SIZE = int(os.environ.get("YUZIP_ACL_POOL_SIZE", "16"))
 ACL_CACHE_MAX = 1024
-_ACL_CACHE = {}
+_ACL_CACHE = collections.OrderedDict()
 _ACL_CACHE_LOCK = threading.Lock()
 
 def _dev_no_acl(token=None):
@@ -31,10 +40,15 @@ def _acl_cache_store(cache_key, value):
         return
     now = time.monotonic()
     with _ACL_CACHE_LOCK:
-        for key in [k for k, (expires, _) in _ACL_CACHE.items() if expires <= now]:
-            _ACL_CACHE.pop(key, None)
+        # 写入顺序即到期顺序（TTL 固定），只淘汰队首过期项即可，避免每次 O(1024) 全表扫描。
+        while _ACL_CACHE:
+            _oldest, (_expires, _value) = next(iter(_ACL_CACHE.items()))
+            if _expires > now:
+                break
+            _ACL_CACHE.popitem(last=False)
         while len(_ACL_CACHE) >= ACL_CACHE_MAX:
-            _ACL_CACHE.pop(next(iter(_ACL_CACHE)), None)
+            _ACL_CACHE.popitem(last=False)
+        _ACL_CACHE.pop(cache_key, None)
         _ACL_CACHE[cache_key] = (now + ACL_CACHE_TTL, value)
 
 def check_acl(path, uid, mode="read"):
@@ -44,11 +58,11 @@ def check_acl(path, uid, mode="read"):
         if _dev_no_acl(token):
             # 仅本地开发显式放行；生产缺 token 必须拒绝。
             return None
-        log("ACL check: missing TRIM_API_TOKEN, denying")
+        _yz_http_helpers.log("ACL check: missing TRIM_API_TOKEN, denying")
         return False
-    if not valid_uid(uid):
+    if not _yz_core.valid_uid(uid):
         # 缺/非法网关注入的 uid 说明请求并非来自网关，也让下面 int(uid) 不因非数字/超长数字（3.11+ 位数上限）抛未捕获异常。
-        log("ACL check: missing or invalid X-Trim-Userid, denying")
+        _yz_http_helpers.log("ACL check: missing or invalid X-Trim-Userid, denying")
         return False
     cache_key = ("read", path, uid) if mode == "read" else None
     if cache_key is not None:
@@ -58,7 +72,7 @@ def check_acl(path, uid, mode="read"):
     payload = {
         "reqId": str(int(time.time() * 1000)),
         "req": "trim.file.checkUserACL",
-        "appName": APP_NAME,
+        "appName": _yz_config.APP_NAME,
         "data": {"uid": int(uid), "path": path},
     }
     body = json.dumps(payload).encode("utf-8")
@@ -74,7 +88,7 @@ def check_acl(path, uid, mode="read"):
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         with contextlib.closing(s):
             s.settimeout(5)
-            s.connect(API_SOCKET)
+            s.connect(_yz_config.API_SOCKET)
             s.sendall(req)
             chunks = []
             while True:
@@ -86,13 +100,13 @@ def check_acl(path, uid, mode="read"):
         payload = raw.split(b"\r\n\r\n", 1)[-1]
         result = json.loads(payload.decode("utf-8", "replace"))
         if result.get("code") != 0:
-            log("ACL check failed: %s" % result.get("msg"))
+            _yz_http_helpers.log("ACL check failed: %s" % result.get("msg"))
             return False
         data = result.get("data") or {}
         if isinstance(data, list) and data:
             data = data[0]
         if not isinstance(data, dict):
-            log("ACL check: unexpected response shape, denying")
+            _yz_http_helpers.log("ACL check: unexpected response shape, denying")
             return False
         key = {"read": "readable", "write": "writable", "delete": "deletable"}.get(mode, "readable")
         result = bool(data.get(key, False))
@@ -101,7 +115,7 @@ def check_acl(path, uid, mode="read"):
         return result
     except Exception as exc:
         # ACL 不可达必须拒绝，不能退化成所有人可读写。
-        log("ACL check failed (%s), denying" % exc)
+        _yz_http_helpers.log("ACL check failed (%s), denying" % exc)
         return False
 
 def nearest_existing(path):
@@ -132,7 +146,7 @@ def _check_free_space(dest, need_bytes, job=None):
     except (AttributeError, OSError):
         return
     free = st.f_bavail * st.f_frsize   # 非 root 可用空间才算数
-    need = need_bytes + EXTRACT_FREE_MARGIN
+    need = need_bytes + _yz_core.EXTRACT_FREE_MARGIN
     # 按文件系统共享预留。只在解压尝试期间占用，等密码和开始内层包前归还。
     device = os.stat(nearest_existing(dest)).st_dev
     with _SPACE_LOCK:
@@ -143,11 +157,12 @@ def _check_free_space(dest, need_bytes, job=None):
             return
     msg = ("目标磁盘剩余空间不足：需要约 %s（含 %s 预留），当前仅剩 %s，"
            "已中止解压，请先清理磁盘或更换输出目录"
-           % (_human_bytes(need), _human_bytes(EXTRACT_FREE_MARGIN),
-              _human_bytes(free)))
+           % (_yz_extract._human_bytes(need), _yz_extract._human_bytes(_yz_core.EXTRACT_FREE_MARGIN),
+              _yz_extract._human_bytes(free)))
     if job is not None:
-        _job_log(job, msg)
-    raise ExtractLimitExceeded(msg)
+        _yz_core._job_log(job, msg)
+    raise _yz_extract.ExtractLimitExceeded(msg)
+
 
 def _existing_child_dirs(path, limit=3):
     """取目录下最多 limit 个已存在的子目录，供“授权继承”取证用。"""
@@ -174,7 +189,7 @@ def _children_prove_grant(path, uid, mode):
     if not children:
         return False
     if all(check_acl(child, uid, mode) is True for child in children):
-        log("ACL: %s 被网关拒绝，但子目录均授予写权限，按授权继承放行" % path)
+        _yz_http_helpers.log("ACL: %s 被网关拒绝，但子目录均授予写权限，按授权继承放行" % path)
         return True
     return False
 
@@ -191,7 +206,7 @@ def _auth_paths_file():
 
 
 def _authorized_roots():
-    """返回应用被授权访问的目录根（realpath 规范化、去重、保序）：None=无配置来源跳过检查，[]=零授权 fail-closed，[...]=正常边界；授权文件存在即权威、忽略启动 env 快照。"""
+    """返回应用被授权访问的目录根（realpath 规范化、去重、保序）：None=开发开关下无配置来源跳过检查，[]=零授权 fail-closed，[...]=正常边界；授权文件存在即权威、忽略启动 env 快照。"""
     # 按「env 快照 + 授权文件 mtime」签名缓存，避免每条目都 stat/realpath；mtime 变化即失效，不用 TTL。
     env_a = os.environ.get("TRIM_DATA_ACCESSIBLE_PATHS", "")
     env_s = os.environ.get("TRIM_DATA_SHARE_PATHS", "")
@@ -229,7 +244,8 @@ def _authorized_roots():
                     if part:
                         candidates.append(part)
         else:
-            roots = None   # 无任何配置来源：dev/test 场景，跳过边界检查
+            # 无任何配置来源：只有显式开发开关才跳过边界，生产 fail-closed（零授权根）。
+            roots = None if _dev_no_acl() else []
             cached["sig"] = sig
             cached["roots"] = roots
             return roots
@@ -263,7 +279,7 @@ def acl_denied(path, uid, mode="read"):
     # 第一层：应用授权边界——checkUserACL 只反映 OS 权限（管理员对任意路径 writable=true），故按网关注入的授权根限制，界外一律拒绝。
     within = _within_authorized(path)
     if within is False:
-        log("ACL denied: %s uid=%s mode=%s (outside authorized roots)" % (path, uid, mode))
+        _yz_http_helpers.log("ACL denied: %s uid=%s mode=%s (outside authorized roots)" % (path, uid, mode))
         return True
 
     verdict = check_acl(path, uid, mode)
@@ -274,7 +290,7 @@ def acl_denied(path, uid, mode="read"):
         # check_acl 仅无 token+开发开关时返回 None；此处再确认旁路激活，避免意外 None 被当成授权（fail-open），生产有 token 时条件恒假。
         if _dev_no_acl():
             return False
-        log("ACL denied: %s uid=%s mode=%s (unknown verdict)" % (path, uid, mode))
+        _yz_http_helpers.log("ACL denied: %s uid=%s mode=%s (unknown verdict)" % (path, uid, mode))
         return True
     # verdict is False：网关明确拒绝，下面尝试授权继承取证（仅限写已存在目录本身）。
     if mode == "write":
@@ -286,5 +302,5 @@ def acl_denied(path, uid, mode="read"):
         # 子目录取证只对写已存在的目标目录生效；新建目标回退到父目录时不得取证，否则子目录授权会覆盖父目录的明确拒绝（越权新建）。
         if target == path and _children_prove_grant(target, uid, mode):
             return False
-    log("ACL denied: %s uid=%s mode=%s" % (path, uid, mode))
+    _yz_http_helpers.log("ACL denied: %s uid=%s mode=%s" % (path, uid, mode))
     return True

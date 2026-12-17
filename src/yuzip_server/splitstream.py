@@ -1,23 +1,66 @@
 # —— 职责：分卷与流：分卷读取、ZIP 流式打开、SFX 与前缀探测 ——
-def zip_prefix_offset(path):
-    """返回 ZIP 在文件中的起始偏移；按 (大小, mtime) 缓存，避免同一文件反复读尾部。"""
+
+import bisect
+import contextlib
+import os
+import re
+import struct
+import tempfile
+import uuid
+import zipfile
+
+from . import config as _yz_config
+
+def _cached_prefix_offset(path, cache, cache_max, compute):
+    """按 (大小, mtime) 缓存前缀探测结果；并发同一路径只写一次，避免淘汰互相覆盖。"""
     try:
         st = os.stat(path)
         key = (st.st_size, st.st_mtime_ns)
-        with _CACHE_LOCK:
-            found, hit = _lru_get(_ZIP_PREFIX_CACHE, path)
+        with _yz_config._CACHE_LOCK:
+            found, hit = _yz_core._lru_get(cache, path)
             if found and hit[0] == key:
                 return hit[1]
     except OSError:
         key = None
-    offset = _zip_prefix_offset_uncached(path)
+    offset = compute(path)
     if key is not None:
-        with _CACHE_LOCK:
-            found, hit = _lru_get(_ZIP_PREFIX_CACHE, path)
+        with _yz_config._CACHE_LOCK:
+            found, hit = _yz_core._lru_get(cache, path)
             if found and hit[0] == key:
                 return hit[1]
-            _lru_put(_ZIP_PREFIX_CACHE, path, (key, offset), _ZIP_PREFIX_CACHE_MAX)
+            _yz_core._lru_put(cache, path, (key, offset), cache_max)
     return offset
+
+
+def zip_prefix_offset(path):
+    """返回 ZIP 在文件中的起始偏移；按 (大小, mtime) 缓存，避免同一文件反复读尾部。"""
+    return _cached_prefix_offset(path, _yz_core._ZIP_PREFIX_CACHE, _yz_core._ZIP_PREFIX_CACHE_MAX,
+                                 _zip_prefix_offset_uncached)
+
+
+def _find_prefix_offset(path, signatures, limit):
+    """在文件开头 limit 字节内分块滑动查找签名，返回最早命中偏移；未命中返回 -1。"""
+    block = 1024 * 1024
+    overlap = max(len(sig) for sig in signatures) - 1
+    try:
+        with open(path, "rb") as f:
+            prev_tail = b""
+            pos = 0
+            while pos < limit:
+                chunk = f.read(min(block, limit - pos))
+                if not chunk:
+                    break
+                data = prev_tail + chunk
+                base = pos - len(prev_tail)
+                hits = [hit for hit in (data.find(sig) for sig in signatures) if hit >= 0]
+                if hits:
+                    return base + min(hits)
+                prev_tail = data[-overlap:] if overlap else b""
+                pos += len(chunk)
+    except OSError:
+        pass
+    return -1
+
 
 def _zip_prefix_offset_uncached(path):
     """真正执行 ZIP 前缀探测（无缓存版本）。"""
@@ -46,28 +89,9 @@ def _zip_prefix_offset_uncached(path):
             f.seek(0)
             head = f.read(64)
             if len(head) >= 12 and head[4:8] == b"ftyp" and b"PK\x05\x06" in data:
-                # 从头重新扫描：上面读 head 已把指针推到偏移 64，不重置会错过紧随 ftyp/free 之后的 PK 本地头。
-                f.seek(0)
-                limit = min(size, MP4_ZIP_SCAN_LIMIT)
-                block = 1024 * 1024
-                overlap = 3
-                prev_tail = b""
-                pos = 0
-                while pos < limit:
-                    chunk = f.read(min(block, limit - pos))
-                    if not chunk:
-                        break
-                    data2 = prev_tail + chunk
-                    base = pos - len(prev_tail)
-                    hit = data2.find(b"PK\x03\x04")
-                    if hit < 0:
-                        hit = data2.find(b"PK\x05\x06")
-                    if hit < 0:
-                        hit = data2.find(b"PK\x07\x08")
-                    if hit >= 0:
-                        return base + hit
-                    prev_tail = data2[-overlap:]
-                    pos += len(chunk)
+                return _find_prefix_offset(
+                    path, (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"),
+                    min(size, _yz_jobs.MP4_ZIP_SCAN_LIMIT))
         return -1
     except Exception:
         return -1
@@ -230,7 +254,7 @@ def discard_stream_dummy(dummy):
     """清理 -so 占位名：/dev/null 是设备节点，绝不能删（root 下会真删掉）。"""
     if not dummy or os.path.realpath(dummy) == os.path.realpath(os.devnull):
         return
-    _unlink_quiet(dummy)
+    _yz_vault._unlink_quiet(dummy)
 
 
 def materialize_split_archive(path, job, preferred_dir=None):
@@ -244,6 +268,7 @@ def materialize_split_archive(path, job, preferred_dir=None):
     except OSError:
         total_bytes = 0
     merged_bytes = 0
+    last_pct = -1
     ext = os.path.splitext(path[:-4])[1] or ""
     first_dir = os.path.dirname(parts[0]) or "."
     # 去重复候选：目标盘 > 分卷目录 > 系统临时目录（None）。
@@ -271,26 +296,30 @@ def materialize_split_archive(path, job, preferred_dir=None):
                             dst.write(chunk)
                             merged_bytes += len(chunk)
                             if total_bytes:
-                                _job_progress(job, int(min(20, merged_bytes * 20 / total_bytes)))
-            _job_append(job, "tempfiles", tmp)
+                                pct = int(min(20, merged_bytes * 20 / total_bytes))
+                                # 每 1MiB 写一次进度会在 GB 级分卷上产生数千次锁争用/日志开销；按百分比变化聚合。
+                                if pct != last_pct:
+                                    last_pct = pct
+                                    _yz_core._job_progress(job, pct)
+            _yz_core._job_append(job, "tempfiles", tmp)
             # 临时归档可能落在用户解压目录（preferred_dir=dest），进程崩溃时 job["tempfiles"] 随进程消失、
             # 启动清扫只扫系统临时目录 + journal，故登记到 journal 确保崩溃遗留也能按 mtime 清理。
-            _temp_journal_add(tmp)
-            log("合并 %d 个分卷到临时归档（位于 %s）" % (len(parts), parent))
+            _yz_vault._temp_journal_add(tmp)
+            _yz_http_helpers.log("合并 %d 个分卷到临时归档（位于 %s）" % (len(parts), parent))
             return tmp
         except OSError as exc:
             last_err = exc
             if tmp is not None:
-                _unlink_quiet(tmp)
+                _yz_vault._unlink_quiet(tmp)
                 tmp = None
             # 该候选只读/无权限/空间不足，换下一个候选再试。
             continue
         except Exception:
             # 取消或其他写失败：删除本次半成的临时文件再抛出。
             if tmp is not None:
-                _unlink_quiet(tmp)
+                _yz_vault._unlink_quiet(tmp)
             raise
-    raise ExtractLimitExceeded(
+    raise _yz_extract.ExtractLimitExceeded(
         "合并分卷失败：目标目录、分卷所在目录和系统临时目录空间都不足或不可写（系统提示 %s）。"
         "请先清理磁盘或更换输出目录后重试。" % (last_err or "无法创建临时文件")) from None
 
@@ -313,63 +342,24 @@ RAR_PREFIX_SCAN_LIMIT = 4 * 1024 * 1024
 
 def rar_prefix_offset(path):
     """返回 EXE 前缀之后 RAR 标志的偏移；文件开头就是 RAR 时返回 0。按 (大小, mtime) 缓存。"""
-    try:
-        st = os.stat(path)
-        key = (st.st_size, st.st_mtime_ns)
-        with _CACHE_LOCK:
-            found, hit = _lru_get(_RAR_PREFIX_CACHE, path)
-            if found and hit[0] == key:
-                return hit[1]
-    except OSError:
-        key = None
-    offset = _rar_prefix_offset_uncached(path)
-    if key is not None:
-        with _CACHE_LOCK:
-            # 双重检查：并发探测同一路径时只写一次，避免淘汰互相覆盖。
-            found, hit = _lru_get(_RAR_PREFIX_CACHE, path)
-            if found and hit[0] == key:
-                return hit[1]
-            _lru_put(_RAR_PREFIX_CACHE, path, (key, offset), _RAR_PREFIX_CACHE_MAX)
-    return offset
+    return _cached_prefix_offset(path, _yz_core._RAR_PREFIX_CACHE, _yz_core._RAR_PREFIX_CACHE_MAX,
+                                 _rar_prefix_offset_uncached)
 
 def _rar_prefix_offset_uncached(path):
     """真正执行 RAR 前缀扫描（无缓存版本）。"""
     try:
         size = os.path.getsize(path)
-        with open(path, "rb") as f:
-            head = f.read(min(size, 64))
-            if head.startswith(RAR_SIGNATURES):
-                return 0
-            # 回到文件开头重扫，保证偏移从 0 算起。
-            f.seek(0)
-            # 只读前 4 MiB 分块滑动查找，避免大文件整个读进内存。
-            limit = min(size, RAR_PREFIX_SCAN_LIMIT)
-            block = 1024 * 1024
-            overlap = max(len(sig) for sig in RAR_SIGNATURES) - 1
-            prev_tail = b""
-            pos = 0
-            while pos < limit:
-                chunk = f.read(min(block, limit - pos))
-                if not chunk:
-                    break
-                data = prev_tail + chunk
-                base = pos - len(prev_tail)
-                # 4.x 与 5.x 签名长度不同，取所有签名里最靠前的命中，否则可能定位到靠后的假偏移。
-                hits = [base + data.find(sig) for sig in RAR_SIGNATURES if data.find(sig) >= 0]
-                if hits:
-                    return min(hits)
-                prev_tail = data[-overlap:]
-                pos += len(chunk)
+        # 只读前 4 MiB 分块滑动查找，避免大文件整个读进内存。
+        return _find_prefix_offset(path, RAR_SIGNATURES, min(size, RAR_PREFIX_SCAN_LIMIT))
     except OSError:
-        pass
-    return -1
+        return -1
 
 def sfx_archive_path(path, job):
     """统一处理 7z / ZIP / RAR 自解压包：返回 7-Zip 能直接识别的归档路径和类型；带前缀的伪装包（自解压头、伪装成 MP4 等）直接读原文件、由 7-Zip 自行补偿偏移并配 -t zip/-t rar/-t rar5，无需复制整包剥前缀。"""
-    fmt = detect_format(path)
-    if fmt == "7z" and _head_bytes(path, len(SEVENZ_SIGNATURE)) != SEVENZ_SIGNATURE:
+    fmt = _yz_format.detect_format(path)
+    if fmt == "7z" and _yz_format._head_bytes(path, len(_yz_format.SEVENZ_SIGNATURE)) != _yz_format.SEVENZ_SIGNATURE:
         # 显式选择内层 7z，避免 PE 资源被列作成员。扫描上限与探测保持一致。
-        return path, "7z:s%d" % SEVENZ_PREFIX_LIMIT
+        return path, "7z:s%d" % _yz_format.SEVENZ_PREFIX_LIMIT
     if fmt == "zip":
         if zip_prefix_offset(path) > 0:
             return path, "zip"
@@ -398,7 +388,7 @@ def detect_mislabeled(path):
     except Exception:
         return ""
     # 已确认的归档可能带媒体等前缀。
-    if detect_format(path):
+    if _yz_format.detect_format(path):
         return ""
     # 偏移 4 处的 ftyp = ISO BMFF（MP4/M4V/MOV/HEIC）。不是归档。
     if len(head) >= 12 and head[4:8] == b"ftyp":
@@ -416,4 +406,3 @@ def detect_mislabeled(path):
         if head.startswith(sig) and label:
             return "这个文件其实是 %s（扩展名是 .%s），不是压缩包，无法解压。" % (label, ext)
     return ""
-

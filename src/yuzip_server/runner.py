@@ -1,4 +1,11 @@
 # —— 职责：子进程执行：进度累计、run7z、管道泵 ——
+import os
+import queue as _queue
+import subprocess
+import threading
+import time
+from . import config as _yz_config
+
 # 7z 单次调用允许的最长「无输出」时间（秒）：这是停滞超时而非墙钟超时——分卷压缩大包动辄数小时，只要还在吐进度就续期，只有真卡死（损坏归档、无响应挂载）才触发。
 RUN7Z_TIMEOUT = int(os.environ.get("YUZIP_RUN_TIMEOUT", "3600"))
 
@@ -24,7 +31,7 @@ class _ProgressLogAccumulator:
         scan = self.tail + chunk
         # 7z -bsp1 用退格反复刷新百分比；只需取本块的最大值，不必对每个旧值加锁写回。
         best = -1
-        for m in PROGRESS_RE.finditer(scan):
+        for m in _yz_config.PROGRESS_RE.finditer(scan):
             val = int(m.group(1))
             if 0 <= val <= 100:
                 mapped = self.base + int(val * self.span / 100)
@@ -34,15 +41,15 @@ class _ProgressLogAccumulator:
                 if best >= self.base + self.span:
                     break
         if best >= 0:
-            _job_bump_progress(self.job, best)
-        self.tail = scan[-LOG_TAIL:]  # 防 "4" 与 "5%" 被切到两个块
+            _yz_core._job_bump_progress(self.job, best)
+        self.tail = scan[-_yz_config.LOG_TAIL:]  # 防 "4" 与 "5%" 被切到两个块
         self.logbuf += chunk.decode("utf-8", "surrogateescape")
         lines = []
         while "\n" in self.logbuf:
             raw, self.logbuf = self.logbuf.split("\n", 1)
             lines.append(self._final_line(raw))
-        if len(self.logbuf) > LOG_BUFFER_MAX:
-            self.logbuf = self.logbuf.rsplit("\x08", 1)[-1][-LOG_KEEP_TAIL:]
+        if len(self.logbuf) > _yz_config.LOG_BUFFER_MAX:
+            self.logbuf = self.logbuf.rsplit("\x08", 1)[-1][-_yz_config.LOG_KEEP_TAIL:]
         return lines
 
     def flush(self):
@@ -52,27 +59,33 @@ class _ProgressLogAccumulator:
             return [line]
         return []
 
-def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progress_span=100, listing=None):
+def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progress_span=100, listing=None, stdin_data=None):
     # -y 必须紧跟命令，否则 -- 之后会被当成文件名。
-    cmd = [SEVENZ, args[0], "-y"] + args[1:]
-    log("7z job=%s action=%s" % ((job or {}).get("id", "preview"), args[0] if args else "-"))
+    cmd = [_yz_config.SEVENZ, args[0], "-y"] + args[1:]
+    _yz_http_helpers.log("7z job=%s action=%s" % ((job or {}).get("id", "preview"), args[0] if args else "-"))
     timeout = timeout if timeout is not None else RUN7Z_TIMEOUT
     # 统一用二进制块读取：capture_log=False 时不解析进度、整块累积（逐行解析在 2 万条目时占 57% 耗时）；
     # capture_log=True 时用累加器解析 -bsp1 进度（退格刷新取末段、正则取百分比、块间尾部防截断）并还原日志行。
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, bufsize=0)
-    _job_update(job, proc=proc)
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+    if stdin_data is not None:
+        try:
+            proc.stdin.write(stdin_data)
+            proc.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
+    _yz_core._job_update(job, proc=proc)
     queue = _queue.Queue()
 
     def _reader():
         try:
             while True:
-                chunk = proc.stdout.read(LOG_CHUNK)
+                chunk = proc.stdout.read(_yz_config.LOG_CHUNK)
                 if not chunk:
                     break
                 queue.put(chunk)
         except Exception as exc:
-            log("reader thread failed: %s" % exc)  # 静默吞异常会掩盖中途读失败
+            _yz_http_helpers.log("reader thread failed: %s" % exc)  # 静默吞异常会掩盖中途读失败
         finally:
             queue.put(None)
 
@@ -87,7 +100,7 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
     def _flush_line(line):
         lines.append(line)
         if line.strip():
-            _job_log(job, line)
+            _yz_core._job_log(job, line)
 
     try:
         while True:
@@ -123,7 +136,7 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
         proc.wait()
         raise RuntimeError("7-Zip 处理停滞超时（超过 %d 秒没有任何输出）" % timeout)
     finally:
-        _job_update(job, proc=None, procs=[])
+        _yz_core._job_update(job, proc=None, procs=[])
     if job is not None and job.get("cancelled"):
         raise RuntimeError("任务已取消")
     if acc is not None:
@@ -174,8 +187,8 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
     def _append_line(line):
         if collect:
             lines.append(line)
-        if log is not None and line.strip():
-            _job_log(job, line)
+        if _yz_http_helpers.log is not None and line.strip():
+            _yz_core._job_log(job, line)
 
     # parse_percent 分支的进度/日志解析统一走累加器，与 run7z 同一份实现。
     acc = _ProgressLogAccumulator(job, progress_base, progress_span)
@@ -187,7 +200,7 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
                 def _reader():
                     try:
                         while True:
-                            chunk = stream.read(LOG_CHUNK)
+                            chunk = stream.read(_yz_config.LOG_CHUNK)
                             if not chunk:
                                 break
                             if isinstance(chunk, str):
@@ -240,5 +253,5 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
         _kill_all()
         raise RuntimeError("管道处理停滞超时（超过 %d 秒没有任何输出）" % timeout) from None
     finally:
-        _job_update(job, proc=None, procs=[])
+        _yz_core._job_update(job, proc=None, procs=[])
     return "\n".join(lines)

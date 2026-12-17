@@ -45,6 +45,17 @@ def make_runtime(base):
         os.makedirs(os.path.join(stdlib, d))
         write(os.path.join(stdlib, d, "junk.txt"), "x")
     write(os.path.join(stdlib, "turtle.py"), "x")
+    # 最小化额外候选：应删目录/模块与大块测试数据
+    for d in ("wsgiref", "zoneinfo", "curses", "dbm", "sqlite3", "tomllib", "__phello__"):
+        os.makedirs(os.path.join(stdlib, d))
+        write(os.path.join(stdlib, d, "__init__.py"), "x")
+    for f in ("optparse.py", "mailbox.py", "pickletools.py", "LICENSE.txt"):
+        write(os.path.join(stdlib, f), "x")
+    # 刻意保留：CPython 与项目依赖的运行库
+    for f in ("_sysconfigdata__linux_x86_64-linux-gnu.py", "_pylong.py"):
+        write(os.path.join(stdlib, f), "x")
+    os.makedirs(os.path.join(stdlib, "asyncio"))
+    write(os.path.join(stdlib, "asyncio", "__init__.py"), "x")
     cfg = os.path.join(stdlib, "config-3.12-x86_64-linux-gnu")
     os.makedirs(cfg)
     write(os.path.join(cfg, "Makefile"), "x")
@@ -63,6 +74,8 @@ def make_runtime(base):
     os.makedirs(dynload)
     write(os.path.join(dynload, "_tkinter.cpython-312.so"), "x")
     write(os.path.join(dynload, "_json.cpython-312.so"), "x")
+    write(os.path.join(dynload, "_dbm.cpython-312-x86_64-linux-gnu.so"), "x")
+    write(os.path.join(dynload, "_crypt.cpython-312-x86_64-linux-gnu.so"), "x")
     return src
 
 
@@ -93,6 +106,14 @@ def main():
                   "config-3.12-x86_64-linux-gnu"):
             check("删除目录 " + d, not os.path.exists(os.path.join(stdlib, d)))
         check("删除 turtle.py", not os.path.exists(os.path.join(stdlib, "turtle.py")))
+        for d in ("wsgiref", "zoneinfo", "curses", "dbm", "sqlite3", "tomllib",
+                  "__phello__"):
+            check("删除目录 " + d, not os.path.exists(os.path.join(stdlib, d)))
+        for name in ("optparse.py", "mailbox.py", "pickletools.py", "LICENSE.txt"):
+            check("删除文件 " + name, not os.path.exists(os.path.join(stdlib, name)))
+        for name in ("_sysconfigdata__linux_x86_64-linux-gnu.py", "_pylong.py",
+                     "os.py", os.path.join("asyncio", "__init__.py")):
+            check("保留 " + name, os.path.exists(os.path.join(stdlib, name)))
 
         # 字节码递归清空。
         junk = []
@@ -107,6 +128,10 @@ def main():
             os.path.join(dynload, "_tkinter.cpython-312.so")))
         check("保留 lib-dynload 的普通扩展", os.path.isfile(
             os.path.join(dynload, "_json.cpython-312.so")))
+        for name in ("_dbm.cpython-312-x86_64-linux-gnu.so",
+                     "_crypt.cpython-312-x86_64-linux-gnu.so"):
+            check("删除 lib-dynload 的 " + name,
+                  not os.path.exists(os.path.join(dynload, name)))
 
         # 缺关键文件须报错，防构建拿到不完整运行时却静默成功。
         for missing, label in (("bin/python3.12", "缺 python3.12"),

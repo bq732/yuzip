@@ -8,7 +8,7 @@
 
 ## 安装
 
-在 fnOS 应用中心手动安装与处理器匹配的 FPK。当前版本为 `1.1.5`。安装包内置 Python 3.12 和 7-Zip，无需单独安装 Python。
+在 fnOS 应用中心手动安装与处理器匹配的 FPK。当前版本为 `1.1.6`。安装包内置 Python 3.12 和 7-Zip，无需单独安装 Python。
 
 | 设备 | 安装包 |
 |---|---|
@@ -18,6 +18,8 @@
 在 fnOS 中为雨压缩授权需要访问的目录。当前账号需要有源文件的读取权限和输出目录的写入权限。修改授权目录后，后端会读取新的授权范围，无需重启。
 
 应用有「解压」「压缩」「任务」「设置」四个入口，手机端在底栏单排显示。**密码库位于「设置」页顶部。** 版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+
+在「设置 → 外观」中，导航栏和整体界面可分别选择「扁平化」或「液体玻璃」，两项默认均为扁平化。切换后立即生效，按飞牛账号保存。桌面顶栏和手机底栏共用导航栏风格。
 
 ## 解压
 
@@ -57,7 +59,7 @@
 
 在「压缩」页添加文件或目录，确认输出预览和加密状态，选择格式及压缩预设。高级选项可调整线程和分卷。设置页可为当前账号保存默认格式、级别、同名策略和线程数。支持创建 `7z`、`zip`、`tar`、`tar.gz`、`tar.bz2`、`tar.xz`、`tar.zst`、`gz`、`bz2` 和 `xz`。RAR、ISO、CAB 等格式仅支持解压。
 
-- **加密**支持 7z 和 ZIP。7z 设置密码后会同时加密文件名，ZIP 使用 WinZip AES-256，可指定密码编码。加密 ZIP 不支持分卷。加密 ZIP 和使用旧式文件名编码创建的 ZIP 不支持 ZIP64，超过 4 GB 或 65535 项时建议改用 7z。
+- **加密**支持 7z 和 ZIP。7z 设置密码后会同时加密文件名，ZIP 使用 WinZip AES-256，可指定密码编码。加密 ZIP 不支持分卷。ZIP 支持 ZIP64（超过 4 GB 或 65535 项时自动启用）。
 - **分卷**可选 10 MB 至 4 GB 的预设，也可自定义大小。是否可用取决于格式和加密选项。
 - **线程数**可选自动或 1、2、4、8、16。
 - **同名处理**默认自动重命名，也可改为覆盖。压缩先写入临时文件，全部成功后再替换目标文件。
@@ -189,7 +191,7 @@ YUZIP_ARCHS=x86 YUZIP_NOSIGN=1 ./build.sh
 如果 Windows 版 fnpack 打出的**未签名调试包**缺少执行权限，可运行以下脚本。它会原地修复启动脚本和内置程序的权限，并更新校验值。请按实际文件名替换示例路径。
 
 ```powershell
-python tools/fix_fpk_modes.py dist/com.yu.yuzip-1.1.5-x86.fpk
+python tools/fix_fpk_modes.py dist/com.yu.yuzip-1.1.6-x86.fpk
 ```
 
 ## 测试
@@ -223,7 +225,7 @@ python3 tools/tests-uninstall.py
 )
 ```
 
-浏览器回归使用 Playwright 和模拟飞牛宿主。安装 Playwright 和 Chromium 后在仓库根目录执行 `node tools/test_browser.cjs`。可用环境变量 `YUZIP_CHANNEL=chrome` 指定本机 Chrome。测试覆盖主题跟随、取消文件选择、移动端按钮位置、3 万项列表和筛选后反选。
+浏览器回归使用 Playwright 和模拟飞牛宿主。安装 Playwright 和 Chromium 后在仓库根目录执行 `node tools/test_browser.cjs`。可用环境变量 `YUZIP_CHANNEL=chrome` 指定本机 Chrome。测试覆盖两项外观的四种组合、保存失败恢复、主题跟随、取消文件选择、移动端按钮位置、3 万项列表和筛选后反选。
 
 主回归套件覆盖 220 项，缺少 zstd 支持时会跳过相关用例。另有 65 项功能测试、12 项前端测试和 7 项卸载测试，覆盖自解压包验密、按账号保存设置、选择性解压、批次复用、分卷配对、内层重试、累计展开上限、多层隐写包清理及卸载后保留或删除数据。完整检查流程见 [CI 配置](.github/workflows/ci.yml)。
 
@@ -231,8 +233,9 @@ python3 tools/tests-uninstall.py
 
 ```
 src/                 应用源码
-  server.py          后端入口：加载 yuzip_server/ 分片，Unix Socket HTTP 服务
-  yuzip_server/      后端模块，由 server.py 按顺序加载
+  server.py          后端兼容入口，转发模块属性读写
+  yuzip_server/      Python 后端包，由 __init__.py 注册模块和依赖
+    commit.py        解压暂存、目标检查、提交与回滚
     settings.py      用户设置、密码候选、自动匹配缓存和加密成员验证
     batch.py         批次密码复用、分卷配对与任务调度
     nested.py        递归解压、隐写包识别、清理、明细与单独重试
@@ -259,8 +262,8 @@ cmd/main              启停脚本（0 运行中 / 3 未运行）
 config/privilege      run-as: package，用户名 com.yu.yuzip
 config/resource       api-scope: trim.file.userAccess, trim.file.userAcl
 app/ui/config         网关入口 /app/com-yu-yuzip + 文件关联 + 控制项权限
-app/server.py         HTTP 后端入口（纯标准库，运行时加载 app/yuzip_server/ 分片）
-app/yuzip_server/     HTTP 后端职责分片（随 server.py 一并安装）
+app/server.py         HTTP 后端兼容入口（纯标准库，转发到 app/yuzip_server/）
+app/yuzip_server/     HTTP 后端模块包（随 server.py 一并安装）
 app/www/              前端页面（app.js 已由源码分片生成）与 vendor/trimjs.js
 app/bin/7zzs          静态 7-Zip（默认 26.06）
 app/runtime/          内置 Python 3.12（对应架构）

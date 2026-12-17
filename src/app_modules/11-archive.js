@@ -171,7 +171,7 @@ async function onBatchExtract() {
     return;
   }
   // 缓存密码只对含该绑定的包有效，否则会串到无关包
-  const cachedPwd = sessionPassword && paths.includes(sessionPasswordPath) ? sessionPassword : '';
+  const cachedPwd = sessionPassword && (!sessionPasswordPath || paths.includes(sessionPasswordPath)) ? sessionPassword : '';
   const cachedEnc = cachedPwd ? sessionPasswordEncoding : '';
   batchExtracting = true; syncExtractMode();
   try {

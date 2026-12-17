@@ -17,15 +17,17 @@ jobs:
         with:
           python-version: '3.12'
 
-      # 7z 版本与 build.sh 一致并校验 sha256，防供应链漂移。
-      - name: 下载并校验 7-Zip 26.06 (x64)
+      # 7z 版本与校验和来自 deps.lock.sh（与 build.sh 共用单一来源）。
+      - name: 下载并校验 7-Zip (x64)
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 -o /tmp/7z2606-linux-x64.tar.xz \
-            "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-x64.tar.xz"
-          echo "2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922ea62e  /tmp/7z2606-linux-x64.tar.xz" | sha256sum -c -
+          source ./deps.lock.sh
+          tarfile="7z${SEVENZ_VER//./}-linux-x64.tar.xz"
+          curl -fsSL --retry 3 -o "/tmp/$tarfile" \
+            "https://github.com/ip7z/7zip/releases/download/${SEVENZ_VER}/${tarfile}"
+          echo "${SHA_7Z_X64}  /tmp/$tarfile" | sha256sum -c -
           mkdir -p /tmp/7zmac
-          tar -xJf /tmp/7z2606-linux-x64.tar.xz -C /tmp/7zmac 7zzs
+          tar -xJf "/tmp/$tarfile" -C /tmp/7zmac 7zzs
           chmod +x /tmp/7zmac/7zzs
           # 测试默认找 7zz；CI 统一指向 7zzs。
           echo "YUZIP_7Z=/tmp/7zmac/7zzs" >> "$GITHUB_ENV"
@@ -109,6 +111,12 @@ jobs:
           YUZIP_DEV_NO_ACL: '1'
           YUZIP_FEATURE_TMP: /tmp/yuzip-ci-features
         run: python3 tools/tests-features.py
+
+      # 基线在 Apple Silicon 上采集；跨平台/共享 runner 波动较大，放宽到 10 倍只拦数量级退化。
+      - name: 解压性能基准（对比基线）
+        run: |
+          python3 tools/bench-extract.py --baseline tools/bench-baseline.json \
+            --size-mb 64 --max-regress 9
 
       - name: 定向测试
         env:

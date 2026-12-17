@@ -7,6 +7,33 @@ function toast(msg) {
   toastTimer = setTimeout(() => { el.hidden = true; }, 4200);
 }
 
+// 弹窗回调队列：同一时刻只处理一项，结束后再取下一项
+function createCallbackQueue(deliver) {
+  const items = [];
+  let busy = false;
+  let finish = null;
+  let current = null;
+  function pump() {
+    if (busy || !items.length) return;
+    busy = true;
+    const item = items.shift();
+    current = item;
+    finish = () => {
+      if (!busy) return;
+      busy = false;
+      finish = null;
+      current = null;
+      pump();
+    };
+    deliver(item, finish);
+  }
+  return {
+    push(item) { items.push(item); pump(); },
+    finish() { if (finish) finish(); },
+    get current() { return current; },
+  };
+}
+
 
 const MODAL_IDS = ['alert-modal', 'pwd-modal', 'vault-edit-modal', 'browse-modal', 'size-confirm-modal'];
 let modalTrigger = null;

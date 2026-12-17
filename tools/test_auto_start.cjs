@@ -11,7 +11,7 @@ function setup() {
     URLSearchParams, location: { search: '' },
     $: id => elements[id] ||= { value: '', dataset: {}, classList: { toggle() {} },
       querySelectorAll: () => [], addEventListener() {} },
-    document: { querySelectorAll: () => [] },
+    document: { querySelectorAll: () => [], addEventListener() {}, hidden: false },
     cfg: { settings: { autoStartFromOpen: true } },
     listing: null, listSeq: 0, sessionPassword: '', sessionPasswordPath: '',
     cachedPasswordFor: () => ({ password: '', passwordEncoding: '' }),
@@ -109,9 +109,9 @@ test('勾选目录后取消内层包，只提交剩余文件，重新勾选后�
   `, app);
   await app.$('btn-extract').onclick();
   assert.deepEqual([...app.jobs[0].members], ['dir/sub/a.zip']);
-  assert.equal(vm.runInContext("treeStates.get('dir')", app), 'partial');
+  assert.equal(vm.runInContext("nodeState(treeRoot.children.get('dir'))", app), 'partial');
   vm.runInContext('setNodeChecked(child, true)', app);
-  assert.equal(vm.runInContext("treeStates.get('dir')", app), 'checked');
+  assert.equal(vm.runInContext("nodeState(treeRoot.children.get('dir'))", app), 'checked');
   app.$('sel-all').checked = true;
   app.$('sel-all').onchange();
   vm.runInContext('setNodeChecked(child, false)', app);
@@ -132,7 +132,7 @@ test('全选使用标志位提交全部内容，首次取消时才展开成员�
   `, app);
   assert.equal(app.listing.selectAll, true);
   assert.equal(app.listing.selected.size, 0);
-  assert.equal(vm.runInContext("treeStates.get('a')", app), 'checked');
+  assert.equal(vm.runInContext("nodeState(treeRoot.children.get('a'))", app), 'checked');
   await app.$('btn-extract').onclick();
   assert.equal(app.jobs[0].members, null);
   vm.runInContext(`
@@ -141,7 +141,7 @@ test('全选使用标志位提交全部内容，首次取消时才展开成员�
   `, app);
   assert.equal(app.listing.selectAll, false);
   assert.deepEqual([...app.listing.selected].sort(), ['a/two.txt', 'b.txt']);
-  assert.equal(vm.runInContext("treeStates.get('a')", app), 'partial');
+  assert.equal(vm.runInContext("nodeState(treeRoot.children.get('a'))", app), 'partial');
 });
 
 test('文件管理器选入的单包在输入框留空时仍可验密、自动解压或手动解压', async () => {

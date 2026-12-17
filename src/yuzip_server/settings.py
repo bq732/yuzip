@@ -1,11 +1,22 @@
 # —— 职责：可选功能配置、密码候选与自动尝试、内层包密码跳过信号 ——
+import collections
+import json
+import os
+import re
+import tempfile
+import threading
+import time
+from . import config as _yz_config
+
 # 设置文件放在运行数据目录（fnOS 注入的 TRIM_PKGVAR），卸载时随「删除数据」清除。
 SETTINGS_FILE = os.environ.get("YUZIP_SETTINGS_FILE") or os.path.join(
-    os.environ.get("TRIM_PKGVAR") or APPDEST, "settings.json")
+    os.environ.get("TRIM_PKGVAR") or _yz_config.APPDEST, "settings.json")
 SETTINGS_LOCK = threading.RLock()
 
 # 默认值：主功能开关默认关闭；下级行为选项（缓存、成功后清理、层数/数量）默认开启，仅在上层开关开启后生效。
 _PREF_CHOICES = {
+    "navStyle": ("flat", "glass"),
+    "uiStyle": ("flat", "glass"),
     "defaultFormat": ("7z", "zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "gz", "bz2", "xz"),
     "defaultLevel": ("6", "1", "3", "9"),
     "defaultPolicy": ("rename", "skip", "overwrite"),
@@ -63,7 +74,7 @@ def _coerce_setting(key, value):
 def _settings_path(uid):
     if uid is None:
         return SETTINGS_FILE
-    if not valid_uid(uid):
+    if not _yz_core.valid_uid(uid):
         raise ValueError("无效用户")
     stem, ext = os.path.splitext(SETTINGS_FILE)
     return "%s-%s%s" % (stem, int(uid), ext)
@@ -81,7 +92,7 @@ def get_settings(uid=None):
             data["deleteOriginal"] = False
         return data
     except Exception as exc:
-        log("读取设置失败，使用默认值: %s" % exc)
+        _yz_http_helpers.log("读取设置失败，使用默认值: %s" % exc)
         return data
     if not isinstance(raw, dict):
         return data
@@ -127,8 +138,8 @@ def update_settings(patch, uid=None):
         if not updated.get("autoPassword") or not updated.get("autoPasswordCache"):
             auto_password_cache_clear(uid)
         if not updated["batchPassword"] or not updated["autoPassword"]:
-            with JOBS_LOCK:
-                batches = {j["_batch"] for j in JOBS.values()
+            with _yz_core.JOBS_LOCK:
+                batches = {j["_batch"] for j in _yz_core.JOBS.values()
                            if j.get("_batch") and j["uid"] == str(uid)}
             for batch in batches:
                 with batch.lock:
@@ -162,12 +173,7 @@ def _normalize_password_encoding(encoding):
 
 
 def sevenz_password_arg(password, encoding=""):
-    """7-Zip 命令行 `-p` 的值：用 surrogateescape 作为原始字节的载体。
-
-    Linux/POSIX 下 subprocess 会按 os.fsencode 还原为原始字节，实现非 UTF-8
-    密码字节穿透；默认 UTF-8 时与原文一致。手动输入与自动尝试的当前输入都按
-    用户设定编码，密码库条目统一按 UTF-8。
-    """
+    """用 surrogateescape 保留缓存键和列目录检查所需的密码字节，调用 7-Zip 时走标准输入。"""
     if not password:
         return ""
     try:
@@ -190,9 +196,9 @@ def _password_sources(uid, password, settings):
     sources = []
     if isinstance(password, str) and password:
         sources.append((password, "input"))
-    if settings.get("autoPassword") and valid_uid(uid):
+    if settings.get("autoPassword") and _yz_core.valid_uid(uid):
         try:
-            items = vault_list(uid)
+            items = _yz_vault.vault_list(uid)
             order = settings.get("passwordOrder", "saved")
             if order in ("recent", "frequent", "smart"):
                 now = time.time()
@@ -211,7 +217,7 @@ def _password_sources(uid, password, settings):
                 if isinstance(pwd, str) and pwd and all(pwd != existing for existing, _ in sources):
                     sources.append((pwd, "vault"))
         except Exception as exc:
-            log("读取密码库失败: %s" % exc)
+            _yz_http_helpers.log("读取密码库失败: %s" % exc)
     return sources
 
 
@@ -254,10 +260,10 @@ def auto_password_source_label(source, uid=None, password=None):
     src = str(source or "")
     if src == "cache":
         # 缓存命中的密码若仍在密码库中，按“密码库”提示；否则明确标注来自缓存。
-        if password is not None and uid is not None and valid_uid(uid):
+        if password is not None and uid is not None and _yz_core.valid_uid(uid):
             try:
                 if any(isinstance(it, dict) and it.get("password") == password
-                       for it in vault_list(uid)):
+                       for it in _yz_vault.vault_list(uid)):
                     return "密码库"
             except Exception:
                 pass
@@ -411,7 +417,7 @@ def _retry_passwords(uid, path, params, settings, extra=None, job=None):
     if extra:
         candidates.append(extra)
     if auto_on:
-        candidates.extend(_batch_candidates(job, uid, settings))
+        candidates.extend(_yz_batch._batch_candidates(job, uid, settings))
         candidates.extend(password_candidates(uid, password, encoding, settings))
     out = []
     for cand in candidates:
@@ -434,7 +440,7 @@ def _candidate_params(params, cand):
 
 def _encrypted_7z_member(listing):
     """优先测试第一个有数据的加密成员，避免固实包为后续文件解码整个块。"""
-    if (listing.get("format") or format_from_suffix(listing["path"])) != "7z":
+    if (listing.get("format") or _yz_format.format_from_suffix(listing["path"])) != "7z":
         return None
     return next((e["Path"] for e in listing["entries"]
                  if not e.get("Folder") and e.get("Encrypted") == "+"
@@ -443,42 +449,45 @@ def _encrypted_7z_member(listing):
 
 def _list_with_verified_password(job, params):
     """7z 的文件名可见不代表密码正确。用 t 测试加密成员，不向目标目录写文件。"""
-    listing = do_list(job, params)
-    if is_zip(listing["path"]):
+    listing = _yz_extract.do_list(job, params)
+    if _yz_format.is_zip(listing["path"]):
         # ZIP 列目录不校验密码：有加密成员时必须实测密码，避免预检把错密码/缺密码包判为正常。
         password = params.get("password") or ""
         try:
-            with zip_open(listing["path"]) as zf:
+            with _yz_splitstream.zip_open(listing["path"]) as zf:
                 encrypted_zip = any((zi.flag_bits & 1) and not zi.is_dir() for zi in zf.infolist())
         except Exception:
             encrypted_zip = False
         if encrypted_zip:
             if not password:
-                raise PasswordRequired("该压缩包已加密，需要密码才能继续")
+                raise _yz_http_helpers.PasswordRequired("该压缩包已加密，需要密码才能继续")
             verdict = candidate_password_ok(
                 job, listing["path"],
                 {"password": password, "encoding": params.get("passwordEncoding") or "utf-8"},
                 params.get("uid"))
             if verdict is False:
-                raise PasswordRequired("密码错误，请检查密码后重试")
+                raise _yz_http_helpers.PasswordRequired("密码错误，请检查密码后重试")
     member = _encrypted_7z_member(listing)
     if not member:
         return listing
     password = params.get("password") or ""
     if not password:
-        raise PasswordRequired("该压缩包的文件内容已加密，请输入密码")
+        raise _yz_http_helpers.PasswordRequired("该压缩包的文件内容已加密，请输入密码")
     path = listing["path"]
-    pwd_arg = sevenz_password_arg(password, params.get("passwordEncoding") or "")
-    zpath, forced_type = sfx_archive_path(path, job)
+    pwd_stdin = sevenz_password_stdin(password, params.get("passwordEncoding") or "")
+    if pwd_stdin is None:
+        raise ValueError("密码不能包含换行")
+    zpath, forced_type = _yz_splitstream.sfx_archive_path(path, job)
     if listing.get("fromSuffix"):
         forced_type = "7z"
-    args = ["t", "-spd", "-p" + pwd_arg]
+    args = ["t", "-spd"]
     if forced_type:
         args.append("-t" + forced_type)
-    rc, out = run7z(args + ["--", zpath, member], job=job, capture_log=False)
-    if rc and _inspect_7z_errors(out)["has_pw_hint"]:
-        raise PasswordRequired("密码错误或加密文件已损坏，请检查密码后重试")
-    if rc or re.search(r"^No files to process\s*$", out, re.I | re.M) or _reported_files(out) == 0:
+    rc, out = _yz_runner.run7z(args + ["--", zpath, member], job=job, capture_log=False,
+                                stdin_data=pwd_stdin)
+    if rc and _yz_extract._inspect_7z_errors(out)["has_pw_hint"]:
+        raise _yz_http_helpers.PasswordRequired("密码错误或加密文件已损坏，请检查密码后重试")
+    if rc or re.search(r"^No files to process\s*$", out, re.I | re.M) or _yz_extract._reported_files(out) == 0:
         raise RuntimeError("无法校验加密成员，请检查压缩包和分卷是否完整")
     return listing
 
@@ -486,14 +495,14 @@ def _list_with_verified_password(job, params):
 def candidate_password_ok(job, path, cand, uid=None, settings=None):
     """返回 True/False/None，无法预判的格式由实际解压确认。"""
     text, enc = cand["password"], cand.get("encoding") or "utf-8"
-    if is_zip(path):
-        verdict = verify_aes_zip_password(job, path, text, enc)
+    if _yz_format.is_zip(path):
+        verdict = _yz_extract.verify_aes_zip_password(job, path, text, enc)
         if verdict is True:
             return True
         if verdict is False:
             return False
         try:
-            with zip_open(path) as zf:
+            with _yz_splitstream.zip_open(path) as zf:
                 infos = [zi for zi in zf.infolist() if (zi.flag_bits & 1) and not zi.is_dir()]
                 if not infos:
                     return True
@@ -511,7 +520,7 @@ def candidate_password_ok(job, path, cand, uid=None, settings=None):
             return None
         except Exception:
             return None
-    if detect_with_fallback(path)[0] != "7z":
+    if _yz_format.detect_with_fallback(path)[0] != "7z":
         return None
     # 列表阶段已经对相同文件验证过时，直接进入正式解压，避免重复读取大成员。
     cached = auto_password_cache_get(uid, path, settings=settings, job=job)
@@ -521,7 +530,7 @@ def candidate_password_ok(job, path, cand, uid=None, settings=None):
             return True
     try:
         _list_with_verified_password(job, _candidate_params({"path": path, "uid": uid}, cand))
-    except PasswordRequired:
+    except _yz_http_helpers.PasswordRequired:
         return False
     return True
 
@@ -536,26 +545,26 @@ def auto_list_with_password(job, params):
     settings = get_settings(params.get("uid"))
     try:
         result = _list_with_verified_password(job, params)
-    except PasswordRequired as first_exc:
+    except _yz_http_helpers.PasswordRequired as first_exc:
         if not auto_password_enabled(settings):
             raise
         try:
-            path = safe_path(params.get("path"), must_exist=True)
+            path = _yz_pathutil.safe_path(params.get("path"), must_exist=True)
         except Exception:
             raise first_exc from None
         uid = params.get("uid")
         for cand in _retry_passwords(uid, path, params, settings, job=job):
             if job is not None and job.get("cancelled"):
                 raise RuntimeError("任务已取消")
-            if is_zip(path) and candidate_password_ok(job, path, cand, uid, settings=settings) is False:
+            if _yz_format.is_zip(path) and candidate_password_ok(job, path, cand, uid, settings=settings) is False:
                 continue
             trial = _candidate_params(params, cand)
             try:
                 result = _list_with_verified_password(job, trial)
-            except PasswordRequired:
+            except _yz_http_helpers.PasswordRequired:
                 continue
             auto_password_cache_put(uid, path, cand, settings=settings, job=job)
-            _record_vault_hit(uid, cand, settings)
+            _yz_vault._record_vault_hit(uid, cand, settings)
             label = auto_password_source_label(cand["source"], uid=uid,
                                                password=cand.get("password"))
             result = dict(result)
@@ -565,7 +574,7 @@ def auto_list_with_password(job, params):
             }
             if job is not None:
                 try:
-                    _job_log(job, "已自动匹配密码（来源：%s）" % label)
+                    _yz_core._job_log(job, "已自动匹配密码（来源：%s）" % label)
                 except Exception:
                     pass
             return result, label
@@ -578,7 +587,7 @@ def auto_list_with_password(job, params):
                 "encoding": _normalize_password_encoding(params.get("passwordEncoding")),
                 "source": "input"}
         ok = True
-        if path and is_zip(path):
+        if path and _yz_format.is_zip(path):
             try:
                 ok = candidate_password_ok(job, path, cand, uid, settings=settings) is not False
             except Exception:
@@ -587,3 +596,16 @@ def auto_list_with_password(job, params):
             remember_verified_password(uid, path, pwd, params.get("passwordEncoding"),
                                        settings=settings, job=job)
     return result, ""
+
+
+def sevenz_password_stdin(password, encoding=""):
+    """把密码转成通过 stdin 回答 7-Zip 提示的字节（含换行）；含换行/回车无法走 stdin 时返回 None。"""
+    if not password:
+        return b""
+    try:
+        raw = password_bytes(password, encoding)
+    except (UnicodeEncodeError, LookupError):
+        raw = password.encode("utf-8", "surrogateescape")
+    if b"\n" in raw or b"\r" in raw:
+        return None
+    return raw + b"\n"

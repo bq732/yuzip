@@ -1,4 +1,9 @@
 # —— 职责：解压后的可选处理：嵌套递归解压、清理中间包、成功后删除原包 ——
+import hashlib
+import os
+import re
+import uuid
+
 # 默认只检查常规归档。额外按内容识别的隐写载体可单独选择保留。
 NESTED_ARCHIVE_EXTS = frozenset((
     "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz",
@@ -46,7 +51,7 @@ def _nested_archive_candidates(new_files, settings, job, *, stats=None, depth=1,
     scan_hidden = settings.get("detectHiddenArchives", False)
     out = []
     if scan_hidden and new_files:
-        _job_update(job, stage="正在检查内层压缩包和隐写包")
+        _yz_core._job_update(job, stage="正在检查内层压缩包和隐写包")
     for path in new_files or []:
         if job.get("cancelled"):
             raise RuntimeError("任务已取消")
@@ -54,7 +59,7 @@ def _nested_archive_candidates(new_files, settings, job, *, stats=None, depth=1,
             continue
         try:
             # 即使文件被替换成无法识别的内容，也必须在探测前发现变更，阻止删除外层包。
-            if isinstance(new_files, dict) and not _still_owned(path, new_files):
+            if isinstance(new_files, dict) and not _yz_commit._still_owned(path, new_files):
                 raise OSError("文件已改变")
             if os.path.islink(path) or not os.path.isfile(path):
                 raise OSError("文件已移走")
@@ -72,7 +77,7 @@ def _nested_archive_candidates(new_files, settings, job, *, stats=None, depth=1,
             if ext == "001" and not os.path.exists(path[:-4] + ".002"):
                 continue
             # EXE 只接受按内容确认的自解压归档，不执行程序，也不按后缀兜底。
-            fmt = detect_format(path)
+            fmt = _yz_format.detect_format(path)
             if not fmt or (ext == "exe" and fmt not in ("7z", "zip", "rar", "rar5")):
                 continue
             if hidden and fmt == "iso":
@@ -111,12 +116,12 @@ def _cleanup_nested_archive(arc, allowed_new_files):
             if p != arc and re.match(
                     r"^" + re.escape(base) + r"\.part\d+\.rar$", p, re.I):
                 targets.append(p)
-    if not all(_still_owned(p, allowed) for p in targets):
+    if not all(_yz_commit._still_owned(p, allowed) for p in targets):
         return 0
     # 入口卷最后删。删除不是原子操作，部分失败时如实报告。
     for p in reversed(targets):
         try:
-            if not _still_owned(p, allowed) or not os.path.isfile(p):
+            if not _yz_commit._still_owned(p, allowed) or not os.path.isfile(p):
                 return False
             os.unlink(p)
         except OSError:
@@ -126,7 +131,7 @@ def _cleanup_nested_archive(arc, allowed_new_files):
 
 def _nested_params(path, parent_params):
     """内层包参数：默认继承外层覆盖/重命名/密码/编码/线程，按内层格式只保留有效的参数。"""
-    fmt = detect_with_fallback(path)[0] or ""
+    fmt = _yz_format.detect_with_fallback(path)[0] or ""
     # 覆盖与自动重命名由前端保证互斥，这里原样继承外层值。
     overwrite = bool(parent_params.get("overwrite"))
     auto_rename = bool(parent_params.get("autoRename"))
@@ -154,7 +159,7 @@ def _nested_protected(files):
     for path in files:
         low = path.lower()
         if low.endswith((".exe", ".dll", ".so", ".dylib")):
-            if low.endswith(".exe") and detect_format(path) in ("7z", "zip", "rar", "rar5"):
+            if low.endswith(".exe") and _yz_format.detect_format(path) in ("7z", "zip", "rar", "rar5"):
                 continue
             markers.add(os.path.dirname(path))
         if low.endswith(".app/contents/info.plist"):
@@ -176,7 +181,7 @@ def _under_protection(path, protected):
 def _nested_cycle(job, path, ancestors):
     """仅与同体积的祖先比较，不会跳过两个相同的兄弟包。"""
     def digest(name):
-        recheck_path(name)
+        _yz_pathutil.recheck_path(name)
         value = hashlib.sha256()
         with open(name, "rb") as fh:
             for block in iter(lambda: fh.read(1024 * 1024), b""):
@@ -209,7 +214,7 @@ def _nested_detail(job, stats, path, depth, state, reason="", retry=False):
         details.pop(old)
     label = os.path.relpath(path, stats["root"])
     item = {"path": label, "depth": depth, "state": state, "reason": reason}
-    if retry and not _volume_key(path):
+    if retry and not _yz_batch._volume_key(path):
         try:
             if not os.path.islink(path) and os.path.isfile(path):
                 identity = _original_identity(path)
@@ -226,8 +231,8 @@ def retry_nested(jid, token, uid):
     """独立重试保留的内层包，不复用旧任务密码或删原包设置。"""
     if not isinstance(jid, str) or not isinstance(token, str):
         raise ValueError("无效重试请求")
-    with JOBS_LOCK:
-        parent = JOBS.get(jid)
+    with _yz_core.JOBS_LOCK:
+        parent = _yz_core.JOBS.get(jid)
         if not parent or parent["uid"] != str(uid) or not parent.get("done"):
             raise ValueError("找不到可重试的任务")
         identity = parent.get("_nested_retry", {}).get(token)
@@ -235,7 +240,7 @@ def retry_nested(jid, token, uid):
             raise ValueError("重试项已过期或已提交")
     path = identity[0]
     _validate_retry_file(identity, uid)
-    with JOBS_LOCK:
+    with _yz_core.JOBS_LOCK:
         if not parent["_nested_retry"].pop(token, None):
             raise ValueError("该项已经提交")
         # 替换结果快照，避免刷新任务页后显示已使用的按钮。
@@ -244,25 +249,25 @@ def retry_nested(jid, token, uid):
             dict(item, token=None) if item.get("token") == token else item
             for item in result["nestedDetails"]])
     params = {"path": path, "uid": int(uid), "autoRename": True}
-    new_id = new_job("extract", "重试 " + os.path.basename(path), uid, params)
-    with JOBS_LOCK:
-        JOBS[new_id]["_retry_nested"] = True
-        JOBS[new_id]["_retry_identity"] = identity
-    submit_job(new_id, do_extract, params)
+    new_id = _yz_jobs.new_job("extract", "重试 " + os.path.basename(path), uid, params)
+    with _yz_core.JOBS_LOCK:
+        _yz_core.JOBS[new_id]["_retry_nested"] = True
+        _yz_core.JOBS[new_id]["_retry_identity"] = identity
+    _yz_jobs.submit_job(new_id, _yz_extract.do_extract, params)
     return new_id
 
 
 def _validate_retry_file(identity, uid):
     path = identity[0]
     if (os.path.islink(path) or _original_identity(path) != identity or
-            acl_denied(path, uid, "read") or acl_denied(os.path.dirname(path), uid, "write")):
+            _yz_acl.acl_denied(path, uid, "read") or _yz_acl.acl_denied(os.path.dirname(path), uid, "write")):
         raise ValueError("文件已改变或权限不足，无法重试")
 
 
 def _run_nested_level(job, parent_params, archives, depth, settings, stats, parent_new_files, protected=None):
     """逐层解压内层归档；返回该层子树是否全部成功（用于决定是否清理中间包）。"""
     max_depth = int(settings.get("recursiveDepth") or 3)
-    limit = settings.get("recursiveLimit", FEATURE_DEFAULTS["recursiveLimit"])
+    limit = settings.get("recursiveLimit", _yz_settings.FEATURE_DEFAULTS["recursiveLimit"])
     all_ok = True
     if protected is None:
         protected = _nested_protected(parent_new_files) if settings.get("protectResources") else set()
@@ -282,7 +287,7 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
             continue
         if stats["attempted"] >= limit:
             if not stats.get("capped"):
-                _job_log(job, "已达单任务内层压缩包数量上限 %d，保留剩余压缩包" % limit)
+                _yz_core._job_log(job, "已达单任务内层压缩包数量上限 %d，保留剩余压缩包" % limit)
                 stats["capped"] = True
             stats["skipped"].append((arc, "超过单任务内层压缩包数量上限 %d" % limit))
             _nested_detail(job, stats, arc, depth, "limit", "达到内层包数量上限")
@@ -290,29 +295,29 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
             continue
         # 各层共享额度。解压失败或跳过密码也计一次，同一包重试密码不重复计数。
         stats["attempted"] += 1
-        _job_update(job, stage="正在解压内层包（第 %d 层）：%s" % (depth, rel), progress=0)
-        _job_log(job, "发现内层压缩包（第 %d 层）：%s" % (depth, rel))
+        _yz_core._job_update(job, stage="正在解压内层包（第 %d 层）：%s" % (depth, rel), progress=0)
+        _yz_core._job_log(job, "发现内层压缩包（第 %d 层）：%s" % (depth, rel))
         saved = _save_nested_transients(job)
         sub_result = eff_params = sub_new = None
         ok = cycle = False
         try:
             try:
-                if not _still_owned(arc, parent_new_files):
+                if not _yz_commit._still_owned(arc, parent_new_files):
                     raise RuntimeError("文件已改变，保留并跳过")
                 cycle = _nested_cycle(job, arc, stats["ancestors"])
                 if cycle:
                     raise RuntimeError("检测到与祖先相同的压缩包，已停止递归")
                 sub_params = _nested_params(arc, parent_params)
-                sub_result, eff_params, sub_new = _extract_with_auto_password(job, sub_params, settings, nested=True)
+                sub_result, eff_params, sub_new = _yz_extract._extract_with_auto_password(job, sub_params, settings, nested=True)
                 ok = True
-            except NestedPasswordSkipped:
+            except _yz_settings.NestedPasswordSkipped:
                 stats["skipped"].append((arc, "未输入密码，已跳过"))
                 all_ok = False
-                _job_log(job, "跳过需要密码的内层包，保留原样：%s" % rel)
-            except PasswordRequired:
+                _yz_core._job_log(job, "跳过需要密码的内层包，保留原样：%s" % rel)
+            except _yz_http_helpers.PasswordRequired:
                 stats["failed"].append((arc, "需要密码（自动尝试未匹配）"))
                 all_ok = False
-            except SizeConfirmRequired:
+            except _yz_extract.SizeConfirmRequired:
                 stats["skipped"].append((arc, "超过解压体积上限"))
                 all_ok = False
             except RuntimeError as exc:
@@ -329,8 +334,8 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
             failed = bool(stats["failed"] and stats["failed"][-1][0] == arc)
             reason = stats["failed" if failed else "skipped"][-1][1]
             _nested_detail(job, stats, arc, depth, "failed" if failed else "skipped",
-                           reason, retry=not cycle and _still_owned(arc, parent_new_files))
-            _job_log(job, "内层压缩包未解开，保持原样：%s" % rel)
+                           reason, retry=not cycle and _yz_commit._still_owned(arc, parent_new_files))
+            _yz_core._job_log(job, "内层压缩包未解开，保持原样：%s" % rel)
             continue
         if sub_result.get("partial") or sub_result.get("skipped") or not sub_result.get("files"):
             stats["skipped"].append((arc, "未完整解压，保留内层压缩包"))
@@ -345,7 +350,7 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
             stats["files"] += int(sub_result.get("files") or 0)
         except (TypeError, ValueError):
             pass
-        _job_log(job, "内层包已解压：%s（%s 个文件）" % (rel, sub_result.get("files")))
+        _yz_core._job_log(job, "内层包已解压：%s（%s 个文件）" % (rel, sub_result.get("files")))
         skipped_before = len(stats["skipped"])
         next_candidates = _nested_archive_candidates(sub_new, settings, job, stats=stats, depth=depth+1)
         child_ok = len(stats["skipped"]) == skipped_before
@@ -354,7 +359,7 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
                 stats["depth_limited"].extend(next_candidates)
                 for child in next_candidates:
                     _nested_detail(job, stats, child, depth + 1, "limit", "达到层数上限")
-                _job_log(job, "已达最大嵌套层数 %d，保留 %d 个更内层压缩包" % (
+                _yz_core._job_log(job, "已达最大嵌套层数 %d，保留 %d 个更内层压缩包" % (
                     max_depth, len(next_candidates)))
                 child_ok = False
             else:
@@ -369,7 +374,7 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
         keep_carrier = hidden and settings.get("keepHiddenCarriers")
         outcome = "已解压，保留载体" if keep_carrier else "已解压，保留中间包"
         if child_ok and settings.get("cleanupNested") and not keep_carrier:
-            removed = (not acl_denied(os.path.dirname(arc), parent_params.get("uid"), "write")
+            removed = (not _yz_acl.acl_denied(os.path.dirname(arc), parent_params.get("uid"), "write")
                        and _cleanup_nested_archive(arc, parent_new_files))
             if not removed:
                 child_ok = False
@@ -377,18 +382,18 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
             if removed:
                 outcome = "已解压并清理"
                 stats["cleaned"].append(arc)
-                _job_log(job, "已清理中间压缩包：%s" % rel)
+                _yz_core._job_log(job, "已清理中间压缩包：%s" % rel)
         if not child_ok:
             outcome = "下层处理或清理未全部完成，请检查保留的文件"
             all_ok = False
         _nested_detail(job, stats, arc, depth, "done" if child_ok else "partial", outcome)
-        _job_update(job, progress=100)
+        _yz_core._job_update(job, progress=100)
     return all_ok
 
 
 def _original_identity(path):
     """长时间解压期间原路径可能被替换。只允许清理启动时的同一个文件。"""
-    real = safe_path(path, must_exist=True)
+    real = _yz_pathutil.safe_path(path, must_exist=True)
     st = os.stat(real)
     return (real, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
@@ -403,11 +408,11 @@ def _apply_post_extract_options(job, params, result, new_files, settings, origin
     held = set()
     if settings.get("recursiveExtract"):
         protected = _nested_protected(new_files or ()) if settings.get("protectResources") else set()
-        held = _collect_batch_volumes(job, new_files or (), settings, protected, stats)
+        held = _yz_batch._collect_batch_volumes(job, new_files or (), settings, protected, stats)
         candidates = _nested_archive_candidates(new_files, settings, job, stats=stats, held=held)
         if candidates:
             max_depth = int(settings.get("recursiveDepth") or 3)
-            _job_log(job, "发现 %d 个内层压缩包，开始递归解压（最多 %d 层）" % (
+            _yz_core._job_log(job, "发现 %d 个内层压缩包，开始递归解压（最多 %d 层）" % (
                 len(candidates), max_depth))
             try:
                 _run_nested_level(job, params, candidates, 1, settings, stats,
@@ -464,7 +469,7 @@ def _apply_post_extract_options(job, params, result, new_files, settings, origin
             identity = _original_identity(orig)
             orig_real = identity[0]
             if (identity != original or os.path.islink(orig)
-                    or acl_denied(os.path.dirname(orig_real), params.get("uid"), "write")):
+                    or _yz_acl.acl_denied(os.path.dirname(orig_real), params.get("uid"), "write")):
                 complete = False
         except Exception:
             orig_real = ""
@@ -474,7 +479,7 @@ def _apply_post_extract_options(job, params, result, new_files, settings, origin
                 os.unlink(orig_real)
                 result["originalDeleted"] = True
                 notes.append("已删除原始压缩包")
-                _job_log(job, "全部解压成功，已删除原始压缩包：%s" % os.path.basename(orig_real))
+                _yz_core._job_log(job, "全部解压成功，已删除原始压缩包：%s" % os.path.basename(orig_real))
             except OSError as exc:
                 result["originalDeleted"] = False
                 result["originalDeleteError"] = str(exc)

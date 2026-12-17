@@ -1,5 +1,9 @@
 # —— 职责：HTTP/JSON 辅助：日志、JSON 序列化与响应、错误响应、请求体读取 ——
 
+import json
+import time
+
+
 def log(msg):
     # 命令可能带原始字节，先转成可编码文本再记录。
     try:
@@ -11,7 +15,7 @@ def log(msg):
 def json_safe(obj):
     """递归把字符串中的原始字节转成专用区文本，保证响应能编码成 JSON。"""
     if isinstance(obj, str):
-        return pua_escape(obj)
+        return _yz_codec.pua_escape(obj)
     if isinstance(obj, dict):
         # 大列表里绝大多数值是不可变标量，直接复用省掉一整轮递归调用。
         return {json_safe(k): (json_safe(v) if isinstance(v, (str, dict, list, tuple)) else v)
@@ -47,7 +51,7 @@ def read_json(handler):
         length = int(handler.headers.get("Content-Length", "0"))
     except ValueError:
         raise ValueError("invalid Content-Length")
-    if length <= 0 or length > MAX_BODY:
+    if length <= 0 or length > _yz_core.MAX_BODY:
         raise ValueError("request body too large")
     raw = handler.rfile.read(length)
     data = json.loads(raw.decode("utf-8"))

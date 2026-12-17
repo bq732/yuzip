@@ -63,7 +63,48 @@ function packSummary() {
 }
 $('panel-create').addEventListener('input',packSummary);
 $('panel-create').addEventListener('change',packSummary);
+// 两项风格独立保存。连选时立即预览，过期的响应不能回滚后一次选择。
+function loadAppearance() {
+  const state = $('appearance-state');
+  let pending = 0;
+  const failed = new Set();
+  for (const key of ['navStyle', 'uiStyle']) {
+    const control = $('pref-' + key);
+    const apply = value => {
+      control.value = value === 'glass' ? 'glass' : 'flat';
+      document.documentElement.dataset[key] = control.value;
+    };
+    apply(currentSettings()[key]);
+    control.disabled = false;
+    let version = 0;
+    control.onchange = () => {
+      const change = ++version;
+      const value = control.value;
+      apply(value);
+      pending++;
+      state.textContent = '正在保存…';
+      settingsSaveChain = settingsSaveChain.then(async () => {
+        try {
+          const result = await api('/api/settings', 'POST', {[key]: value});
+          if (result.settings?.[key] !== value) throw new Error('服务器未保存外观设置');
+          cfg.settings = result.settings;
+          failed.delete(key);
+        } catch (e) {
+          if (change === version) {
+            failed.add(key);
+            apply(currentSettings()[key]);
+            toast('外观保存失败，已恢复原设置。' + e.message);
+          }
+        } finally {
+          if (!--pending) state.textContent = failed.size ? '保存失败，请重新选择' : '已保存';
+          updateFoldSummaries();
+        }
+      });
+    };
+  }
+}
 function loadDefaults() {
+  loadAppearance();
   const s = currentSettings();
   for (const [key, field] of [['defaultFormat','archive-fmt'],['defaultLevel','level'],['defaultPolicy','policy'],['defaultThreads','ex-threads']]) {
     const original = $(field);
@@ -98,7 +139,10 @@ function updateFoldSummaries() {
   for (const card of settingCards) {
     if (!card.classList.contains('folded')) continue;
     const summary = card.querySelector('.fold-summary');
-    if (card.classList.contains('defaults')) {
+    if (card.classList.contains('appearance')) {
+      const style = key => $('pref-' + key).selectedOptions[0].textContent;
+      summary.textContent = '导航栏 ' + style('navStyle') + ' · 界面 ' + style('uiStyle');
+    } else if (card.classList.contains('defaults')) {
       summary.textContent = [...card.querySelectorAll('select')].map(el => {
         const text = el.selectedOptions[0]?.textContent || '';
         if (el.id === 'pref-defaultThreads') return '线程 ' + text;
