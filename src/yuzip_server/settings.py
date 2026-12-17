@@ -26,20 +26,20 @@ FEATURE_DEFAULTS = {
     **{key: values[0] for key, values in _PREF_CHOICES.items()},
     "autoPassword": False,       # 自动尝试密码：当前输入按设定编码 + 密码库（UTF-8）
     "autoPasswordCache": True,   # 缓存已匹配密码（仅内存，按压缩包；仅 autoPassword 开启时生效）
-    "autoPasswordCacheTtl": 60,  # 缓存有效期（分钟，1-1440）
-    "batchPassword": False,      # 同批次复用已验证的密码
-    "passwordOrder": "saved",
+    "autoPasswordCacheTtl": 1440,  # 记住已试出密码的时长（分钟，1-1440）
+    "batchPassword": True,       # 同批任务共用试出的密码
+    "passwordOrder": "smart",    # 密码库尝试顺序：默认智能排序
     "foldedSettings": 24,  # 默认折叠压缩解压偏好与外观
     "nestedBudgetMiB": 0,       # 0 表示只保留原有的单包限制
-    "protectResources": False,
-    "pairVolumes": False,
+    "protectResources": True,
+    "pairVolumes": True,
     "autoStartFromOpen": False,  # 从文件管理器打开后自动开始解压
     "recursiveExtract": False,   # 自动解压内层压缩包
-    "detectHiddenArchives": False,  # 递归时按内容识别伪装或无后缀的内层压缩包
+    "detectHiddenArchives": True,   # 递归时按内容识别伪装或无后缀的内层压缩包
     "recursiveDepth": 3,         # 最大嵌套层数（1-8）
     "recursiveLimit": 200,       # 单任务各层合计最多尝试的内层压缩包数
     "cleanupNested": True,       # 内层包及其子层都成功后清理中间包（仅 recursiveExtract 开启时生效）
-    "keepHiddenCarriers": False,  # 清理中间包时保留隐写载体
+    "keepHiddenCarriers": True,   # 清理中间包时保留隐写载体（原始图片/视频）
     "deleteOriginal": False,     # 顶层与全部内层都成功后删除原始压缩包
 }
 _BOOL_KEYS = ("batchPassword", "protectResources", "pairVolumes", "autoPassword", "autoPasswordCache", "autoStartFromOpen",
@@ -200,7 +200,7 @@ def _password_sources(uid, password, settings):
     if settings.get("autoPassword") and _yz_core.valid_uid(uid):
         try:
             items = _yz_vault.vault_list(uid)
-            order = settings.get("passwordOrder", "saved")
+            order = settings.get("passwordOrder", "smart")
             if order in ("recent", "frequent", "smart"):
                 now = time.time()
                 def rank(item):
@@ -225,7 +225,7 @@ def _password_sources(uid, password, settings):
 def password_candidates(uid, password="", password_encoding="", settings=None):
     """生成自动尝试的候选密码（输入密码按设定编码，密码库条目统一 UTF-8；按真实字节去重）。
 
-    顺序：当前输入密码 → 密码库条目（按保存顺序）；最多 MAX_PASSWORD_CANDIDATES 个。
+    顺序：当前输入密码 → 密码库条目（按尝试顺序设置，默认智能排序）；最多 MAX_PASSWORD_CANDIDATES 个。
     关闭「自动尝试密码」或没有任何来源时返回空列表（此时仅尝试用户本次输入的密码）。
     密码库条目很多时逐个试解压会变慢，由前端提示用户精简密码库。
     """
@@ -292,9 +292,9 @@ def _auto_pwd_cache_enabled(settings):
 
 def _auto_pwd_cache_ttl_seconds(settings):
     try:
-        minutes = int(settings.get("autoPasswordCacheTtl", 60))
+        minutes = int(settings.get("autoPasswordCacheTtl", 1440))
     except (TypeError, ValueError):
-        minutes = 60
+        minutes = 1440
     return max(1, min(1440, minutes)) * 60.0
 
 
