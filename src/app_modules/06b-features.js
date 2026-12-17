@@ -18,7 +18,7 @@ function consumeAutoStartAfterList(path, result) {
 
 const SETTING_DEFAULTS = {
   autoPassword: false,
-  passwordOrder: 'saved',
+  passwordOrder: 'smart',
   batchPassword: false,
   nestedBudgetMiB: 0,
   protectResources: false,
@@ -48,7 +48,7 @@ function syncFeatureOptionState() {
   for (const id of ['set-hidden-archives', 'set-recursive-depth', 'set-recursive-limit', 'set-nested-budget',
     'set-protect-resources', 'set-pair-volumes', 'set-cleanup-nested']) {
     const el = $(id);
-    if (el) setMuted(el, !recursive, recursive ? '' : '开启「自动递归解压内层压缩包」后可调');
+    if (el) setMuted(el, !recursive, recursive ? '' : '开启「自动解压内层压缩包」后可调');
   }
   const archEl = $('set-hidden-archives');
   const showCarriers = recursive && !!(archEl && archEl.checked);
@@ -58,7 +58,7 @@ function syncFeatureOptionState() {
   const cleanup = !!(cleanEl && cleanEl.checked);
   const keepMuted = !showCarriers || !cleanup;
   setMuted($('set-keep-carriers'), keepMuted, keepMuted
-    ? (showCarriers ? '开启「成功后清理中间压缩包」后可调' : '开启递归解压并识别隐写包后可调') : '');
+    ? (showCarriers ? '开启「解压成功后删除中间压缩包」后可调' : '开启「自动解压内层压缩包」和「识别并解压隐藏压缩包」后可调') : '');
 }
 function renderSettingsForm() {
   const s = currentSettings();
@@ -185,7 +185,7 @@ async function resumeBackgroundJobs() {
   } catch (e) { /* 连接不上时由任务页现有提示处理 */ }
 }
 
-// 设置项改动即自动保存，无需手动点保存；新任务开始时读取最新设置。
+// 设置项改动即自动保存，无需手动点保存；新任务提交时固定快照，不影响已提交任务。
 for (const el of document.querySelectorAll('#panel-settings .settings-list input, #panel-settings .settings-list select')) {
   el.addEventListener('change', onSettingsChanged);
   if (el.type === 'number') {

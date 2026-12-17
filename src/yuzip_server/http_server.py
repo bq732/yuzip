@@ -154,7 +154,11 @@ def _resubmit_job(job, params, uid, **overrides):
     if job.get("_volume_set"):
         with _yz_core.JOBS_LOCK:
             _yz_core.JOBS[new_id]["_volume_set"] = job["_volume_set"]
+            _yz_core.JOBS[new_id]["_volume_cleanup"] = job.get("_volume_cleanup", False)
         route_fn = _yz_batch.do_volume_set
+    if isinstance(job.get("_settings_snapshot"), dict):
+        with _yz_core.JOBS_LOCK:
+            _yz_core.JOBS[new_id]["_settings_snapshot"] = dict(job["_settings_snapshot"])
     _yz_jobs.submit_job(new_id, route_fn, submit_params)
     return new_id
 
@@ -306,6 +310,8 @@ def _post_batch_extract(handler, data, uid):
         _yz_http_helpers.error(handler, 400, "批次路径不能为空")
         return
     ids, requests = [], []
+    # 批次提交时统一读取并固定设置快照；子任务与配对任务都只使用该快照。
+    base_settings = _yz_settings.get_settings(uid)
     for path_item in paths:
         params = dict(data)
         params.pop("paths", None)
@@ -318,17 +324,20 @@ def _post_batch_extract(handler, data, uid):
         jid = _yz_jobs.new_job("extract", file_title, uid, params)
         ids.append(jid)
         requests.append(params)
-    prefs = _yz_settings.get_settings(uid)
+    prefs = dict(base_settings)
     opts = data.get("options")
     if isinstance(opts, dict):
-        for key in ("recursiveExtract", "pairVolumes"):
+        for key in ("recursiveExtract", "pairVolumes", "cleanupNested"):
             if type(opts.get(key)) is bool:
                 prefs[key] = opts[key]
     batch = _yz_batch.ExtractionBatch(uid, ids, prefs)
+    batch.settings_snapshot = dict(base_settings)
+    batch.options = dict(opts) if isinstance(opts, dict) else {}
     with _yz_core.JOBS_LOCK:
         for jid in ids:
             _yz_core.JOBS[jid]["_batch"] = batch
             _yz_core.JOBS[jid]["batchId"] = ids[0]
+            _yz_core.JOBS[jid]["_settings_snapshot"] = dict(base_settings)
     for jid, params in zip(ids, requests):
         _yz_jobs.submit_job(jid, _yz_extract.do_extract, params)
     _yz_http_helpers.json_response(handler, 202, {"ok": True, "ids": ids, "count": len(ids)})
@@ -875,6 +884,9 @@ class Handler(BaseHTTPRequestHandler):
             _yz_http_helpers.error(self, 404, "未知接口")
             return
         jid = _yz_jobs.new_job(path.rsplit("/", 1)[-1], data.get("title") or "", uid, data)
+        if path == "/api/extract":
+            with _yz_core.JOBS_LOCK:
+                _yz_core.JOBS[jid]["_settings_snapshot"] = _yz_settings.get_settings(uid)
         _yz_jobs.submit_job(jid, fn, data)
         _yz_http_helpers.json_response(self, 202, {"ok": True, "id": jid})
 

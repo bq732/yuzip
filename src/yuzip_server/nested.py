@@ -258,6 +258,7 @@ def retry_nested(jid, token, uid):
     with _yz_core.JOBS_LOCK:
         _yz_core.JOBS[new_id]["_retry_nested"] = True
         _yz_core.JOBS[new_id]["_retry_identity"] = identity
+        _yz_core.JOBS[new_id]["_settings_snapshot"] = _yz_settings.get_settings(uid)
     _yz_jobs.submit_job(new_id, _yz_extract.do_extract, params)
     return new_id
 
@@ -429,7 +430,9 @@ def _apply_post_extract_options(job, params, result, new_files, settings, origin
                 stats["failed"].append(("", _nested_short_error(exc)))
     notes = []
     if stats["registered"]:
-        notes.append("已登记 %d 个分卷，批次结束后独立配对，保留来源" % stats["registered"])
+        notes.append("已登记 %d 个分卷，批次结束后独立配对%s" % (
+            stats["registered"],
+            "，配对成功后按设置清理原分卷" if settings.get("cleanupNested") else "，保留来源"))
     if stats["total"]:
         result["nestedDetails"] = stats["details"]
         result["nestedTotal"] = stats["total"]

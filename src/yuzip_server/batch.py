@@ -15,6 +15,11 @@ class ExtractionBatch:
         self.share = bool(settings["autoPassword"] and settings["batchPassword"])
         self.passwords = []
         self.pair = bool(settings["recursiveExtract"] and settings["pairVolumes"])
+        # 与「解压成功后删除中间压缩包」联动：记录本批次提交时的取值。
+        self.cleanup_nested = bool(settings.get("cleanupNested"))
+        # 任务提交时固定设置快照，运行期间修改设置页不影响本批次及配对任务。
+        self.settings_snapshot = dict(settings)
+        self.options = {}
         self.groups = {}
         self.incomplete = False
 
@@ -37,17 +42,24 @@ class ExtractionBatch:
                     for name, parts in groups.items()]
         # 分卷任务之间也共享新验证的密码，但不再从它们的产物派生新的配对任务。
         with _yz_settings.SETTINGS_LOCK:
-            session = ExtractionBatch(self.owner, [jid for jid, _ in children], _yz_settings.get_settings(self.owner))
+            snapshot = dict(self.settings_snapshot)
+            session = ExtractionBatch(self.owner, [jid for jid, _ in children], snapshot)
             session.pair = False
             session.share = self.share and session.share
+            session.cleanup_nested = self.cleanup_nested
+            session.settings_snapshot = snapshot
+            session.options = dict(self.options)
             if session.share:
                 session.passwords = passwords
+            pair_params = {"uid": int(self.owner), "threads": 0, "options": dict(self.options)}
             with _yz_core.JOBS_LOCK:
                 for jid, parts in children:
                     _yz_core.JOBS[jid].update(_volume_set=(parts, self.incomplete), _batch=session,
-                                     params={"uid": int(self.owner), "threads": 0})
+                                     _volume_cleanup=self.cleanup_nested,
+                                     _settings_snapshot=dict(snapshot),
+                                     params=dict(pair_params))
         for jid, _ in children:
-            _yz_jobs.submit_job(jid, do_volume_set, {"uid": int(self.owner), "threads": 0})
+            _yz_jobs.submit_job(jid, do_volume_set, dict(pair_params))
 
 
 def _finish_batch_job(job):
@@ -179,6 +191,35 @@ def _check_volume_set(parts, uid):
     return [i[0] for _, i in parts]
 
 
+def _cleanup_volume_set(parts, uid):
+    """删除已配对的原分卷：整组身份未变且可删除时才执行，入口卷最后删。"""
+    ordered = sorted(parts)
+    try:
+        _check_volume_set(ordered, uid)
+    except (ValueError, OSError):
+        return False, 0
+    for _, identity in ordered:
+        path = identity[0]
+        try:
+            if (os.path.islink(path) or not os.path.isfile(path)
+                    or _yz_nested._original_identity(path) != identity
+                    or not _yz_acl.may_remove_original(path, uid)):
+                return False, 0
+        except (OSError, ValueError):
+            return False, 0
+    removed = 0
+    for _, identity in reversed(ordered):
+        path = identity[0]
+        try:
+            if os.path.islink(path) or _yz_nested._original_identity(path) != identity:
+                return False, removed
+            os.unlink(path)
+            removed += 1
+        except (OSError, ValueError):
+            return False, removed
+    return True, removed
+
+
 def do_volume_set(job, params):
     """只将本批次的分卷复制到独立目录，避免 7-Zip 读到同目录中的历史文件。"""
     parts, incomplete = job["_volume_set"]
@@ -223,7 +264,23 @@ def do_volume_set(job, params):
         job["_retry_nested"] = True
         _yz_acl._release_space(job)
         result = _yz_extract.do_extract(job, params)
-        result["note"] = (result.get("note") or "") + " 已配对 %d 卷，保留来源文件" % len(paths)
+        count = len(paths)
+        cleanup = bool(job.get("_volume_cleanup"))
+        if cleanup and not job.get("cancelled") and isinstance(result, dict) and result.get("files") \
+                and not result.get("partial") and not result.get("skipped") \
+                and not result.get("nestedPartial"):
+            cleaned, removed = _cleanup_volume_set(parts, uid)
+            result["sourceVolumesDeleted"] = removed
+            if cleaned:
+                note = "已配对 %d 卷，已删除原分卷" % count
+            else:
+                result["partial"] = True
+                note = "已配对 %d 卷，原分卷清理未全部完成，已保留其余来源" % count
+        elif cleanup:
+            note = "已配对 %d 卷，未完整解压，保留来源文件" % count
+        else:
+            note = "已配对 %d 卷，保留来源文件" % count
+        result["note"] = ((result.get("note") or "") + " " + note).strip()
         return result
     finally:
         _yz_acl._release_space(job)
