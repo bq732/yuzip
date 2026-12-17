@@ -4,18 +4,23 @@ import os
 import re
 import uuid
 
+from . import config as _yz_config
+
 # 默认只检查常规归档。额外按内容识别的隐写载体可单独选择保留。
 NESTED_ARCHIVE_EXTS = frozenset((
     "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz",
     "zst", "tzst", "lzma", "lz", "lzh", "lha", "arj", "cab", "wim", "cpio", "001", "exe",
 ))
-NESTED_SKIP_EXTS = frozenset((
-    "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp",
-    "epub", "whl", "apk", "jar", "xpi", "deb", "rpm", "iso", "dmg", "chm",
-    "docm", "dotx", "dotm", "xlsm", "xlsb", "xltx", "xltm", "pptm", "ppsx", "ppsm",
-    "odg", "ott", "ots", "otp", "pages", "numbers", "key", "pdf", "svgz", "npz",
-    "aar", "aab", "war", "ear", "ipa", "msix", "appx", "crx", "vsix", "cbz", "cbr",
-))
+# 与 ZIP_LIKE_FORMATS 重叠的办公/容器文档直接引用 config 的清单
+# （去掉裸 .zip），其余旧格式 Office、pdf、npz 等在此显式列出。
+NESTED_SKIP_EXTS = frozenset(
+    (set(_yz_config.ZIP_LIKE_FORMATS) - {"zip"}) | {
+        "doc", "xls", "ppt", "xpi", "deb", "rpm", "iso", "dmg", "chm",
+        "docm", "dotx", "dotm", "xlsm", "xlsb", "xltx", "xltm", "pptm", "ppsx", "ppsm",
+        "odg", "ott", "ots", "otp", "pages", "numbers", "key", "pdf", "svgz", "npz",
+        "aar", "aab", "war", "ear", "ipa", "msix", "appx", "crx", "vsix", "cbz", "cbr",
+    }
+)
 _NESTED_MISSING = object()
 _NESTED_TRANSIENT_KEYS = (
     "_partial_cleanup", "_smart_note", "_smart_merged_path", "_last_new_files",
@@ -130,7 +135,7 @@ def _cleanup_nested_archive(arc, allowed_new_files):
 
 
 def _nested_params(path, parent_params):
-    """内层包参数：默认继承外层覆盖/重命名/密码/编码/线程，按内层格式只保留有效的参数。"""
+    """内层包参数：继承外层覆盖/重命名/密码/编码/线程，按内层格式只保留有效参数。"""
     fmt = _yz_format.detect_with_fallback(path)[0] or ""
     # 覆盖与自动重命名由前端保证互斥，这里原样继承外层值。
     overwrite = bool(parent_params.get("overwrite"))

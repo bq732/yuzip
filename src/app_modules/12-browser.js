@@ -26,7 +26,7 @@ async function pickInto(target, directory, multiple) {
       target.value = '';
       invalidateListing();
     } else if (target.id === 'src-path') {
-      sources = [...new Set([...sources, ...picked])];
+      sources = mergePaths(sources, picked);
       target.value = '';
       refreshSources();
     } else {
@@ -98,7 +98,7 @@ async function openBrowser(target, startPath, multi, isDir) {
   browseMulti = !!multi;
   browseDirOnly = !!isDir;
   browseSelection = new Set(
-    browseMulti ? target.value.split(/\r?\n|,\s*(?=\/vol\d+\/)/).map(s => s.trim()).filter(Boolean) : []
+    browseMulti ? normalizePathList(target.value) : []
   );
   $('browse-hint').hidden = !browseMulti;
   $('browse-current-folder').hidden = !browseMulti;
@@ -114,11 +114,11 @@ async function openBrowser(target, startPath, multi, isDir) {
 let searchTimer;
 async function renderBrowser(path, offset=0, query='') {
   clearTimeout(searchTimer);
-  const seq = ++browseSeq;
+  const seq = browseGuard.next();
   if (!offset) $('browse-list').textContent = '加载中…';
   try {
     const r = await api('/api/browse', 'POST', { path: path || '', offset, limit: 120, query, dirsOnly:browseDirOnly });
-    if (seq !== browseSeq) return;  // 丢弃乱序回包，只渲染最后一次点击的目录
+    if (!browseGuard.isCurrent(seq)) return;  // 丢弃乱序回包，只渲染最后一次点击的目录
     browsePath = r.path;
     if (r.path && !browseRecent.includes(r.path)) {
       browseRecent.unshift(r.path);
@@ -224,7 +224,7 @@ async function renderBrowser(path, offset=0, query='') {
       list.appendChild(more);
     }
   } catch (err) {
-    if (seq !== browseSeq) return;
+    if (!browseGuard.isCurrent(seq)) return;
     $('browse-list').innerHTML = '';
     const p = document.createElement('p'); p.className = 'empty'; p.textContent = err.message;
     $('browse-list').appendChild(p);
@@ -239,7 +239,7 @@ $('btn-browse-current-folder').onclick = () => {
 };
 function closeBrowseModal() {
   clearTimeout(searchTimer);
-  ++browseSeq;
+  browseGuard.invalidate();
   closeModal('browse-modal'); browseTarget = null; browseDirOnly = false; browseSelection.clear();
 }
 $('browse-cancel').onclick = closeBrowseModal;
@@ -248,7 +248,7 @@ $('browse-ok').onclick = () => {
   if (browseMulti) {
     
     if (typed && typed !== browsePath) {
-      for (const p of typed.split(/\r?\n|,\s*(?=\/vol\d+\/)/).map(s => s.trim()).filter(Boolean)) {
+      for (const p of normalizePathList(typed)) {
         browseSelection.add(p);
       }
     }
@@ -256,7 +256,7 @@ $('browse-ok').onclick = () => {
     if (picked.length) {
       if (browseTarget === $('src-path')) {
 
-        sources = [...new Set([...sources, ...picked])];
+        sources = mergePaths(sources, picked);
         browseTarget.value = '';
         refreshSources();
       } else if (browseTarget === $('open-path')) {
@@ -303,7 +303,7 @@ for (const [btnId, target, isDir, multi] of [
 
 $('browse-search').oninput = () => {
   const query = $('browse-search').value.trim();
-  ++browseSeq;
+  browseGuard.invalidate();
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => renderBrowser(browsePath,0,query),220);
 };

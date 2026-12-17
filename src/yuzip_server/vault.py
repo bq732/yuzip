@@ -45,7 +45,7 @@ def _vault_key_bytes():
             if len(key) < 32:
                 raise ValueError("短密钥")
         except (OSError, ValueError):
-            # 旧 key 文件可能残留（损坏/过短）：O_EXCL 会因已存在抛 FileExistsError，必须先删掉再原子重建，否则每次启动都在这里崩溃。
+            # 旧 key 文件残留会让 O_EXCL 抛 FileExistsError，须先删再重建。
             _yz_http_helpers.log("vault key 文件缺失或已损坏，正在重建")
             key = os.urandom(32)
             directory = os.path.dirname(VAULT_KEY_FILE)
@@ -63,8 +63,8 @@ def _vault_key_bytes():
         _VAULT_KEY = key
     return key
 
-# 用户目录临时产物日志：.YuZip-over-/.YuZip-aes- 建在输出/解压目录里，/tmp 扫不到；
-# 崩溃时 job["tempfiles"] 随进程消失，故落日志到运行数据目录，启动清扫按 mtime 兜底删除。
+# 用户目录临时产物日志：.YuZip-over-/.YuZip-aes- 建在输出/解压目录，/tmp 扫不到；
+# 崩溃时 tempfiles 随进程消失，故落日志按 mtime 兜底删除。
 TEMP_JOURNAL = os.environ.get("YUZIP_TEMP_JOURNAL", os.path.join(
     os.environ.get("TRIM_PKGVAR") or tempfile.gettempdir(),
     "tempfiles.journal"))
@@ -77,20 +77,16 @@ def _temp_journal_add(path):
     except OSError:
         pass
 
-def _temp_journal_remove(path):
-    """成功清理后从日志去掉对应行；路径不在日志里时不动文件。"""
-    _temp_journal_remove_many((path,))
-
 def _unlink_quiet(path):
     """尽力删除；不存在或无权删除时静默忽略（清理路径不应盖过原始错误）。"""
     try:
         os.unlink(path)
-        _temp_journal_remove(path)
+        _temp_journal_remove_many((path,))
     except OSError:
         pass
 
 def _vault_ctr_xor(key, iv, data):
-    """密码库用的 AES-ECB 计数器流异或：iv 按大端整数从 1 递增（与老版本密码库格式兼容）。"""
+    """密码库的 AES-ECB 计数器流异或：iv 按大端整数从 1 递增（兼容老格式）。"""
     stream = b"".join(_yz_extract._aes_ecb_encrypt(key, (int.from_bytes(iv, "big") + i).to_bytes(16, "big"))
                       for i in range(1, len(data) // 16 + 2))
     return (int.from_bytes(data, "big") ^ int.from_bytes(stream[:len(data)], "big")).to_bytes(len(data), "big")

@@ -140,7 +140,7 @@ def _summary_result(result):
 
 
 def _seal_job_params(params):
-    """把提交参数里明文密码换成密文再存入 job，避免明文在 job 内存驻留 1 小时；体积超限确认后需原密码重提，故不能丢弃，且绝不进入 job_view。"""
+    """把提交参数里的明文密码换成密文再存入 job；绝不进入 job_view。"""
     if not params:
         return None
     sealed = dict(params)
@@ -169,7 +169,7 @@ def new_job(kind, title="", uid=None, params=None):
             "proc": None, "procs": [], "cancelled": False,
             "queued": True, "started": time.time(), "finished": None,
             "uid": str(uid) if uid is not None else None,
-            # 保留提交参数供体积超限确认后重提：参数存在服务端，前端刷新（后端仍在）后依然能处理，不依赖前端 jobParams；密码封存为密文，避免明文长期驻留内存。
+            # 保留提交参数供超限确认后重提；密码存密文，避免明文驻留。
             "params": _seal_job_params(params),
         }
     sweep_jobs()
@@ -201,7 +201,7 @@ def job_view(jid, uid=None, compact=False):
             "needPassword": job.get("needPassword", False),
             # 体积超限时置位，界面据此弹确认框让用户决定是否继续解压。
             "needConfirm": job.get("needConfirm", False),
-            # 超限任务是否已被用户处理（继续或取消）：处理后前端不再弹框/标"待确认"，可显示终态，避免僵尸状态。
+            # 超限任务是否已处理（继续/取消），处理后不再弹框。
             "confirmResolved": job.get("confirmResolved", None),
             # 内层包等待输入密码时的提示（可选；前端据此弹密码框，不阻塞其他任务）。
             "passwordPrompt": ({"id": wait.get("promptId"), "name": wait.get("name") or "",

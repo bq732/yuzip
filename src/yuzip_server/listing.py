@@ -13,7 +13,7 @@ import uuid
 from . import config as _yz_config
 
 def _pwd_arg(password):
-    """7-Zip -p 载体：-p 传参与缓存键共用同一口径，避免同一密码两种写法互相不命中。"""
+    """7-Zip -p 载体：-p 传参与缓存键共用同一口径。"""
     return _yz_settings.sevenz_password_arg(password or "")
 
 
@@ -102,8 +102,8 @@ def _finish_listing(entries):
         entries.sort(key=lambda x: (not x["Folder"], x["Path"].lower()))
     return entries
 
-# 列目录短缓存：同一归档常被列两三次（体积守卫、分卷探测、解压前检查、前端预览），7z l 对大包/网络盘不便宜，
-# tar 流还要整包解压；键含 realpath/size/mtime/密码指纹/强制类型，命中浅拷贝避免调用方污染缓存。
+# 列目录短缓存：同一归档常被列多次，7z l 对大包/网络盘不便宜，
+# tar 流还要整包解压；键含 realpath/size/mtime/密码指纹/强制类型，命中浅拷贝。
 _LIST_CACHE = collections.OrderedDict()
 _LIST_CACHE_LOCK = threading.Lock()
 _LIST_CACHE_TTL = 600.0
@@ -139,6 +139,8 @@ def _list_cache_get(key):
             _LIST_CACHE.pop(key, None)
             return None
         _LIST_CACHE.move_to_end(key)
+        # 条目是扁平 dict，顶层浅拷贝即与缓存隔离；
+        # 调用方改写顶层字段不会回写缓存，无需 deepcopy。
         return [dict(e) for e in item[1]]
 
 def _list_cache_put(key, entries):
@@ -159,7 +161,7 @@ def _list_cache_put(key, entries):
             _, evicted = _LIST_CACHE.popitem(last=False)
             total -= len(evicted[1])
 
-# 解压前安全/体积判定缓存：只存两个数；超大归档列完目录后条目不进 _LIST_CACHE，但解压只需「安全 + 总体积」，缓存判定免掉再整包解一遍。
+# 解压前安全/体积判定缓存，超大归档免再整包解一遍。
 _LIST_VERDICTS = collections.OrderedDict()
 _LIST_VERDICT_TTL = 600.0
 _LIST_VERDICT_MAX = 64
@@ -211,7 +213,7 @@ def _normalize_member_path(name):
                     if p and p != ".")
 
 def _selected_member_size(items, wanted):
-    """按选中成员估算解压体积；选中目录时计入其下所有文件；items 为 (名称/别名, 体积, 是否目录)，匹配不到任何成员时返回 None 让调用方回退整包口径，避免误判为 0 绕过守卫。"""
+    """按选中成员估算解压体积（目录计入其下所有文件）；匹配不到成员返回 None 回退整包。"""
     if not wanted:
         return None
     total, matched = 0, False
@@ -245,7 +247,7 @@ def _selected_member_size(items, wanted):
     return total if matched else None
 
 def _ratio_guard(plain, packed):
-    """按整包体积与压缩体积之比拦截压缩炸弹；拿不到压缩体积时不做判断；用列表阶段一次性估算，覆盖 7-Zip 主路径与 tar 流路径（自研 zipfile 路径另有逐块守卫）。"""
+    """按整包体积与压缩体积之比拦截压缩炸弹；拿不到压缩体积不判断。"""
     if packed <= 0 or plain <= 0:
         return
     if plain > packed * _yz_core.EXTRACT_MAX_RATIO:
@@ -284,7 +286,7 @@ def _load_entries(path, job=None, password_arg="", forced_type=""):
 def _check_archive_members(entries, total, link_getter, size_confirmed=False,
                            unsafe_message="归档包含不安全的成员路径或链接，已拒绝解压",
                            members=None, fallback_size=0):
-    """体积守卫共用成员判定：拒绝绝对路径/.. /链接成员，累加非目录成员 Size；members 为选中项时按选中估算；体积超限未确认则抛 SizeConfirmRequired、已确认放行；压缩比超限一律拒绝。"""
+    """体积守卫共用成员判定：拒绝绝对路径/../链接，累加 Size；超限未确认抛 SizeConfirmRequired。"""
     packed = 0
     for e in entries:
         raw = e.get("Path") or ""
@@ -298,7 +300,7 @@ def _check_archive_members(entries, total, link_getter, size_confirmed=False,
             total += int(float(e.get("Size", 0) or 0))
         except (TypeError, ValueError):
             pass
-        # 压缩比：-slt 的 Packed Size 只在每个 solid 块首个成员出现，各块累加即整体压缩体积；缺字段按 0 计并跳过该项。
+        # 压缩比：各 solid 块首成员的 Packed Size 累加；缺字段按 0 计。
         try:
             packed += int(float(e.get("Packed Size", 0) or 0))
         except (TypeError, ValueError):
@@ -312,7 +314,7 @@ def _check_archive_members(entries, total, link_getter, size_confirmed=False,
         selected = _selected_member_size(items, wanted)
         if selected is not None:
             size = selected
-    # 列表完全拿不到体积时 size 会是 0，静默放行会让超限包绕过确认；用归档磁盘大小作保守下限，宁可多弹一次确认。
+    # 列表拿不到体积时用归档磁盘大小作保守下限。
     if size <= 0 and fallback_size > 0:
         size = fallback_size
     if not size_confirmed and size > _yz_core.EXTRACT_MAX_BYTES:
@@ -321,7 +323,7 @@ def _check_archive_members(entries, total, link_getter, size_confirmed=False,
 
 def _archive_size_guard(zpath, job=None, password=None, forced_type=None,
                         size_confirmed=False, members=None):
-    """7z 主路径解压前用 l -slt 预估总解压体积，超限按确认状态拒绝或放行；同时拒绝 ..、绝对路径与链接成员；返回 (总体积, 成员条目列表) 供上层统计同名冲突。"""
+    """7z 主路径解压前预估总体积并做体积/路径守卫，返回 (总体积, 成员条目)。"""
     password_arg = _pwd_arg(password)
     entries = _load_entries(zpath, job, password_arg, forced_type or "")
     # 列不出成员时不阻断，交给后续解压命令报错；用归档磁盘大小作保守体积兜底。
@@ -335,7 +337,7 @@ def _archive_size_guard(zpath, job=None, password=None, forced_type=None,
     return total, entries
 
 def _premerge_size_check(path, job, password=None):
-    """分卷解压前的早期体积检查：直接用首卷列目录估算体积、不合并——合并十几 GB 分卷耗时长，等合并完才守卫会让用户处理很久才看到超限；ZIP 分卷中央目录常在末卷，改用 SplitReader 顺序读；两边都列不出则不阻断。"""
+    """分卷解压前的早期体积检查：直接用首卷列目录估算，不合并。"""
     if not _yz_splitstream.split_volume_parts(path):
         return
     password_arg = _pwd_arg(password)
@@ -357,7 +359,7 @@ def _premerge_size_check(path, job, password=None):
         raise _yz_extract.SizeConfirmRequired(total)
 
 def _split_direct_ok(path, job, password=None):
-    """探测 7-Zip 能否从分卷首卷直接列出成员，以决定能否跳过 GB 级临时包合并；tar.gz 等单流分卷直读走「首卷 x -so | 7z l -ttar -si」直接信任，其他分卷以 l -slt 能否列出为准，列不出则回退合并保兼容。"""
+    """探测 7-Zip 能否从分卷首卷直接列出成员，以决定能否跳过合并。"""
     password_arg = _pwd_arg(password)
     cache = job.setdefault("_split_direct_cache", {}) if job is not None else None
     cache_key = _list_cache_key(path, password_arg)
@@ -366,7 +368,7 @@ def _split_direct_ok(path, job, password=None):
     if _yz_format.tar_wrapper(path):
         return True
     ok = False
-    # ZIP 分卷的中央目录可能落在末卷：7-Zip 读首卷不一定成功，Python 侧 SplitReader 顺序读总能定位；任一能列出即可直读。
+    # ZIP 分卷中央目录可能在末卷，SplitReader 顺序读总能定位。
     try:
         ok = bool(_load_entries(path, job, password_arg))
     except Exception:
@@ -376,9 +378,9 @@ def _split_direct_ok(path, job, password=None):
     return ok
 
 def _tar_stream_size_guard(path, job=None, size_confirmed=False, members=None, split=False):
-    """tar.gz/tar.bz2/tar.xz 等单流归档解压前的体积与链接防护；gzip ISIZE 只有低 32 位可靠、仅作快速否决，准确估值走「外层解压 -> 7z l -ttar -si」累加成员 Size，并扫描绝对路径、.. 与链接成员；估值失败不阻断，链接防护仍由 -snl -snh 兜底。"""
+    """单流归档解压前的体积与链接防护；估值走 外层解压 → 7z l -ttar -si，失败不阻断。"""
     total = 0
-    # gzip 流可直接读尾部 ISIZE 做一次快速否决（膨胀超 4 GiB 必然触发）；分卷首卷尾部不是 gzip 尾，ISIZE 无意义，跳过。
+    # gzip 尾 ISIZE 可快速否决；分卷首卷尾部无意义，跳过。
     if not split:
         try:
             with open(path, "rb") as fh:
@@ -386,7 +388,7 @@ def _tar_stream_size_guard(path, job=None, size_confirmed=False, members=None, s
                 if head == b"\x1f\x8b":
                     fh.seek(-4, os.SEEK_END)
                     isize = struct.unpack("<I", fh.read(4))[0]
-                    # 按成员解压时 ISIZE 是整流体积、不能代表选中部分，跳过该快速否决，交给下方按选中成员精确估算。
+                    # 按成员解压时 ISIZE 不代表选中部分，跳过该快速否决。
                     if not members and not size_confirmed and isize > _yz_core.EXTRACT_MAX_BYTES:
                         raise _yz_extract.SizeConfirmRequired(isize)
         except _yz_extract.SizeConfirmRequired:
@@ -397,7 +399,7 @@ def _tar_stream_size_guard(path, job=None, size_confirmed=False, members=None, s
     out = ""
     key = _list_cache_key(path)
     entries = _list_cache_get(key)
-    # 整包解压只需「成员安全 + 总体积」：成员列表缓存不下（超大归档）时复用判定缓存免整包重解；小包走列表缓存保留条目数，供上层统计同名跳过。
+    # 整包解压只需安全+总体积，复用判定缓存免重解。
     if entries is None and not members:
         cached_total = _verdict_get(key)
         if cached_total is not None:
@@ -409,12 +411,12 @@ def _tar_stream_size_guard(path, job=None, size_confirmed=False, members=None, s
         entries = parse_7z_listing(out)
         if entries:
             _list_cache_put(key, entries)
-    # tar 的链接以 Symbolic Link/Hard Link 字段标记，故沿用各自的链接判定；返回条目数供上层统计归档文件数、识别被跳过的同名冲突。
+    # tar 链接按 Symbolic Link/Hard Link 字段判定；返回条目数供上层统计。
     try:
         fallback = os.path.getsize(path)
     except OSError:
         fallback = 0
-    # 单流归档的「压缩体积」就是整份文件（tar 成员列表没有 Packed Size），补进条目供压缩比守卫；分卷首卷只是一片，改用全部分卷之和。
+    # 单流归档压缩体积=整份文件；分卷首卷改用全部分卷之和。
     packed = fallback
     parts = _yz_splitstream.split_volume_parts(path) if split else None
     if parts:

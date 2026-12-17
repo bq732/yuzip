@@ -3,10 +3,23 @@ import { TrimApp } from './vendor/trimjs.js';
 
 const app = new TrimApp();
 const $ = (id) => document.getElementById(id);
+
+// —— 通用小工具：路径输入解析/合并、乱序回包守卫 ——
+function normalizePathList(value) {
+  return String(value || '').split(/\r?\n|,\s*(?=\/vol\d+\/)/).map(s => s.trim()).filter(Boolean);
+}
+function mergePaths(base, extra) {
+  return [...new Set([...base, ...extra])];
+}
+// 乱序回包守卫：next() 发起一次请求，isCurrent(seq) 判断回包是否仍是最新，invalidate() 作废在途回包
+function createStaleGuard() {
+  let seq = 0;
+  return { next: () => ++seq, isCurrent: s => s === seq, invalidate: () => { seq++; } };
+}
 let cfg = null;
 let listing = null;
-let listSeq = 0;          // list 序号丢弃乱序回包
-let browseSeq = 0;        // browse 序号丢弃乱序回包
+const listGuard = createStaleGuard();    // list 乱序回包守卫
+const browseGuard = createStaleGuard();  // browse 乱序回包守卫
 let sources = [];
 let vault = [];
 let vaultLoaded = false;  

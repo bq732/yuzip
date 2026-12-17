@@ -12,7 +12,7 @@ import zipfile
 from . import config as _yz_config
 
 def _cached_prefix_offset(path, cache, cache_max, compute):
-    """按 (大小, mtime) 缓存前缀探测结果；并发同一路径只写一次，避免淘汰互相覆盖。"""
+    """按 (大小, mtime) 缓存前缀探测结果；并发同一路径只写一次。"""
     try:
         st = os.stat(path)
         key = (st.st_size, st.st_mtime_ns)
@@ -33,7 +33,7 @@ def _cached_prefix_offset(path, cache, cache_max, compute):
 
 
 def zip_prefix_offset(path):
-    """返回 ZIP 在文件中的起始偏移；按 (大小, mtime) 缓存，避免同一文件反复读尾部。"""
+    """返回 ZIP 在文件中的起始偏移；按 (大小, mtime) 缓存。"""
     return _cached_prefix_offset(path, _yz_core._ZIP_PREFIX_CACHE, _yz_core._ZIP_PREFIX_CACHE_MAX,
                                  _zip_prefix_offset_uncached)
 
@@ -84,8 +84,8 @@ def _zip_prefix_offset_uncached(path):
                         f.seek(prefix)
                         if f.read(4) in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
                             return prefix
-            # 回退：MP4/MOV/HEIC 等 ISO BMFF 头伪装（如 .mp4 实为 ZIP）把 ZIP 藏在伪造 ftyp/free box 之后、
-            # EOCD 偏移也可能被改写，EOCD 反推会失败，此时从头部有界扫描 PK 本地头；先确认尾部确有 EOCD，避免普通 MP4 里的偶然 PK 字节被误判成 ZIP。
+            # 回退：ISO BMFF 伪装头把 ZIP 藏在 ftyp/free box 后、
+            # EOCD 反推失败时从头部有界扫描 PK 本地头；先确认尾部确有 EOCD。
             f.seek(0)
             head = f.read(64)
             if len(head) >= 12 and head[4:8] == b"ftyp" and b"PK\x05\x06" in data:
@@ -126,7 +126,7 @@ def split_volume_parts(path):
     return [parts[n] for n in expected]
 
 class SplitReader:
-    """把 .001/.002… 数字分卷当成一个连续可读的文件对象，供 zipfile 直接读；只保留一个打开的分卷句柄，seek 时按各卷长度换算偏移，不产生磁盘中转。"""
+    """把 .001/.002… 分卷当成一个连续可读文件对象，供 zipfile 直接读。"""
 
     def __init__(self, parts):
         self.parts = parts
@@ -216,7 +216,7 @@ class SplitReader:
 
 @contextlib.contextmanager
 def _zip_source(path):
-    """把「分卷 / 单文件」统一成一个可 seek 的文件对象：数字分卷用 SplitReader 顺序读，普通文件直接打开，二者对 zipfile 等价；分卷不合并也能读（中央目录可能在末卷）。"""
+    """把分卷/单文件统一成可 seek 的文件对象（分卷用 SplitReader）。"""
     parts = split_volume_parts(path)
     if parts:
         reader = SplitReader(parts)
@@ -231,7 +231,7 @@ def _zip_source(path):
 
 @contextlib.contextmanager
 def zip_open_stream(path):
-    """打开 ZIP 同时给出底层可 seek 的文件对象；分卷与单文件已归一，是全项目唯一构造 zipfile.ZipFile 的地方；AES 自行解析局部头需要底层对象，故返回 (zf, src)。"""
+    """打开 ZIP 并给出底层可 seek 文件对象；全项目唯一构造 zipfile.ZipFile 的地方。"""
     with _zip_source(path) as src:
         with zipfile.ZipFile(src) as zf:
             yield zf, src
@@ -251,18 +251,18 @@ def stream_dummy():
     return os.path.join(tempfile.gettempdir(), ".YuZip-stream-%s.tar" % uuid.uuid4().hex)
 
 def discard_stream_dummy(dummy):
-    """清理 -so 占位名：/dev/null 是设备节点，绝不能删（root 下会真删掉）。"""
+    """清理 -so 占位名：/dev/null 绝不能删。"""
     if not dummy or os.path.realpath(dummy) == os.path.realpath(os.devnull):
         return
     _yz_vault._unlink_quiet(dummy)
 
 
 def materialize_split_archive(path, job, preferred_dir=None):
-    """把数字分卷按序拼成临时归档，绕开 7-Zip 的续卷查找，临时文件由任务结束时清理；优先放解压目标盘（容得下结果就容得下压缩分卷），其次分卷目录，最后系统临时目录（NAS 上常是极小 tmpfs），只读/无权限/空间不足自动换下一个。"""
+    """把数字分卷按序拼成临时归档；优先放解压目标盘，其次分卷目录，最后系统临时目录。"""
     parts = split_volume_parts(path)
     if not parts:
         return path
-    # 合并阶段也报告进度：按已拷贝/总字节写 job["progress"]（0→20%）；解压阶段从 20% 起，run7z 百分比映射覆盖 20-100。
+    # 合并阶段按已拷贝字节写 progress（0→20%）；解压阶段 20→100。
     try:
         total_bytes = sum(os.path.getsize(p) for p in parts)
     except OSError:
@@ -303,13 +303,13 @@ def materialize_split_archive(path, job, preferred_dir=None):
                             merged_bytes += len(chunk)
                             if total_bytes:
                                 pct = int(min(20, merged_bytes * 20 / total_bytes))
-                                # 每 1MiB 写一次进度会在 GB 级分卷上产生数千次锁争用/日志开销；按百分比变化聚合。
+                                # 进度按百分比变化写，避免 GB 级分卷上频繁加锁与刷日志。
                                 if pct != last_pct:
                                     last_pct = pct
                                     _yz_core._job_progress(job, pct)
             _yz_core._job_append(job, "tempfiles", tmp)
-            # 临时归档可能落在用户解压目录（preferred_dir=dest），进程崩溃时 job["tempfiles"] 随进程消失、
-            # 启动清扫只扫系统临时目录 + journal，故登记到 journal 确保崩溃遗留也能按 mtime 清理。
+            # 临时归档可能落在用户解压目录，崩溃时 job["tempfiles"] 随进程消失、
+            # 故登记 journal，启动清扫按 mtime 兜底清理。
             _yz_vault._temp_journal_add(tmp)
             _yz_http_helpers.log("合并 %d 个分卷到临时归档（位于 %s）" % (len(parts), parent))
             return tmp
@@ -350,7 +350,7 @@ RAR_PREFIX_SCAN_LIMIT = 4 * 1024 * 1024
 
 
 def rar_prefix_offset(path):
-    """返回 EXE 前缀之后 RAR 标志的偏移；文件开头就是 RAR 时返回 0。按 (大小, mtime) 缓存。"""
+    """返回 EXE 前缀之后 RAR 标志的偏移；开头就是 RAR 返回 0。"""
     return _cached_prefix_offset(path, _yz_core._RAR_PREFIX_CACHE, _yz_core._RAR_PREFIX_CACHE_MAX,
                                  _rar_prefix_offset_uncached)
 
@@ -364,7 +364,7 @@ def _rar_prefix_offset_uncached(path):
         return -1
 
 def sfx_archive_path(path, job):
-    """统一处理 7z / ZIP / RAR 自解压包：返回 7-Zip 能直接识别的归档路径和类型；带前缀的伪装包（自解压头、伪装成 MP4 等）直接读原文件、由 7-Zip 自行补偿偏移并配 -t zip/-t rar/-t rar5，无需复制整包剥前缀。"""
+    """统一处理 7z/ZIP/RAR 自解压包：返回 7-Zip 可识别的归档路径和类型，不复制整包。"""
     fmt = _yz_format.detect_format(path)
     if fmt == "7z" and _yz_format._head_bytes(path, len(_yz_format.SEVENZ_SIGNATURE)) != _yz_format.SEVENZ_SIGNATURE:
         # 显式选择内层 7z，避免 PE 资源被列作成员。扫描上限与探测保持一致。

@@ -157,6 +157,35 @@ function renderNestedDetails(row, j) {
   row.querySelector('.task-detail').after(details);
 }
 
+// 任务行操作按钮（重新输入密码 / 查看并确认 / 停止任务）：全量创建与增量更新共用同一份定义。
+const TASK_ACTIONS = {
+  retry: {
+    cls: 'ghost task-retry', text: '重新输入密码',
+    onclick: j => () => retryPasswordJob(j.id, j.kind),
+  },
+  confirm: {
+    cls: 'ghost task-confirm', text: '查看并确认',
+    onclick: j => () => retrySizeConfirm(j.id, j.error),
+  },
+  stop: {
+    cls: 'ghost danger task-stop', text: '停止任务',
+    onclick: j => async () => {
+      try {
+        const r = await api('/api/cancel', 'POST', { id: j.id });
+        toast(r && r.cancelled ? '已请求停止' : '任务不存在或已结束');
+        refreshTasks();
+      } catch (e) { toast('停止失败: ' + e.message); }
+    },
+  },
+};
+function makeTaskAction(kind, j) {
+  const def = TASK_ACTIONS[kind];
+  const btn = document.createElement('button');
+  btn.className = def.cls; btn.type = 'button'; btn.textContent = def.text;
+  btn.onclick = def.onclick(j);
+  return btn;
+}
+
 function taskRow(j, expanded) {
   const st = jobStatus(j);
   const row = document.createElement('div');
@@ -225,20 +254,8 @@ function taskRow(j, expanded) {
     copyText(text).then(() => toast('输出已复制')).catch(() => toast('复制失败，请长按输出内容手动复制'));
   };
   actions.appendChild(copy);
-  if (j.done && j.needPassword && !j.ok) {
-    const retry = document.createElement('button');
-    retry.className = 'ghost task-retry'; retry.type = 'button';
-    retry.textContent = '重新输入密码';
-    retry.onclick = () => retryPasswordJob(j.id, j.kind);
-    actions.appendChild(retry);
-  }
-  if (j.done && j.needConfirm && !j.ok) {
-    const confirm = document.createElement('button');
-    confirm.className = 'ghost task-confirm'; confirm.type = 'button';
-    confirm.textContent = '查看并确认';
-    confirm.onclick = () => retrySizeConfirm(j.id, j.error);
-    actions.appendChild(confirm);
-  }
+  if (j.done && j.needPassword && !j.ok) actions.appendChild(makeTaskAction('retry', j));
+  if (j.done && j.needConfirm && !j.ok) actions.appendChild(makeTaskAction('confirm', j));
   if (j.queued && !j.done) {
     const first = document.createElement('button');
     first.className = 'ghost task-first'; first.textContent = '优先执行';
@@ -248,19 +265,7 @@ function taskRow(j, expanded) {
     };
     actions.appendChild(first);
   }
-  if (!j.done) {
-    const stop = document.createElement('button');
-    stop.className = 'ghost danger task-stop'; stop.type = 'button';
-    stop.textContent = '停止任务';
-    stop.onclick = async () => {
-      try {
-        const r = await api('/api/cancel', 'POST', { id: j.id });
-        toast(r && r.cancelled ? '已请求停止' : '任务不存在或已结束');
-        refreshTasks();
-      } catch (e) { toast('停止失败: ' + e.message); }
-    };
-    actions.appendChild(stop);
-  }
+  if (!j.done) actions.appendChild(makeTaskAction('stop', j));
 
   const console_ = document.createElement('pre');
   console_.className = 'task-console';
@@ -294,20 +299,22 @@ function updateTaskRow(row, j) {
   renderNestedDetails(row, j);
   const actions = row.querySelector('.task-actions');
   if (actions) {
-    const wantRetry = !!(j.done && j.needPassword && !j.ok);
-    const hasRetry = !!actions.querySelector('.task-retry');
-    const wantConfirm = !!(j.done && j.needConfirm && !j.ok);
-    const hasConfirm = !!actions.querySelector('.task-confirm');
-    if (wantRetry !== hasRetry || wantConfirm !== hasConfirm) {
-      const fresh = taskRow(j, row.classList.contains('expanded')).querySelector('.task-actions');
-      actions.replaceChildren(...fresh.children);
-    }
     if (!j.queued) actions.querySelector('.task-first')?.remove();
-    const stop = actions.querySelector('.task-stop');
-    if (stop && j.done) stop.remove();
-    if (!stop && !j.done) {
-      const fresh = taskRow(j, false).querySelector('.task-stop');
-      if (fresh) actions.appendChild(fresh);
+    // 增量同步：按需增删按钮，插在「停止任务」之前
+    for (const [kind, want] of [
+      ['retry', !!(j.done && j.needPassword && !j.ok)],
+      ['confirm', !!(j.done && j.needConfirm && !j.ok)],
+      ['stop', !j.done],
+    ]) {
+      const sel = '.' + TASK_ACTIONS[kind].cls.split(' ').pop();
+      const existing = actions.querySelector(sel);
+      if (want && !existing) {
+        const btn = makeTaskAction(kind, j);
+        const stop = actions.querySelector('.task-stop');
+        if (stop && stop !== btn) actions.insertBefore(btn, stop); else actions.appendChild(btn);
+      } else if (!want && existing) {
+        existing.remove();
+      }
     }
   }
   if (!j.done && row.classList.contains('expanded')) loadTaskLog(row, j.id);

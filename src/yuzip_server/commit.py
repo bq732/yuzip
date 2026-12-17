@@ -16,7 +16,7 @@ def _discard_stage(stage):
     except OSError as exc:
         _yz_http_helpers.log("暂存清理未完成，保留日志：%s" % exc)
         return
-    _yz_vault._temp_journal_remove(stage)
+    _yz_vault._temp_journal_remove_many((stage,))
 
 
 def _raise_walk_error(error):
@@ -193,7 +193,7 @@ def _commit_stage(layout, stage, job=None, overwrite=False):
                 os.chmod(stage, 0o755)
             os.rename(source, final)
             if source == stage:
-                _yz_vault._temp_journal_remove(stage)
+                _yz_vault._temp_journal_remove_many((stage,))
                 stage = None
             written = files
         else:

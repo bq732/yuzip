@@ -160,7 +160,7 @@ _AUTO_PWD_CACHE_MAX = 128
 def password_bytes(password, encoding=""):
     """把逻辑密码按指定编码转成原始字节（默认 UTF-8）。"""
     enc = (encoding or "").strip()
-    if not enc or enc.lower() in ("auto", "utf8", "utf-8"):
+    if not enc or not _yz_codec.is_legacy_encoding(enc):
         enc = "utf-8"
     return password.encode(enc)
 

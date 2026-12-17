@@ -24,7 +24,7 @@ def _tar_octal(raw):
         return None
 
 def is_tar_header(header):
-    """判断 512 字节是否为有效 tar 头（v7 无魔数，靠校验和与字段格式确认）。"""
+    """判断 512 字节是否为有效 tar 头（校验和 + 字段格式）。"""
     if len(header) < 512:
         return False
     if header[257:262] == b"ustar":
@@ -68,7 +68,7 @@ def is_gzip_tar(path):
     return "tar" if is_tar_header(inner) else ""
 
 def detect_format(path):
-    """按魔数（不看扩展名）返回规范化格式标签，未知返回空串；结果按 (大小, mtime) 缓存。"""
+    """按魔数返回规范化格式标签（未知返回空串）；按 (大小, mtime) 缓存。"""
     try:
         st = os.stat(path)
         key = (st.st_size, st.st_mtime_ns)
@@ -105,13 +105,13 @@ SUFFIX_FORMATS = (
 )
 
 def _strip_volume_suffix(path):
-    """name.7z.001 → name.7z：只剥 3 位数字分卷尾缀（避免误伤 .mp4），首卷魔数读不满时靠内层真后缀兜底识别。"""
+    """name.7z.001 → name.7z：只剥 3 位数字分卷尾缀。"""
     if len(path) >= 4 and path[-4] == "." and path[-3:].isdigit():
         return path[:-4]
     return path
 
 def format_from_suffix(path):
-    """魔数识别失败时按扩展名推断压缩包类型，认不出返回空串；分卷按剥掉尾缀后的内层后缀判断（.7z.001 → 7z）。"""
+    """魔数识别失败时按扩展名推断格式（分卷先剥尾缀），认不出返回空串。"""
     lower = _strip_volume_suffix(path.lower())
     for suffix, fmt in SUFFIX_FORMATS:
         if lower.endswith(suffix):
@@ -129,7 +129,7 @@ def detect_with_fallback(path):
     return "", False
 
 def sevenz_type_for(fmt):
-    """把内部格式标签换成 7-Zip 的 -t 参数值；复合 tar 流取其外层压缩器。"""
+    """内部格式标签 → 7-Zip -t 参数值。"""
     return {
         "tar.gz": "gzip", "tar.bz2": "bzip2", "tar.xz": "xz", "tar.zst": "zstd",
         "gzip": "gzip", "bzip2": "bzip2", "xz": "xz", "zstd": "zstd",
@@ -144,7 +144,7 @@ SEVENZ_SIGNATURE = b"7z\xbc\xaf\x27\x1c"
 SEVENZ_PREFIX_LIMIT = 16 * 1024 * 1024
 
 def _has_prefixed_7z(path):
-    """分块查找自解压头后的 7z。校验 Start Header CRC，跳过外壳代码里的签名常量。"""
+    """分块查找自解压头后的 7z（校验 Start Header CRC，跳过签名常量）。"""
     try:
         with open(path, "rb") as f:
             size = os.fstat(f.fileno()).st_size
@@ -170,7 +170,7 @@ def _has_prefixed_7z(path):
     return False
 
 def _detect_format_uncached(path):
-    """真正执行魔数嗅探（无缓存）：先做 O(1) 头部判断，带前缀的自解压/伪装包才落到读尾部或扫描前缀，避免每个文件都付这份代价。"""
+    """真正执行魔数嗅探（无缓存）：先 O(1) 头部判断，带前缀包才读尾部或扫描。"""
     head = _head_bytes(path, 512)
     if not head:
         return ""
@@ -194,7 +194,7 @@ def _detect_format_uncached(path):
         return "zstd"
     if head.startswith(b"MSCF"):
         return "cab"
-    # 头部魔数认不出：先认 ZIP 与光盘镜像，再扫描 EXE 外壳后的 7z/RAR，避免命中镜像里的文件；ZIP 前面拼多长的前缀仍是 ZIP（见 zip_prefix_offset）。
+    # 魔数认不出时再扫 EXE 外壳后的 7z/RAR；ZIP 前可带任意前缀。
     if _yz_splitstream.zip_prefix_offset(path) >= 0:
         return "zip"
     try:
@@ -222,7 +222,7 @@ TAR_SUFFIXES = (".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", "
 TAR_STREAMS = {"gz": "gzip", "bz2": "bzip2", "xz": "xz", "zst": "zstd", "zstd": "zstd"}
 
 def tar_wrapper(path):
-    """path 是 tar.gz 等单流文件时返回内层压缩器名：需展开两层才能列出/解压。"""
+    """path 是 tar.gz 等单流文件时返回内层压缩器名。"""
     fmt = detect_format(path)
     if fmt in ("tar.gz", "tar.bz2", "tar.xz"):
         return sevenz_type_for(fmt)

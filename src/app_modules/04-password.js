@@ -41,7 +41,7 @@ const pwdQueue = createCallbackQueue((item) => {
   pwdClearAllowed = !!(archiveMode || (opts && opts.canClear));
   syncPwdClear();
   const pwdEnc = $('pwd-encoding');
-  const caps = archiveMode ? archiveCaps() : null;
+  const caps = archiveMode ? capabilities() : null;
   if (pwdEnc) {
     
     pwdEnc.value = archiveMode ? (archivePwdEnc || '') : (prefill ? sessionPasswordEncoding : '');

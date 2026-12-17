@@ -1,25 +1,25 @@
 // —— 职责：密码库读取、渲染与增删改 ——
-let vaultSeq = 0;
-function invalidateVault() { vaultSeq++; vaultLoaded = false; vaultPromise = null; }
+const vaultGuard = createStaleGuard();
+function invalidateVault() { vaultGuard.invalidate(); vaultLoaded = false; vaultPromise = null; }
 
 function reloadVault() { invalidateVault(); return loadVault(); }
 function loadVault() {
   if (vaultLoaded) return Promise.resolve();
   if (vaultPromise) return vaultPromise;
-  const seq = ++vaultSeq;
+  const seq = vaultGuard.next();
   vaultPromise = api('/api/vault', 'POST', { action: 'list' }).then((r) => {
-    if (seq !== vaultSeq) return;
+    if (!vaultGuard.isCurrent(seq)) return;
     vault = r.items || [];
     $('vault-count').textContent = vault.length + " / " + (r.capacity || 200);
     renderVault();
     vaultLoaded = true;
     updateFoldSummaries();
   }).catch((e) => {
-    if (seq !== vaultSeq) return;
+    if (!vaultGuard.isCurrent(seq)) return;
     vaultLoaded = false;
     toast('密码库读取失败: ' + e.message);
   }).finally(() => {
-    if (seq === vaultSeq) vaultPromise = null;
+    if (vaultGuard.isCurrent(seq)) vaultPromise = null;
   });
   return vaultPromise;
 }

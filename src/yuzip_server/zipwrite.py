@@ -18,7 +18,7 @@ def _dos_datetime(ts):
     return dtime, ddate
 
 def _zip_entries_from_sources(sources):
-    """把待压缩路径展开为 (源路径, 归档成员名, 是否目录) 列表；目录按稳定顺序遍历。"""
+    """把待压缩路径展开为 (源路径, 成员名, 是否目录) 列表。"""
     entries = []
     for src in sources:
         if os.path.isdir(src):
@@ -41,7 +41,7 @@ def _zip_entries_from_sources(sources):
     return entries
 
 def _deflate_stream(job, full, level, emit):
-    """流式 deflate 单个文件，emit 负责写出压缩块；返回 (crc, usize, csize)。"""
+    """流式 deflate 单个文件，emit 写出压缩块；返回 (crc, usize, csize)。"""
     co = zlib.compressobj(level, zlib.DEFLATED, -15)
     crc = usize = csize = 0
     with open(full, "rb") as sf:
@@ -64,13 +64,13 @@ def _deflate_stream(job, full, level, emit):
 
 
 _MAX32 = 0xFFFFFFFE
-# 单个文件接近 4 GB 时提前用 ZIP64 本地头：deflate 最坏会多出约 0.03% 字节，
+# 文件接近 4 GB 时提前用 ZIP64 本地头（deflate 最坏多约 0.03%）。
 # 留 16 MiB 余量，避免写完压缩流才发现大小字段放不下。
 _LOCAL_ZIP64_THRESHOLD = _MAX32 - 16 * 1024 * 1024
 
 
 def _prepare_entries(sources):
-    """展开源路径并计算文件总字节数，供两种写入口共用（ZIP64 下无 32 位限制）。"""
+    """展开源路径并计算文件总字节数。"""
     entries = _zip_entries_from_sources(sources)
     if not entries:
         raise ValueError("没有可压缩的文件")
@@ -86,7 +86,7 @@ def _prepare_entries(sources):
 
 
 def _write_local_header(fh, name, flags, method, dtime, ddate, usize, extra=b"", zip64=False):
-    """写本地文件头。zip64=True 时用 0x0001 扩展块存 64 位大小，返回回填位置。"""
+    """写本地文件头；zip64 时用 0x0001 扩展块存 64 位大小，返回回填位置。"""
     start = fh.tell()
     extra_full = extra
     z64_pos = None
@@ -134,7 +134,7 @@ def _write_eocd(fh, count, cd_size, cd_offset):
 
 
 def _write_central_and_end(fh, central):
-    """写中央目录与结束记录。central 项：(name, crc, csize, usize, offset, dtime, ddate, method, flags, extra, local_zip64)。"""
+    """写中央目录与结束记录。"""
     cd_start = fh.tell()
     for name, crc, csize, usize, offset, dtime, ddate, method, flags, extra, local_zip64 in central:
         values = []
@@ -163,7 +163,7 @@ def _write_central_and_end(fh, central):
 
 
 def zip_archive_with_codec(job, sources, out, codec, level=6, volume=None):
-    """用 Python 直接写 ZIP 头，使成员名保持 GBK/Big5 等原始字节（UTF-8 标志位清零）。"""
+    """用 Python 直接写 ZIP 头，使成员名保持 GBK/Big5 等原始字节。"""
     try:
         "测试".encode(codec)
     except (UnicodeEncodeError, LookupError):
@@ -224,7 +224,7 @@ def _write_zip(fh_path, entries, codec, level, job, total):
         _write_central_and_end(fh, central)
 
 def zip_archive_aes(job, sources, out, password, encoding="gbk", level=6):
-    """用 WinZip AES-256 写加密 ZIP，密码按指定编码派生密钥；7-Zip 的 -p 只按 UTF-8 派生，与老工具互操作只能自写：method=99 + 0x9901(strength=3)，每成员 salt16+verifier2+AES-CTR+HMAC-SHA1(10)。"""
+    """用 WinZip AES-256 写加密 ZIP，密码按指定编码派生密钥（7-Zip 的 -p 只按 UTF-8）。"""
     try:
         pwbytes = password.encode(encoding)
     except (UnicodeEncodeError, LookupError):
@@ -261,9 +261,8 @@ def zip_archive_aes(job, sources, out, password, encoding="gbk", level=6):
                     continue
                 offset = fh.tell()
                 salt = os.urandom(16)
-                derived = hashlib.pbkdf2_hmac("sha1", pwbytes, salt, 1000, 66)
-                key, mac, verifier = derived[:32], derived[32:64], derived[64:66]
-                # 本地头 method=99；compress_size 先占位、写完回填，uncompressed_size 是真实大小。
+                key, mac, verifier = _yz_extract.derive_aes_key_mac_verifier(pwbytes, salt, 32)
+                # 本地头 method=99；compress_size 先占位后回填。
                 hdr = _write_local_header(fh, name, 0x801, 99, dtime, ddate, st.st_size,
                                           extra=aes_extra,
                                           zip64=st.st_size > _LOCAL_ZIP64_THRESHOLD)
