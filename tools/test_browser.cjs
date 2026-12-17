@@ -11,7 +11,7 @@ const path = require('node:path');
     const errors = [];
     let paged = false, recovered = false;
     let submitted, browsed = 0, rejectStyle = false;
-    const settings = {deleteOriginal:true,defaultFormat:'7z'};
+    const settings = {deleteOriginal:true,defaultFormat:'7z',protectResources:true,pairVolumes:true};
     const grants = new Set(), files = new Set(), shared = new Set(['/vol1/shared']), asked = [];
     let admin = false, denyDelete = false, deleteChecks = 0;
     await page.exposeFunction('authorize', (p, explicit, kind) => {
@@ -347,6 +347,13 @@ const path = require('node:path');
     assert(!grants.has('/vol1/u/手输目录') && !files.has('/vol1/u/手输目录'));
     await page.click('#tab-settings');
     assert.equal(await page.locator('#panel-settings .card h2').nth(1).textContent(),'授权管理');
+    assert(await page.evaluate(() => {
+      const ids = ['set-recursive-depth','set-recursive-limit','set-nested-budget',
+        'set-cleanup-nested','set-protect-resources','set-pair-volumes','set-hidden-archives','set-keep-carriers'];
+      const nodes = ids.map(id => document.getElementById(id));
+      return nodes.every((el,i) => i === 0 ||
+        !!(nodes[i-1].compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING));
+    }));
     await page.click('.authorizations.folded .fold');
     const longPath = '/vol1/u/<a>'+'长目录'.repeat(40);
     await pick('#grant-add',[longPath]);
@@ -389,6 +396,14 @@ const path = require('node:path');
     await page.click('#btn-list');
     await page.waitForSelector('#btn-extract:enabled');
     assert(grants.has('/vol1/手输') && !files.has('/vol1/手输/in.zip'));
+    await page.check('#once-recursive');
+    await page.click('#once-nested summary');
+    assert(await page.isChecked('#once-protect-resources'));
+    assert(await page.isChecked('#once-pair-volumes'));
+    assert.match(await page.textContent('#once-nested summary'),/跳过资源目录.*配对分卷/);
+    await page.uncheck('#once-protect-resources');
+    await page.uncheck('#once-pair-volumes');
+    assert.doesNotMatch(await page.textContent('#once-nested summary'),/跳过资源目录|配对分卷/);
     await page.fill('#extract-dest','/vol1/指定输出');
     if (await page.isChecked('#once-keep')) await page.uncheck('#once-keep');
     const before = deleteChecks;
@@ -406,7 +421,10 @@ const path = require('node:path');
       page.click('#btn-extract')]);
     assert.equal(deleteChecks,before + 1);
     assert(submitted.options.keepOriginal);
-    console.log('PASS direct file and folder grants, manual input, old host, shared administration, revoke and delete preflight');
+    assert.equal(submitted.options.recursiveExtract,true);
+    assert.equal(submitted.options.protectResources,false);
+    assert.equal(submitted.options.pairVolumes,false);
+    console.log('PASS direct file and folder grants, manual input, old host, shared administration, revoke, per-task options and delete preflight');
     assert.deepEqual(errors,[]);
     console.log('PASS four appearance combinations, reload, failed save, fnOS theme, cancel, vault, settings, 9 widths, keep original, 30k tree, paged search, selection, overwrite preview, recovery and mobile theme without event bus');
   } finally {
