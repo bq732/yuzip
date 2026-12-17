@@ -45,7 +45,7 @@ FEATURE_DEFAULTS = {
 _BOOL_KEYS = ("batchPassword", "protectResources", "pairVolumes", "autoPassword", "autoPasswordCache", "autoStartFromOpen",
               "recursiveExtract", "detectHiddenArchives", "cleanupNested",
               "keepHiddenCarriers", "deleteOriginal")
-INT_MINMAX = {"foldedSettings": (0, 31), "nestedBudgetMiB": (0, 1048576), "autoPasswordCacheTtl": (1, 1440),
+INT_MINMAX = {"foldedSettings": (0, 63), "nestedBudgetMiB": (0, 1048576), "autoPasswordCacheTtl": (1, 1440),
               "recursiveDepth": (1, 8), "recursiveLimit": (1, 10000)}
 
 
@@ -160,7 +160,7 @@ _AUTO_PWD_CACHE_MAX = 128
 def password_bytes(password, encoding=""):
     """把逻辑密码按指定编码转成原始字节（默认 UTF-8）。"""
     enc = (encoding or "").strip()
-    if not enc or enc.lower() in ("auto", "utf8", "utf-8"):
+    if not enc or not _yz_codec.is_legacy_encoding(enc):
         enc = "utf-8"
     return password.encode(enc)
 

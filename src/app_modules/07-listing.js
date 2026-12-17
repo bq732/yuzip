@@ -26,14 +26,14 @@ async function doList(password, passwordEncoding) {
   const useEnc = password !== undefined
     ? (passwordEncoding || '')
     : cached.passwordEncoding;
-  const seq = ++listSeq;
+  const seq = listGuard.next();
   try {
     const result = await api('/api/list', 'POST', {
       path, paged: true, codepage: $('codepage').value,
       password: usePwd, passwordEncoding: useEnc
     }, 60000);
     // 丢弃迟到请求，避免覆盖新包列表
-    if (seq !== listSeq || currentExtractPath() !== path) return;
+    if (!listGuard.isCurrent(seq) || currentExtractPath() !== path) return;
     // 用输入框原值绑定（后端返回的是规范化路径）
     result.path = path;
     listing = result;
@@ -51,12 +51,12 @@ async function doList(password, passwordEncoding) {
     // 从文件管理器打开且开启自动开始解压：列出内容后直接开始
     consumeAutoStartAfterList(path, result);
   } catch (e) {
-    if (seq !== listSeq || currentExtractPath() !== path) return;
+    if (!listGuard.isCurrent(seq) || currentExtractPath() !== path) return;
     if (e.needPassword) {
       // 先清失效缓存再弹框，避免输错后无法重输
       clearSessionPassword();
       askPassword(e.message, (pwd, encoding) => {
-        if (seq === listSeq && currentExtractPath() === path) doList(pwd, encoding);
+        if (listGuard.isCurrent(seq) && currentExtractPath() === path) doList(pwd, encoding);
         else clearAutoStartPending();
       }, 'extract', clearAutoStartPending);
       return;
@@ -77,6 +77,8 @@ async function doList(password, passwordEncoding) {
   }
 }
 
+// 仅用于界面显示：按 1024 进位、四舍五入到 1 位小数（大数进位后可能升一级），
+// 与后端 _human_bytes / 7z 日志口径不同，复制与日志原文不经过这里，不要跨语言统一。
 function humanSize(n) {
   const v = Number(n);
   if (!v) return '0 B';

@@ -36,7 +36,7 @@ def safe_path(path, must_exist=False):
     return real
 
 def recheck_path(path):
-    """写入前复核：校验后父目录若被换成软链指向别处立即拒绝；path 来自 safe_path 已是 realpath，重新求 realpath 与传入值不一致即拦下 TOCTOU 越界写。"""
+    """写入前复核：重新求 realpath，与传入值不一致即拦下 TOCTOU 越界写。"""
     if os.path.realpath(path) != path:
         raise ValueError("目标路径在校验后发生变化，已取消: %s" % path)
 
@@ -82,7 +82,7 @@ def stat_sources(paths, uid):
     return out
 
 def authorized_roots(uid):
-    """列出当前用户可访问的存储根，供浏览器快捷跳转；只枚举卷根与用户主目录（不扫全盘），逐个按 ACL 与真实访问能力复核。"""
+    """列出当前用户可访问的存储根（卷根与用户主目录），供浏览器快捷跳转。"""
     roots = []
     seen = set()
     uid_text = str(uid)
@@ -125,10 +125,12 @@ def browse_dirs(path, uid, *, offset=0, limit=0, query="", dirs_only=False):
     real = os.path.realpath(path)
     if not _yz_config.VOL_RE.match(real) and not _yz_config.VOL_ROOT_RE.match(real):
         raise ValueError("路径指向存储区域之外")
+    if _yz_acl.acl_denied(real, uid, "read"):
+        raise ValueError("无权浏览此目录，请先在设置中添加授权")
     if not os.path.isdir(real):
         raise ValueError("不是目录: %s" % path)
     entries = []
-    # 一次 scandir 同时拿名字与类型；DirEntry.is_dir/is_file 内部缓存 stat，避免旧写法「listdir + 逐条目 isdir + isfile」的 2N 次系统调用。
+    # 一次 scandir 同时拿名字与类型，DirEntry 内部缓存 stat。
     try:
         with os.scandir(real) as it:
             scanned = []
@@ -166,7 +168,7 @@ def browse_dirs(path, uid, *, offset=0, limit=0, query="", dirs_only=False):
     return result
 
 def safe_join(base, member, base_real=None):
-    """将一个压缩包成员拼接到 base 下，拒绝目录穿越/绝对路径；base_real 可由批量调用方预先算好传入，避免逐成员重复 realpath(base)。"""
+    """把成员名拼接到 base 下，拒绝目录穿越/绝对路径；base_real 可由调用方预传入。"""
     member = member.replace("\\", "/").lstrip("/")
     parts = []
     for part in member.split("/"):
@@ -182,6 +184,7 @@ def safe_join(base, member, base_real=None):
     if target_real != base_real and not target_real.startswith(base_real + os.sep):
         raise ValueError("压缩包包含越界路径: %s" % member)
     return target_real
+
 
 def unique_target(path, reserved=None):
     """被占用时按 7-Zip 规则造不冲突的新名字；序号插在最后一个扩展名前（a.tar.gz → a.tar_1.gz），无扩展名或点开头时接末尾。"""

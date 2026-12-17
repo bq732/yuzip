@@ -1,10 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""YuZip 后端兼容入口：实现已拆分到 ``yuzip_server`` 包。
-
-旧脚本与回归测试仍 ``import server``，并常通过 ``server.XXX = ...`` 做模块级重绑；
-本模块用 ``__getattr__/__setattr__`` 把符号读写转发给真正拥有它的职责模块。
-"""
+"""YuZip 后端兼容入口：转发到 yuzip_server 包，供旧脚本与测试继续 `import server`。"""
 
 import collections
 import os

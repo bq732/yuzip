@@ -1,9 +1,5 @@
 # -*- coding: utf-8 -*-
-"""YuZip 后端公共配置：共享常量与进程级可变状态。
-
-放在独立模块里，供各职责模块统一读取；测试可直接改本模块属性，
-旧的 ``server`` 门面会把模块级重绑转发到这里。
-"""
+"""YuZip 后端公共配置：共享常量与进程级可变状态。"""
 
 import os
 import re
@@ -18,7 +14,6 @@ LOG_CHUNK = 1 << 16
 LOG_TAIL = 8
 LOG_BUFFER_MAX = 65536
 LOG_KEEP_TAIL = 4096
-POLL_TICK = 0.5
 ZIP_PREFIX_SCAN = 16 * 1024 * 1024
 PROGRESS_RE = re.compile(rb"(\d{1,3})\s*%")  # 进度百分比正则（预编译，避免每块重编译）
 
@@ -34,3 +29,6 @@ API_SOCKET = "/var/run/trim_open_gateway_apiscope.socket"
 
 VOL_RE = re.compile(r"^/vol\d+(/|$)")
 VOL_ROOT_RE = re.compile(r"^/vol\d+$")
+
+# 传统编码 ZIP 家族：压缩能力表与嵌套跳过表共用，避免漂移。
+ZIP_LIKE_FORMATS = ('zip', 'jar', 'whl', 'apk', 'epub', 'docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp')

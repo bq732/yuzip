@@ -10,7 +10,6 @@ import tempfile
 from . import config as _yz_config
 
 
-
 _libzstd = None
 _LIBZSTD_FAILED = False   # 加载失败后不再重试，避免每次压缩都去 dlopen
 _ZSTD_LIB_NAMES = (
@@ -50,7 +49,7 @@ def _load_libzstd():
     _LIBZSTD_FAILED = True
     return None
 def _first_volume(out):
-    """分卷压缩时 7-Zip 实际写的是 out.001；返回真正会先被创建的那个路径。"""
+    """分卷压缩时 7-Zip 实际写 out.001；返回真正先创建的路径。"""
     first = out + ".001"
     return first if os.path.exists(first) else out
 
@@ -72,7 +71,7 @@ def _release_claim(key):
             _CLAIMED_OUTPUTS.discard(key)
 
 def _resolve_out_conflict(out, overwrite, auto_rename, job=None):
-    """处理输出文件（含旧分卷）已存在：未勾覆盖直接拒绝、绝不悄悄替换；勾自动重命名则顺延，并原子占用输出名防并发互覆。"""
+    """输出（含旧分卷）已存在：未勾覆盖则拒绝；勾自动重命名则顺延并原子占用输出名。"""
     if auto_rename:
         # 改名只针对主文件名（分卷后缀由 7-Zip 拼接）；磁盘已有同名（含分卷）或被并发占用都要顺延。
         candidate = out
@@ -114,11 +113,10 @@ def _resolve_out_conflict(out, overwrite, auto_rename, job=None):
 def archive_format_capabilities(fmt):
     """给前端置灰用的格式能力，与 do_archive 的实际分支保持一致。"""
     base = (fmt or '').strip().lower()
-    zip_like = ('zip', 'jar', 'whl', 'apk', 'epub', 'docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp')
-    volume_formats = ('7z', 'tar.gz', 'tgz', 'tar.bz2', 'tbz2', 'tar.xz', 'txz') + zip_like
-    # 7-Zip 对 tar/gzip/bzip2/xz 的 -p 静默忽略（仍是明文），只有 7z（-mhe=on 连名加密）与 ZIP（自研 AES）真加密。
+    volume_formats = ('7z', 'tar.gz', 'tgz', 'tar.bz2', 'tbz2', 'tar.xz', 'txz') + _yz_config.ZIP_LIKE_FORMATS
+    # 7-Zip 对 tar/gz/xz 的 -p 无效；仅 7z 与 ZIP 真加密。
     return {'volume': base in volume_formats,
-            'archiveCodepage': base in zip_like,
+            'archiveCodepage': base in _yz_config.ZIP_LIKE_FORMATS,
             'password': base in ('7z', 'zip'),
             'passwordEncoding': base == 'zip'}
 
@@ -140,7 +138,7 @@ def count_volumes(out):
     return max(0, len(_output_names(out)[1]) - 1)
 
 def _promote_output(temp, final):
-    """把临时名归档及分卷换成正式名：a 命令会往旧归档追加残留旧内容，故先写临时名再整体替换，中途失败旧包完好，新包分卷更少时清掉多余旧分卷。"""
+    """把临时名归档及分卷换成正式名；中途失败旧包完好，新包分卷更少时清掉多余旧分卷。"""
     directory = os.path.dirname(final) or "."
     tbase = os.path.basename(temp)
     fbase = os.path.basename(final)
@@ -235,7 +233,7 @@ def _do_archive_impl(job, params):
         out = _yz_pathutil.safe_path(os.path.join(out, archive_default_name(sources, fmt)))
     if _yz_acl.acl_denied(os.path.dirname(out) or out, uid, "write"):
         raise ValueError("当前用户没有写入输出目录的权限")
-    # 输出冲突先改名再决定覆盖，须早于 _preexisting 记录，否则新名字会被当旧文件保护起来。
+    # 冲突改名须早于 _preexisting 记录，避免新名被当旧文件。
     auto_rename = bool(params.get("autoRename"))
     overwrite = bool(params.get("overwrite"))
     out, note = _resolve_out_conflict(out, overwrite, auto_rename, job)
@@ -244,7 +242,7 @@ def _do_archive_impl(job, params):
     if overwrite and not auto_rename:
         out = os.path.join(os.path.dirname(out) or ".",
                            ".YuZip-over-%s-%s" % (job["id"], os.path.basename(out)))
-        # 记入 tempfiles：失败/取消时 worker 兜底删除；成功路径已被改名替换，清理是空操作。
+        # 记入 tempfiles：失败/取消时兜底删除；成功后改名即空操作。
         job.setdefault("tempfiles", []).append(out)
         _yz_vault._temp_journal_add(out)
 
@@ -252,7 +250,7 @@ def _do_archive_impl(job, params):
         """收尾：覆盖模式把临时归档换成正式名字，并把说明挂上。"""
         if out != final_out:
             _promote_output(out, final_out)
-            _yz_vault._temp_journal_remove(out)
+            _yz_vault._temp_journal_remove_many((out,))
             result["output"] = final_out
         if note:
             result["note"] = note
@@ -266,7 +264,6 @@ def _do_archive_impl(job, params):
         job["_preexisting"] = {name for name in names0 if name in existing0}
     except OSError:
         pass
-    out_dir = os.path.dirname(final_out)
     for p in sources:
         if p == final_out:
             raise ValueError("输出文件不能与源文件相同: %s" % p)
@@ -287,7 +284,7 @@ def _do_archive_impl(job, params):
         _yz_acl._check_free_space(out, estimate, job=job)
     # 非 zip 的自定义密码编码未实现，提前拦住说明原因。
     pwd_encoding_input = (params.get("passwordEncoding") or "").strip()
-    if (pwd_encoding_input and pwd_encoding_input.lower() not in ("utf-8", "utf8", "auto")
+    if (pwd_encoding_input and _yz_codec.is_legacy_encoding(pwd_encoding_input)
             and fmt.strip().lower() != "zip"):
         raise ValueError("密码编码目前仅支持 ZIP 格式，请改用 ZIP 或将密码编码保持为 UTF-8")
     level = params.get("level")
@@ -301,7 +298,7 @@ def _do_archive_impl(job, params):
     password = params.get("password") or ""
     # 密码编码仅自研 AES ZIP 写入器支持，-p 固定按 UTF-8。
     pwd_encoding = (params.get("passwordEncoding") or "").strip()
-    if pwd_encoding.lower() in ("utf-8", "utf8", "auto"):
+    if not _yz_codec.is_legacy_encoding(pwd_encoding):
         pwd_encoding = ""
     parent = os.path.dirname(out)
     if parent:
@@ -322,7 +319,7 @@ def _do_archive_impl(job, params):
 
     # 旧式代码页文件名：CLI 无可靠开关，ZIP 改用 zipfile 写原始字节。
     wanted_cp = (params.get("archiveCodepage") or params.get("codepage") or "").strip().lower()
-    if wanted_cp in ("utf-8", "utf8", "auto"):
+    if not _yz_codec.is_legacy_encoding(wanted_cp):
         wanted_cp = ""
     tar_map = {
         "tar.gz": "gzip", "tgz": "gzip", "tar.bz2": "bzip2", "tbz2": "bzip2",
@@ -333,14 +330,13 @@ def _do_archive_impl(job, params):
         "rar", "rar5", "lzh", "lha", "arj",
     }
     base_fmt = fmt.lower()
-    # 7-Zip 对 tar/tar.gz/xz/zstd 的 -p 静默忽略，压出来仍是明文；指定了密码就明确报错，别让用户误以为已加密。
+    # tar/gz/xz/zstd 不支持 -p 加密，指定密码即报错。
     if password and base_fmt not in ("7z", "zip"):
         raise ValueError("当前格式（%s）不支持加密：7-Zip 会忽略密码并生成明文归档；"
                          "请改用 7z（连同文件名一起加密）或 zip" % base_fmt)
     if wanted_cp and wanted_cp not in ("auto", "gbk", "gb18030", "big5", "cp936", "cp950", "cp932", "cp949", "cp437", "cp850", "shift-jis", "shift_jis", "euc-kr"):
         raise ValueError("不支持的文件名编码: %s" % wanted_cp)
-    zip_like = ("zip", "jar", "whl", "apk", "epub", "docx", "xlsx", "pptx", "odt", "ods", "odp")
-    if wanted_cp and base_fmt in zip_like:
+    if wanted_cp and base_fmt in _yz_config.ZIP_LIKE_FORMATS:
         if password:
             raise ValueError("传统编码 ZIP 由内置写入器生成，不支持加密；请改用 UTF-8 编码并设置密码")
         codec = {"cp936": "gbk", "cp950": "big5", "shift-jis": "cp932", "shift_jis": "cp932", "euc-kr": "cp949"}.get(wanted_cp, wanted_cp)
@@ -352,20 +348,20 @@ def _do_archive_impl(job, params):
         raise ValueError("密码编码目前仅支持 ZIP 格式（7-Zip 的密码固定按 UTF-8 处理）；"
                          "请改用 ZIP，或将「密码编码」保持为 UTF-8")
     if password and base_fmt == "zip":
-        # ZIP 加密一律走自研 AES 写入器（7-Zip 的 zip+-p 报 E_INVALIDARG），顺带解决密码编码问题。
+        # ZIP 加密走自研 AES 写入器（7z 的 zip -p 不可用）。
         if volume and volume not in ("0", "0b", "0k", "0m", "0g"):
             raise ValueError("加密 ZIP 暂不支持分卷；如需分卷请使用 7z 格式")
         return _finish(_yz_zipwrite.zip_archive_aes(job, sources, out, password, pwd_encoding or "utf-8", level))
     if base_fmt in create_only:
         raise ValueError("7-Zip 可解压 %s，但没有开源压缩器可创建该格式；请用 7z/zip/tar.* 代替。" % fmt)
-    # xz/bz2/gz 是单流单文件格式，对目录/多源会直接退出码 2；界面读不出原因，这里提前给出可操作提示。
+    # xz/bz2/gz 仅支持单流单文件，目录/多源提前提示。
     if base_fmt in ("xz", "bz2", "gz") and (len(sources) > 1 or os.path.isdir(sources[0])):
         raise ValueError("%s 只能压缩单个文件；目录或多个文件请改用 tar.%s" % (fmt, base_fmt))
 
     def _tar_stream_pipeline(srcs, p2cmd, out_path, fmt_name, method, label):
-        """把 7-Zip 的 tar 流（-so）经管道送进压缩器写出 out_path：两个进程都登记到 job["procs"] 以便一起取消，/dev/null 占位符绝不能删。"""
+        """把 7zz -so 的 tar 流经管道送进压缩器写出 out_path；两进程都登记到 job["procs"]。"""
         stream_dir = tempfile.gettempdir()
-        # -so 下首个非开关参数只是「归档名」，内容全走 stdout 不落盘；用 /dev/null 占位，连空文件都不留。
+        # -so 时首参仅为归档名，用 /dev/null 占位不落盘。
         dummy = _yz_splitstream.stream_dummy()
         try:
             p1 = subprocess.Popen([_yz_config.SEVENZ, "a", "-ttar", "-so", "-y", "-bb0", dummy] + srcs,
@@ -379,7 +375,7 @@ def _do_archive_impl(job, params):
             # 保留两端，这样取消操作也会停止 tar 生产者。
             _yz_core._job_update(job, procs=[p1, p2])
             try:
-                # parse_percent：压缩阶段也把 -bsp1 百分比写进 job["progress"]，并让停滞超时随输出续期。
+                # 压缩阶段 -bsp1 百分比写入 progress 并续期停滞超时。
                 all_log = _yz_runner._pump_pipeline(job, [p1, p2], stream=p2.stdout,
                                          log=job["log"], collect=True, parse_percent=True)
             except RuntimeError:
@@ -402,7 +398,7 @@ def _do_archive_impl(job, params):
 
 
     def _zstd_compress_stream(infile, outfile, level, threads, progress_cb=None):
-        """用 libzstd 把 infile 流式压缩成 zstd 帧写入 outfile（不依赖外部 zstd 命令），返回 (消费字节数, 输出字节数)，多线程由 ZSTD_c_nbWorkers 承担。"""
+        """用 libzstd 把 infile 流式压成 zstd 帧写入 outfile，返回 (消费字节, 输出字节)。"""
         lib = _load_libzstd()
         if lib is None:
             raise RuntimeError("系统既没有 libzstd 动态库也没有 zstd 命令，无法创建 zstd 归档")
@@ -462,87 +458,68 @@ def _do_archive_impl(job, params):
         finally:
             lib.ZSTD_freeCCtx(ctx)
 
-    # 7-Zip CLI 无法创建 .zst（E_NOTIMPL）：优先用进程内 libzstd 流式压缩，去掉对外部 zstd 的硬依赖，完全没有 libzstd 时才退回 zstd 命令。
-    if base_fmt in ("zst", "zstd", "tar.zst", "tzst"):
-        level_z = max(1, min(19, level))
-        if volume:
-            raise ValueError("zstd 格式暂不支持分卷；如需分卷请使用 7z 格式")
-        is_tar_zst = base_fmt in ("tar.zst", "tzst")
-        multiple_sources = len(sources) > 1 or os.path.isdir(sources[0])
-        if not is_tar_zst and multiple_sources:
-            raise ValueError("%s 只能压缩单个文件；目录或多个文件请改用 tar.zst" % fmt)
-        # tar.zst/tzst 始终包一层 tar；zst/zstd 仅单文件直压。
-        multi = is_tar_zst or multiple_sources
-        if _load_libzstd() is not None and not volume:
-            # tar.zst/tzst：多个源先经 7zz 打成 tar 流（-so）再喂 libzstd；zst/zstd 只接受单文件，直接流式压缩该文件。
-            stream_dir = tempfile.gettempdir()
-            dummy = _yz_splitstream.stream_dummy()
-            p1 = None
-            src_stream = None
+    def _zstd_via_lib(srcs, fmt_name, level_z, threads, multi):
+        """进程内 libzstd 压缩：tar.zst 走 7zz tar 流，zst 单文件直压。"""
+        # tar.zst 多源经 7zz -so 再喂 libzstd；zst 仅单文件。
+        stream_dir = tempfile.gettempdir()
+        dummy = _yz_splitstream.stream_dummy()
+        p1 = None
+        src_stream = None
+        try:
+            if multi:
+                p1 = subprocess.Popen([_yz_config.SEVENZ, "a", "-ttar", "-so", "-y", "-bb0", dummy] + srcs,
+                                      cwd=stream_dir, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                src_stream = p1.stdout
+            else:
+                src_stream = open(srcs[0], "rb")
+            _yz_core._job_update(job, procs=[p for p in (p1,) if p is not None])
             try:
-                if multi:
-                    p1 = subprocess.Popen([_yz_config.SEVENZ, "a", "-ttar", "-so", "-y", "-bb0", dummy] + sources,
-                                          cwd=stream_dir, stdin=subprocess.DEVNULL,
-                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-                    src_stream = p1.stdout
-                else:
-                    src_stream = open(sources[0], "rb")
-                _yz_core._job_update(job, procs=[p for p in (p1,) if p is not None])
-                try:
-                    with open(out, "wb") as dst:
-                        total = os.path.getsize(sources[0]) if not multi else 0
+                with open(out, "wb") as dst:
+                    total = os.path.getsize(srcs[0]) if not multi else 0
 
-                        def _progress(n):
-                            # 进程内压缩是 Python 循环，无法靠子进程输出续期停滞超时；在每个数据块上主动轮询取消，点停止能立刻中断。
-                            if job.get("cancelled"):
-                                raise RuntimeError("任务已取消")
-                            if total:
-                                _yz_core._job_bump_progress(job, min(99, int(n / total * 99)))
-
-                        _zstd_compress_stream(src_stream, dst, level_z, threads, _progress)
-                    if p1 is not None:
-                        rc = p1.wait(timeout=_yz_runner.RUN7Z_TIMEOUT)
+                    def _progress(n):
+                        # 进程内压缩逐块轮询取消，点停止立即中断。
                         if job.get("cancelled"):
                             raise RuntimeError("任务已取消")
-                        if rc != 0:
-                            raise RuntimeError("tar 流生成失败（退出码 %d）" % rc)
-                except BaseException:
-                    _yz_extract._drop_partial(out, job.get("_preexisting"))
-                    raise
-                finally:
-                    _yz_core._job_update(job, proc=None, procs=[])
-                    if p1 is not None:
-                        if p1.poll() is None:
-                            p1.terminate()
-                            try:
-                                p1.wait(timeout=2)
-                            except Exception:
-                                p1.kill()
-                                try:
-                                    p1.wait(timeout=2)
-                                except Exception:
-                                    pass
-                        if p1.stdout is not None:
-                            p1.stdout.close()
-                    if src_stream is not None:
-                        try:
-                            src_stream.close()
-                        except Exception:
-                            pass
+                        if total:
+                            _yz_core._job_bump_progress(job, min(99, int(n / total * 99)))
+
+                    _zstd_compress_stream(src_stream, dst, level_z, threads, _progress)
+                if p1 is not None:
+                    rc = p1.wait(timeout=_yz_runner.RUN7Z_TIMEOUT)
+                    if job.get("cancelled"):
+                        raise RuntimeError("任务已取消")
+                    if rc != 0:
+                        raise RuntimeError("tar 流生成失败（退出码 %d）" % rc)
+            except BaseException:
+                _yz_extract._drop_partial(out, job.get("_preexisting"))
+                raise
             finally:
-                _yz_splitstream.discard_stream_dummy(dummy)
-            return _finish({"output": out, "format": fmt, "method": "libzstd",
-                            "volumes": 0, "outputLog": ""})
-        zstd_bin = shutil.which("zstd")
-        if not zstd_bin:
-            raise ValueError("系统既没有 libzstd 动态库也没有 zstd 命令，无法创建 %s；请改用 7z/zip/tar.gz" % fmt)
+                _yz_core._job_update(job, proc=None, procs=[])
+                if p1 is not None:
+                    _yz_core.stop_procs([p1], timeout=2, kill_wait=True)
+                    if p1.stdout is not None:
+                        p1.stdout.close()
+                if src_stream is not None:
+                    try:
+                        src_stream.close()
+                    except Exception:
+                        pass
+        finally:
+            _yz_splitstream.discard_stream_dummy(dummy)
+        return _finish({"output": out, "format": fmt_name, "method": "libzstd",
+                        "volumes": 0, "outputLog": ""})
+
+    def _zstd_via_command(srcs, fmt_name, level_z, threads, multi, zstd_bin):
+        """无 libzstd 时退回外部 zstd 命令：单文件直压，多源走 7zz tar | zstd。"""
         zlevel = "-%d" % level_z
         zthreads = "-T%d" % threads if threads else "-T0"
         if not multi:
             # 单文件 zst/zstd 直接压该文件，不能再包一层 tar（否则解出的 tar 与后缀不符）。
             p = None
             try:
-                p = subprocess.Popen([zstd_bin, "-q", "-f", zlevel, zthreads, "-o", out, "--", sources[0]],
+                p = subprocess.Popen([zstd_bin, "-q", "-f", zlevel, zthreads, "-o", out, "--", srcs[0]],
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, text=True,
                                      errors="surrogateescape", bufsize=1)
@@ -559,33 +536,41 @@ def _do_archive_impl(job, params):
                 if p.returncode != 0:
                     _yz_extract._drop_partial(out, job.get("_preexisting"))
                     raise RuntimeError("压缩失败（zstd 退出码 %d）" % p.returncode)
-                return _finish({"output": out, "format": fmt, "method": "zstd-cli",
+                return _finish({"output": out, "format": fmt_name, "method": "zstd-cli",
                                 "volumes": 0, "outputLog": out_log[-4000:]})
             finally:
                 _yz_core._job_update(job, proc=None, procs=[])
                 if p is not None:
-                    if p.poll() is None:
-                        try:
-                            p.terminate()
-                        except OSError:
-                            pass
-                        try:
-                            p.wait(timeout=2)
-                        except Exception:
-                            try:
-                                p.kill()
-                            except OSError:
-                                pass
+                    _yz_core.stop_procs([p], timeout=2)
                     if p.stdout is not None:
                         try:
                             p.stdout.close()
                         except OSError:
                             pass
         return _tar_stream_pipeline(
-            sources, [zstd_bin, "-q", "-f", zlevel, zthreads, "-o", out],
-            out, fmt, "tar-zstd-pipe", "tar.zst")
+            srcs, [zstd_bin, "-q", "-f", zlevel, zthreads, "-o", out],
+            out, fmt_name, "tar-zstd-pipe", "tar.zst")
+
+    # 优先进程内 libzstd 压 .zst；无 libzstd 才回退 zstd 命令。
+    if base_fmt in ("zst", "zstd", "tar.zst", "tzst"):
+        level_z = max(1, min(19, level))
+        if volume:
+            raise ValueError("zstd 格式暂不支持分卷；如需分卷请使用 7z 格式")
+        is_tar_zst = base_fmt in ("tar.zst", "tzst")
+        multiple_sources = len(sources) > 1 or os.path.isdir(sources[0])
+        if not is_tar_zst and multiple_sources:
+            raise ValueError("%s 只能压缩单个文件；目录或多个文件请改用 tar.zst" % fmt)
+        # tar.zst/tzst 始终包一层 tar；zst/zstd 仅单文件直压。
+        multi = is_tar_zst or multiple_sources
+        if _load_libzstd() is not None:
+            return _zstd_via_lib(sources, fmt, level_z, threads, multi)
+        zstd_bin = shutil.which("zstd")
+        if not zstd_bin:
+            raise ValueError("系统既没有 libzstd 动态库也没有 zstd 命令，无法创建 %s；请改用 7z/zip/tar.gz" % fmt)
+        return _zstd_via_command(sources, fmt, level_z, threads, multi, zstd_bin)
+
     if base_fmt in tar_map:
-        # -mx 属压缩器阶段，放错位置会被静默忽略；-bsp1 让 -si 流式压缩有进度，避免长任务静默被停滞超时误杀。
+        # -mx 属压缩器阶段；-bsp1 让 -si 流式压缩有进度。
         cmd2 = ([_yz_config.SEVENZ, "a", "-t%s" % tar_map[base_fmt], "-si", "-y", "-bsp1",
                  "-mx=%d" % level] + (["-mmt=%d" % threads] if threads else ["-mmt=on"])
                 + vol_args + ["--", out])
@@ -593,7 +578,7 @@ def _do_archive_impl(job, params):
 
     type_map = {"gz": "gzip", "bz2": "bzip2", "xz": "xz", "7z": "7z", "zip": "zip", "tar": "tar"}
     ztype = type_map.get(base_fmt, base_fmt)
-    # -bsp1：非终端 stdout 下 7-Zip 默认不输出进度，长任务会被停滞超时误判；强制走 stdout 后 run7z 能续期并显示进度。
+    # 非终端下 7z 默认无进度，强制 -bsp1 避免被停滞超时误杀。
     args = ["a", "-t%s" % ztype, "-bsp1"] + common + vol_args + ["--", out] + sources
     try:
         rc, out_log = _yz_runner.run7z(args, job=job, stdin_data=pwd_stdin)

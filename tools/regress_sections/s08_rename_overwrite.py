@@ -8,11 +8,15 @@ def _test_unique_target_naming():
     os.makedirs(d)
     write_files([(os.path.join(d, name), 'x')
                  for name in ('a.txt', 'a_1.txt', 'a.tar.gz', 'README', '.gitignore')])
-    assert server.unique_target(d + '/a.txt').endswith('/a_2.txt')
-    assert server.unique_target(d + '/a.tar.gz').endswith('/a.tar_1.gz')
-    assert server.unique_target(d + '/README').endswith('/README_1')
-    assert server.unique_target(d + '/.gitignore').endswith('/.gitignore_1')
-    assert server.unique_target(d + '/不存在.txt').endswith('/不存在.txt')
+    def renamed(rel):
+        cand, _note = server._resolve_out_conflict(d + '/' + rel, False, True)
+        server._release_claim(os.path.realpath(cand))
+        return cand
+    assert renamed('a.txt').endswith('/a_2.txt')
+    assert renamed('a.tar.gz').endswith('/a.tar_1.gz')
+    assert renamed('README').endswith('/README_1')
+    assert renamed('.gitignore').endswith('/.gitignore_1')
+    assert renamed('不存在.txt').endswith('/不存在.txt')
     return '改名规则正确'
 check('auto rename unique naming', _test_unique_target_naming)
 

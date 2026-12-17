@@ -9,16 +9,35 @@ function pickerCancelled(error) {
 }
 async function pickInto(target, directory, multiple) {
   if (app.isStandaloneWeb) return PICK_FAILED;
+  if (grantBusy) { toast('正在处理目录授权，请稍后重试'); return PICK_CANCELLED; }
   let picked;
-  try {
-    
-    picked = await app.pickFile({ multiple: !!multiple, directory: !!directory });
-  } catch (e) {
-    if (pickerCancelled(e)) return PICK_CANCELLED;
-    toast('飞牛选择器不可用，已切换至内置浏览器');
-    return PICK_FAILED;
+  let legacy = !cfg?.canRequestAccess || typeof app.pickUserFile !== 'function';
+  if (!legacy) {
+    try {
+      const res = await app.pickUserFile({multiple:!!multiple && !directory, directory:!!directory,
+        title:directory ? '选择文件夹' : '选择文件', okText:'选择并授权'});
+      picked = grantResult(res);
+    } catch (e) {
+      if (pickerCancelled(e)) return PICK_CANCELLED;
+      if (!grantUnavailable(e)) {
+        toast(e.msg || e.message || '飞牛未授予访问权限');
+        return PICK_CANCELLED;
+      }
+      legacy = true;
+    }
+  }
+  if (legacy) {
+    try {
+      picked = await app.pickFile({ multiple: !!multiple, directory: !!directory });
+    } catch (e) {
+      if (pickerCancelled(e)) return PICK_CANCELLED;
+      toast('飞牛选择器不可用，已切换至内置浏览器');
+      return PICK_FAILED;
+    }
   }
   if (!Array.isArray(picked) || !picked.length) return PICK_CANCELLED;
+  const request = directory ? {dirs:picked} : {files:picked};
+  if (!await ensureAccess({...request, picked:!legacy, legacy})) return PICK_CANCELLED;
   {
     if (target === $('open-path')) {
       // 选中的包进 chip（显示文件名），输入框不堆路径；已选的继续保留
@@ -26,7 +45,7 @@ async function pickInto(target, directory, multiple) {
       target.value = '';
       invalidateListing();
     } else if (target.id === 'src-path') {
-      sources = [...new Set([...sources, ...picked])];
+      sources = mergePaths(sources, picked);
       target.value = '';
       refreshSources();
     } else {
@@ -79,11 +98,15 @@ function renderBrowseRoots() {
   const box = $('browse-quick');
   const list = $('browse-quick-list');
   if (!box || !list) return;
-  const roots = [...(cfg?.browseRoots || []), ...browseRecent.map(path => ({path,label:'最近 · ' + path.split('/').pop()}))];
+  const roots = [...grantRoots.map(path => ({ path, label:'授权 · ' + path.split('/').pop() })),
+    ...(cfg?.browseRoots || []), ...browseRecent.map(path => ({path,label:'最近 · ' + path.split('/').pop()}))];
+  const seen = new Set();
   list.innerHTML = '';
   if (!roots.length) { box.hidden = true; return; }
   box.hidden = false;
   for (const root of roots) {
+    if (seen.has(root.path)) continue;
+    seen.add(root.path);
     const b = document.createElement('button');
     b.className = 'browse-root'; b.type = 'button';
     b.textContent = root.label || root.path;
@@ -98,9 +121,9 @@ async function openBrowser(target, startPath, multi, isDir) {
   browseMulti = !!multi;
   browseDirOnly = !!isDir;
   browseSelection = new Set(
-    browseMulti ? target.value.split(/\r?\n|,\s*(?=\/vol\d+\/)/).map(s => s.trim()).filter(Boolean) : []
+    browseMulti && !browseDirOnly ? normalizePathList(target.value) : []
   );
-  $('browse-hint').hidden = !browseMulti;
+  $('browse-hint').hidden = !browseMulti || browseDirOnly;
   $('browse-current-folder').hidden = !browseMulti;
   $('browse-ok').textContent = browseMulti ? '确定' : '选择此路径';
   // 起点取首段路径的父目录，别整串按 / 切
@@ -109,16 +132,25 @@ async function openBrowser(target, startPath, multi, isDir) {
   renderPickedPaths();
   renderBrowseRoots();
   openModal('browse-modal', '#browse-path');
+  if (cfg?.canRequestAccess) {
+    const seq = browseGuard.next();
+    await loadAuthorizations();
+    if (!browseGuard.isCurrent(seq) || browseTarget !== target) return;
+    renderBrowseRoots();
+    if (grantRoots.length && !grantRoots.some(root => coversDirectory(root, browsePath))) {
+      browsePath = grantRoots[0];
+    }
+  }
   await renderBrowser(browsePath);
 }
 let searchTimer;
 async function renderBrowser(path, offset=0, query='') {
   clearTimeout(searchTimer);
-  const seq = ++browseSeq;
+  const seq = browseGuard.next();
   if (!offset) $('browse-list').textContent = '加载中…';
   try {
     const r = await api('/api/browse', 'POST', { path: path || '', offset, limit: 120, query, dirsOnly:browseDirOnly });
-    if (seq !== browseSeq) return;  // 丢弃乱序回包，只渲染最后一次点击的目录
+    if (!browseGuard.isCurrent(seq)) return;  // 丢弃乱序回包，只渲染最后一次点击的目录
     browsePath = r.path;
     if (r.path && !browseRecent.includes(r.path)) {
       browseRecent.unshift(r.path);
@@ -224,7 +256,7 @@ async function renderBrowser(path, offset=0, query='') {
       list.appendChild(more);
     }
   } catch (err) {
-    if (seq !== browseSeq) return;
+    if (!browseGuard.isCurrent(seq)) return;
     $('browse-list').innerHTML = '';
     const p = document.createElement('p'); p.className = 'empty'; p.textContent = err.message;
     $('browse-list').appendChild(p);
@@ -239,7 +271,7 @@ $('btn-browse-current-folder').onclick = () => {
 };
 function closeBrowseModal() {
   clearTimeout(searchTimer);
-  ++browseSeq;
+  browseGuard.invalidate();
   closeModal('browse-modal'); browseTarget = null; browseDirOnly = false; browseSelection.clear();
 }
 $('browse-cancel').onclick = closeBrowseModal;
@@ -248,7 +280,7 @@ $('browse-ok').onclick = () => {
   if (browseMulti) {
     
     if (typed && typed !== browsePath) {
-      for (const p of typed.split(/\r?\n|,\s*(?=\/vol\d+\/)/).map(s => s.trim()).filter(Boolean)) {
+      for (const p of normalizePathList(typed)) {
         browseSelection.add(p);
       }
     }
@@ -256,7 +288,7 @@ $('browse-ok').onclick = () => {
     if (picked.length) {
       if (browseTarget === $('src-path')) {
 
-        sources = [...new Set([...sources, ...picked])];
+        sources = mergePaths(sources, picked);
         browseTarget.value = '';
         refreshSources();
       } else if (browseTarget === $('open-path')) {
@@ -283,12 +315,13 @@ $('browse-ok').onclick = () => {
 for (const [btnId, target, isDir, multi] of [
   ['btn-pick', $('open-path'), false, true],
   ['btn-pick-src', $('src-path'), false, true],
+  ['btn-pick-src-dir', $('src-path'), true, true],
   ['btn-pick-dest', $('extract-dest'), true, false],
   ['btn-pick-out', $('archive-out'), true, false],
 ]) {
   const btn = $(btnId);
   if (!btn) continue;
-  if (typeof app.pickFile === 'function') {
+  if (typeof app.pickUserFile === 'function' || typeof app.pickFile === 'function') {
     btn.onclick = async () => {
       if (btn.disabled) return;
       btn.disabled = true;
@@ -303,7 +336,7 @@ for (const [btnId, target, isDir, multi] of [
 
 $('browse-search').oninput = () => {
   const query = $('browse-search').value.trim();
-  ++browseSeq;
+  browseGuard.invalidate();
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => renderBrowser(browsePath,0,query),220);
 };

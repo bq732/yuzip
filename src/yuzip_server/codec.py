@@ -2,8 +2,12 @@
 
 import re
 
-# 7-Zip 无法解码的名字有两种表示：旧版映射到专用区 U+EF00+byte，26.x 透传原始字节（Python 解码成代理转义 U+DC80..DCFF）。
+# 无法解码的名字：旧版映射 U+EF00+byte，26.x 透传原始字节。
 PUA_BASE = 0xEF00
+
+def is_legacy_encoding(codec):
+    """是否传统代码页（utf-8/utf8/auto 之外）；空串归为传统，调用方保证非 None。"""
+    return codec.lower() not in ("utf-8", "utf8", "auto")
 
 def has_raw_bytes(name):
     """当名称携带的是无法解码的文件名字节而非文本时为 True。"""
@@ -14,7 +18,7 @@ def has_raw_bytes(name):
                for ch in name)
 
 def pua_escape(name):
-    """把名称里的原始字节暂存为专用区文本（U+EF00+byte）以便 JSON 编码；必须整名转换——旧式编码里某些字节本身合法 UTF-8，只改代理字符会丢字节。"""
+    """把原始字节暂存为 U+EF00+byte 的专用区文本以便 JSON 编码；必须整名转换。"""
     # ASCII 名不含代理转义字节，直接返回；列表里绝大多数条目走这条路径。
     if name.isascii():
         return name
@@ -45,10 +49,10 @@ def name_to_bytes(name):
 
 def fix_name(name, codec):
     """按选定代码页重新解码成员名（7-Zip 给出的名称可能是 PUA 或代理转义）。"""
-    if not codec or codec.lower() in ("utf-8", "utf8", "auto"):
+    if not codec or not is_legacy_encoding(codec):
         return pua_escape(name)
     try:
-        # 7-Zip 对 tar 按 latin-1、对 ZIP 按 cp437 解出的名字须先回写成字节，直接 UTF-8 编码再解码只会得到乱码。
+        # 7-Zip 解出的名字须先回写成字节，再按目标编码解码。
         return _archive_bytes(name).decode(codec)
     except (UnicodeDecodeError, LookupError):
         return pua_escape(name)
@@ -58,7 +62,7 @@ def looks_garbled(name):
     # ASCII 名既无 PUA/代理字符，也不含正则要求的 \x80-\xff 后继，直接判定。
     if name.isascii():
         return False
-    # 只认原始字节与典型 latin-1 mojibake：单凭框线字符会误伤合法 UTF-8 名（如 a─b.txt），触发错误的代码页猜测。
+    # 只认原始字节与典型 latin-1 mojibake，避免误伤合法 UTF-8 名。
     return has_raw_bytes(name) or bool(
         re.search(r"[ÃÂÐÑÒÓÔÕÖØÙÚÛÜÝÞß][\x80-\xff]", name)
     )
@@ -89,7 +93,7 @@ def score_decoded(text):
 CODEPAGE_PRIOR = {"gbk": 2, "big5": 1}
 
 def score_codepages(byte_names):
-    """用内置评分从候选代码页里挑出最能解释这批原始字节名的那个，返回 (最佳编码, 得分)；pick_codepage 与 repair_extracted_names 共用，避免两处各写一遍循环。"""
+    """用内置评分挑出最能解释原始字节名的代码页，返回 (最佳编码, 得分)。"""
     best, best_score = "", 0
     for codec in CODEPAGES:
         score = CODEPAGE_PRIOR.get(codec, 0)
@@ -122,7 +126,7 @@ def pick_codepage(names):
     return best
 
 def guess_codepage(entries):
-    """为含乱码名称（原始字节或 latin-1 误解码文本）挑选旧式代码页；与 Garbled 标记共用 looks_garbled（已去掉框线启发式，不误伤 a─b.txt）。"""
+    """为乱码名称挑选旧式代码页；与 Garbled 标记共用 looks_garbled。"""
     return pick_codepage([e.get("Path", "") for e in entries
                           if looks_garbled(e.get("Path", ""))])
 

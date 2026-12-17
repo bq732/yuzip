@@ -112,7 +112,7 @@
              <label class="check"><input id="once-carriers" type="checkbox">保留隐写载体</label>
              <p id="limit-summary" class="hint"></p>
            </details>
-           <label class="check switch"><input id="once-keep" type="checkbox">保留原始压缩包</label>
+           <label class="check switch"><input id="once-keep" type="checkbox">本次保留原包</label>
            <p class="warn hint" id="delete-warning" hidden>全部成功后将删除原包。选择性解压仍会保留。</p>
           </div>
           <div class="run-bar"><button id="precheck-cancel" class="ghost" hidden>取消预检</button><span id="sel-count" aria-live="polite"></span><button id="btn-extract" class="primary" disabled>解压全部</button></div>
@@ -129,7 +129,8 @@
         </div>
         <div class="src-row">
           <textarea id="src-path" rows="1" placeholder="粘贴文件或文件夹路径，每行一项" aria-label="文件或文件夹路径，每行一项"></textarea>
-          <button id="btn-pick-src" class="ghost" type="button" title="多选文件">选择来源</button>
+          <button id="btn-pick-src" class="ghost" type="button" title="多选文件">选文件</button>
+          <button id="btn-pick-src-dir" class="ghost" type="button" title="每次选择一个文件夹，可重复添加">选文件夹</button>
           <button id="btn-add-src" class="primary" type="button">添加</button>
         </div>
         <div class="chips" id="src-chips"></div>
@@ -166,7 +167,7 @@
           <div class="grow field">
             <label for="archive-out">输出文件</label>
             <span class="path-row">
-              <input id="archive-out" type="text" placeholder="留空则保存到第一个文件所在目录">
+              <input id="archive-out" type="text" placeholder="输出文件或以 / 结尾的目录，留空自动选择">
               <button id="btn-pick-out" class="ghost" type="button" title="选择保存目录">浏览…</button>
             </span>
           </div>
@@ -215,16 +216,32 @@
       <section class="card">
         <div class="card-head">
           <div class="head-main"><h2>密码库</h2></div>
-          <small>仅当前账号可见，点击保存后加入密码库</small>
+          <small>仅当前账号可见，点「保存」加入密码库</small>
         </div>
         <div class="vault-add">
           <input id="vault-pass" type="password" placeholder="密码" autocomplete="new-password" aria-label="密码">
-          <input id="vault-label" type="text" placeholder="备注（可选）" title="给这条密码起个短名字，方便在弹窗里挑选" aria-label="备注">
+          <input id="vault-label" type="text" placeholder="备注（可选）" title="方便在密码弹窗里认出来" aria-label="备注">
           <button id="btn-vault-add" class="primary" type="button">保存</button>
         </div>
         <div class="tree-tools"><input type="search" placeholder="搜索密码备注" id="vault-search" aria-label="搜索密码备注"><small id="vault-count"></small>
         <button class="ghost" id="vault-export">导出</button><button class="ghost" id="vault-import">导入</button><input type="file" accept=".json" id="vault-file" hidden></div>
         <div class="vault-list" id="vault-list"></div>
+      </section>
+
+      <section class="card authorizations">
+        <div class="card-head">
+          <div class="head-main"><h2>授权管理</h2></div>
+          <small id="grant-count">当前账号的目录权限</small>
+        </div>
+        <div class="grant-tools">
+          <input id="grant-path" type="text" aria-label="待授权目录" placeholder="输入目录路径，或留空使用选择器">
+          <button class="primary" id="grant-add" type="button" disabled>添加个人目录</button>
+          <button class="ghost" id="grant-shared" type="button" hidden>添加共享目录</button>
+          <button class="ghost" id="grant-refresh" type="button">刷新</button>
+        </div>
+        <p class="hint">文件可多选，文件夹每次选择一个。单文件授权不列在这里。共享目录由管理员管理，每个账号仍受自身文件权限限制。</p>
+        <p id="grant-status" class="hint" role="status"></p>
+        <ul id="grant-list" aria-label="已授权目录"></ul>
       </section>
 
       <section class="card">
@@ -283,7 +300,7 @@
             <label class="inline-field" for="set-recursive-limit">最多处理的内层压缩包数
               <input type="number" id="set-recursive-limit" min="1" max="10000" step="1" value="200" required inputmode="numeric" autocomplete="off" aria-describedby="recursive-limit-hint">
             </label>
-            <p class="hint" id="recursive-limit-hint">每个任务可处理 1–10000 个，默认 200 个。各层合计，普通文件不计入。超出时保留剩余压缩包和原包。</p>
+          <p class="hint" id="recursive-limit-hint">各层合计最多 1–10000 个（默认 200），只算压缩包；超出的保留。</p>
             <label class="inline-field" for="set-nested-budget">累计展开上限（MiB）
               <input type="number" id="set-nested-budget" value="0" min="0" max="1048576" step="1" required inputmode="numeric" autocomplete="off">
             </label>
@@ -293,10 +310,10 @@
             <label class="check"><input type="checkbox" id="set-pair-volumes"> 配对批量解压得到的分卷</label>
             <p class="hint">收集本批外包解出的 .001、.002 或 .part1.rar 等分卷，另建任务解到首卷旁。需额外暂存空间，保留来源包和分卷。</p>
             <label class="check"><input type="checkbox" id="set-hidden-archives" autocomplete="off" aria-describedby="hidden-archives-hint"> 识别并解压内层隐写包</label>
-            <p class="hint" id="hidden-archives-hint">按内容检查图片、音视频和无后缀等文件。扫描大量文件时可能较慢。</p>
+          <p class="hint" id="hidden-archives-hint">按内容识别图片、音视频、无后缀等文件里的压缩包；文件多时较慢。</p>
             <div id="hidden-carrier-options" hidden>
               <label class="check"><input type="checkbox" id="set-keep-carriers" autocomplete="off" aria-describedby="keep-carriers-hint"> 保留隐写载体</label>
-              <p class="hint" id="keep-carriers-hint">勾选后，清理中间压缩包时保留已成功解压的隐写载体；不勾选则随中间包一起清理，普通中间包不受影响。</p>
+            <p class="hint" id="keep-carriers-hint">勾选后保留隐写载体（如图片原文件）；普通中间包照常清理。</p>
             </div>
           </div>
         </div>

@@ -27,6 +27,8 @@ def json_safe(obj):
 
 def json_response(handler, code, obj):
     body = json.dumps(json_safe(obj), ensure_ascii=False).encode("utf-8")
+    # 标记响应已开始写，装饰器据此避免重复写 400。
+    handler._yz_responded = True
     handler.send_response(code)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(body)))

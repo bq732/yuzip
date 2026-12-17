@@ -13,7 +13,10 @@ function setup() {
       querySelectorAll: () => [], addEventListener() {} },
     document: { querySelectorAll: () => [], addEventListener() {}, hidden: false },
     cfg: { settings: { autoStartFromOpen: true } },
-    listing: null, listSeq: 0, sessionPassword: '', sessionPasswordPath: '',
+    listing: null, sessionPassword: '', sessionPasswordPath: '',
+    listGuard: (() => { let s = 0; return { next: () => ++s, isCurrent: x => x === s, invalidate: () => { s++; } }; })(),
+    normalizePathList: v => String(v || '').split(',').map(s => s.trim()).filter(Boolean),
+    mergePaths: (a, b) => [...new Set([...a, ...b])],
     cachedPasswordFor: () => ({ password: '', passwordEncoding: '' }),
     syncArchiveButton() {}, renderListing() {}, toast() {},
     showAlert: assert.fail, asks: [], jobs: [], probe: {}, result: {},
@@ -28,7 +31,7 @@ function setup() {
     if (ctx.result.needPassword) throw ctx.result;
     return { entries: [{ Path: 'hello' }], ...ctx.result };
   };
-  for (const mod of ['06-features', '07-listing', '11-archive']) {
+  for (const mod of ['06b-features', '07-listing', '11-archive']) {
     const file = path.join(__dirname, '../src/app_modules', mod + '.js');
     vm.runInContext(fs.readFileSync(file, 'utf8'), ctx, { filename: file });
   }
@@ -247,6 +250,7 @@ test('主题跟随飞牛，手动固定时忽略宿主变化', async () => {
 
 test('飞牛取消选择不补弹，接口失败仍可使用内置浏览器', async () => {
   const ctx = setup();
+  ctx.grantBusy = false;
   ctx.app = { pickFile: async () => [] };
   const file = path.join(__dirname, '../src/app_modules/12-browser.js');
   vm.runInContext(fs.readFileSync(file, 'utf8'), ctx);

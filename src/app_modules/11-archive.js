@@ -19,7 +19,17 @@ async function startExtractNow(automatic = false) {
   const originalListing = listing;
   extracting = true;
   syncExtractMode();
+  const dest = $('extract-dest').value.trim();
+  const options = onceOptions();
   try {
+    if (cfg?.canRequestAccess) {
+      const remove = currentSettings().deleteOriginal && !options.keepOriginal && listing?.selectAll;
+      if (!await ensureExtractAccess([path], dest, remove)) return;
+      if (extractSelection().length !== 1 || currentExtractPath() !== path || listing !== originalListing ||
+          dest !== $('extract-dest').value.trim() || options.keepOriginal !== onceOptions().keepOriginal) {
+        toast('来源或选项已变化，请重新提交'); return;
+      }
+    }
     try {
       const probe = await api('/api/probe', 'POST', { path });
       // 后缀兜底仅表尝试，读不出会明确失败
@@ -41,9 +51,9 @@ async function startExtractNow(automatic = false) {
       : null;
     if (sel && !members) { toast('请选择要解压的文件'); return; }
     const payload = {
-      path, dest: $('extract-dest').value.trim() || null,
+      path, dest: dest || null,
       codepage: $('codepage').value, overwrite: $('policy').value === 'overwrite',
-      autoRename: $('policy').value !== 'skip' && $('policy').value !== 'overwrite', options: onceOptions(),
+      autoRename: $('policy').value !== 'skip' && $('policy').value !== 'overwrite', options,
       threads: Number($('ex-threads').value), members,
       password: cached.password,
       passwordEncoding: cached.passwordEncoding
@@ -76,18 +86,18 @@ $('btn-extract').onclick = () => startExtractNow();
 // 浏览选入的包只留在 chip 里（显示文件名），输入框只放手输的路径
 let extractPicked = [];
 function extractTyped() {
-  return $('open-path').value.split(/\r?\n|,\s*(?=\/vol\d+\/)/).map(s => s.trim()).filter(Boolean);
+  return normalizePathList($('open-path').value);
 }
 function extractSelection() {
   // 手输路径优先，刚输入的那个包才排在第一位（打开/解压按它走）
-  return [...new Set([...extractTyped(), ...extractPicked])];
+  return mergePaths(extractTyped(), extractPicked);
 }
 // 单包操作（打开/解压/探测）都取第一个，与 chips 顺序一致
 function currentExtractPath() {
   return extractSelection()[0] || '';
 }
 function addExtractPicked(paths) {
-  extractPicked = [...new Set([...extractPicked, ...paths])];
+  extractPicked = mergePaths(extractPicked, paths);
 }
 function removeExtractAt(i) {
   const list = extractSelection();
@@ -152,6 +162,15 @@ function onExtractPrimary() {
     toast('已在批量模式，请在下方点击「批量解压」开始');
     return;
   }
+  if (cfg?.canRequestAccess) {
+    const seq = listGuard.next();
+    return ensureAccess({files:[paths[0]]}).then(ok => {
+      if (!ok || !listGuard.isCurrent(seq) || currentExtractPath() !== paths[0]) return;
+      extractStatKey = '';
+      loadExtractStats();
+      return doList();
+    });
+  }
   doList();
 }
 
@@ -180,16 +199,20 @@ async function onBatchExtract() {
   const cachedEnc = cachedPwd ? sessionPasswordEncoding : '';
   batchExtracting = true; syncExtractMode();
   try {
+    if (paths.length > 200) { toast('单批最多 200 个压缩包'); return; }
+    const options = onceOptions();
+    const dest = $('extract-dest').value.trim();
+    if (cfg?.canRequestAccess && !await ensureExtractAccess(paths, dest,
+        currentSettings().deleteOriginal && !options.keepOriginal)) return;
     const prePayload = {
       paths,
-      dest: $('extract-dest').value.trim() || null,
+      dest: dest || null,
       codepage: $('codepage').value,
       password: cachedPwd || '',
       passwordEncoding: cachedEnc || ''
     };
     let pre = null;
     try {
-      if (paths.length > 200) throw Error('单批最多 200 个压缩包');
       pre = {needPassword:false,wrongPassword:[],splitVolumes:[]};
       const cancel = $('precheck-cancel');
       let cancelled = false;
@@ -244,15 +267,16 @@ async function onBatchExtract() {
       
       setSessionPassword(password, encoding, paths[0]);
     }
-    if (JSON.stringify(paths) !== JSON.stringify(extractSelection())) {
+    if (JSON.stringify(paths) !== JSON.stringify(extractSelection()) ||
+        dest !== $('extract-dest').value.trim() || options.keepOriginal !== onceOptions().keepOriginal) {
       toast('来源已变化，请重新提交'); return;
     }
     const batchPayload = {
       paths,
-      dest: $('extract-dest').value.trim() || null,
+      dest: dest || null,
       codepage: $('codepage').value,
       password, passwordEncoding: encoding,
-      overwrite: $('policy').value === 'overwrite', autoRename: $('policy').value !== 'skip' && $('policy').value !== 'overwrite', options: onceOptions(),
+      overwrite: $('policy').value === 'overwrite', autoRename: $('policy').value !== 'skip' && $('policy').value !== 'overwrite', options,
       threads: Number($('ex-threads').value)
     };
     let res;
@@ -283,10 +307,12 @@ async function onBatchExtract() {
     syncExtractMode();
   }
 }
-function addSourcesFromInput() {
-  const vals = $('src-path').value.split(/\r?\n|,\s*(?=\/vol\d+\/)/).map(s => s.trim()).filter(Boolean);
+async function addSourcesFromInput() {
+  const input = $('src-path').value;
+  const vals = normalizePathList(input);
   if (!vals.length) return;
-  sources = [...new Set([...sources, ...vals])];
+  if (cfg?.canRequestAccess && (!await ensureAccess({sources:vals}) || input !== $('src-path').value)) return;
+  sources = mergePaths(sources, vals);
   $('src-path').value = ''; refreshSources();
 }
 $('btn-add-src').onclick = addSourcesFromInput;
@@ -316,19 +342,13 @@ let archivePwd = '';
 let archivePwdEnc = '';
 // 未就绪时同规则兜底：仅7z/zip可加密、仅zip可自定义编码
 
-const ZIP_LIKE = ['zip','jar','whl','apk','epub','docx','xlsx','pptx','odt','ods','odp'];
 // 单流单文件格式只能压一个文件，前后端均提前拦截
 const SINGLE_STREAM_FORMATS = ['xz', 'bz2', 'gz'];
-const VOLUME_OK_FORMATS = ['7z','zip','tar.gz','tgz','tar.bz2','tbz2','tar.xz','txz','jar','whl','apk','epub','docx','xlsx','pptx','odt','ods','odp'];
+// 格式基础能力：优先取后端 /api/config 下发的 archiveCapabilities（唯一口径），
+// 仅在配置未加载/缺项时回退到 06a-config.js 的同构兜底表。
 function formatCapabilities(fmt) {
-  if (cfg && cfg.archiveCapabilities && cfg.archiveCapabilities[fmt]) return cfg.archiveCapabilities[fmt];
-  return {
-    volume: VOLUME_OK_FORMATS.includes(fmt),
-    archiveCodepage: ZIP_LIKE.includes(fmt),
-    // 7-Zip 对 tar/gz/xz 的 -p 静默忽略，仅 7z/zip 真加密
-    password: fmt === '7z' || fmt === 'zip',
-    passwordEncoding: fmt === 'zip'
-  };
+  const table = (cfg && cfg.archiveCapabilities) || FALLBACK_CONFIG.archiveCapabilities;
+  return table[fmt] || { volume: false, archiveCodepage: false, password: false, passwordEncoding: false };
 }
 
 function selectedVolumeValue() {
@@ -347,8 +367,9 @@ function applyVolumePreset() {
   $('volume-custom').hidden = !custom;
   if (custom) $('volume-size').focus();
 }
-// 约束与 do_archive 分支对应：传统编码ZIP不支持加密/分卷，加密ZIP不支持分卷
-function archiveCaps() {
+// 结合当前表单状态（文件名编码 / 已设密码）后的实际可用能力，约束与 do_archive 分支对应：
+// 传统编码ZIP不支持加密/分卷，加密ZIP不支持分卷。
+function capabilities() {
   const fmt = $('archive-fmt') ? $('archive-fmt').value : '7z';
   const base = formatCapabilities(fmt);
   const legacyCp = !!base.archiveCodepage && !!$('archive-codepage').value;
@@ -360,19 +381,15 @@ function archiveCaps() {
     passwordEncoding: base.passwordEncoding && !legacyCp
   };
 }
-function syncArchiveFormatOptions(opts) {
-  // 自动重置已由置灰表达，不再重复弹 toast
-  const quiet = !!(opts && opts.quiet);
-  const fmt = $('archive-fmt') ? $('archive-fmt').value : '7z';
-  const fmtCaps = formatCapabilities(fmt);
-  const volume = $('volume'), cp = $('archive-codepage'), pwdBtn = $('btn-archive-pwd');
+// 按格式能力清理表单里不再成立的取值（否则置灰控件仍按旧值提交），返回需要提示的说明与判定依据。
+function resetInvalidArchiveOptions(fmtCaps) {
   const notes = [];
-  // 先清新状态下不成立的取值，否则置灰控件仍按旧值提交
+  const volume = $('volume'), cp = $('archive-codepage');
+  // 不支持分卷时清空输入，避免旧值留到下次切换
+  const clearVolume = () => { volume.value = '0'; $('volume-size').value = ''; applyVolumePreset(); };
   if (!fmtCaps.archiveCodepage && cp.value) { cp.value = ''; notes.push('文件名编码已重置为自动'); }
   const legacyCp = !!fmtCaps.archiveCodepage && !!cp.value;
   const zip = fmtCaps.passwordEncoding;
-  // 不支持分卷时清空输入，避免旧值留到下次切换
-  const clearVolume = () => { volume.value = '0'; $('volume-size').value = ''; applyVolumePreset(); };
   if (!fmtCaps.volume && volumeSelected()) {
     clearVolume(); notes.push('该格式不支持分卷，已改为不分卷');
   }
@@ -390,26 +407,36 @@ function syncArchiveFormatOptions(opts) {
     notes.push('当前格式不支持加密，已清除密码');
   }
   if (!fmtCaps.passwordEncoding) archivePwdEnc = '';
-  const caps = archiveCaps();
+  return { notes, legacyCp, zip };
+}
+
+// 分卷/密码按钮的置灰原因文案：按「格式本身不支持 → 传统编码 → 加密 ZIP」的优先序给出。
+function archiveOptionTitles(fmt, fmtCaps, legacyCp, zip) {
   const volTitle = !fmtCaps.volume
     ? (fmt === 'tar' ? 'tar 格式本身无法分卷' : '该格式不支持分卷，请改用 7z 或 zip')
     : legacyCp ? '非 UTF-8 文件名的 ZIP 不支持分卷'
     : (zip && archivePwd) ? '加密 ZIP 不支持分卷，如需分卷请先清除密码或改用 7z' : '';
-  setMuted(volume, !caps.volume, volTitle);
-  
-  $('volume-size').disabled = !caps.volume;
-  $('volume-unit').disabled = !caps.volume;
-  setMuted(cp, !caps.archiveCodepage, caps.archiveCodepage ? '' : '非 UTF-8 文件名编码仅支持 ZIP');
   const pwdTitle = !fmtCaps.password
     ? '当前格式不支持加密，请改用 7z 或 zip'
     : legacyCp ? '非 UTF-8 文件名的 ZIP 由内置写入器生成，不支持加密'
     : '设置压缩密码或选择密码库中的密码';
+  return { volTitle, pwdTitle };
+}
+
+// 把 caps 与置灰文案落到各控件上。
+function applyArchiveOptionWidgets(caps, titles) {
+  const volume = $('volume'), cp = $('archive-codepage'), pwdBtn = $('btn-archive-pwd');
+  const { volTitle, pwdTitle } = titles;
+  setMuted(volume, !caps.volume, volTitle);
+  $('volume-size').disabled = !caps.volume;
+  $('volume-unit').disabled = !caps.volume;
+  setMuted(cp, !caps.archiveCodepage, caps.archiveCodepage ? '' : '非 UTF-8 文件名编码仅支持 ZIP');
   // 按钮自置灰；其余在父级，语义不同不套 setMuted
   pwdBtn.disabled = !caps.password;
   pwdBtn.classList.toggle('is-muted', !caps.password);
   pwdBtn.title = pwdTitle;
   // 密码编码控件由 askPassword 初始化，这里不改写以免压缩/解压页共用串状态
-  
+
   const tip = $('file-fmt-tip');
   if (tip) { tip.textContent = volTitle; tip.hidden = caps.volume; }
   const wrap = $('src-chips');
@@ -417,6 +444,16 @@ function syncArchiveFormatOptions(opts) {
     chip.classList.toggle('cant-volume', !caps.volume);
     chip.title = caps.volume ? (chip.dataset.path || '') : volTitle;
   }
+}
+
+function syncArchiveFormatOptions(opts) {
+  // 自动重置已由置灰表达，不再重复弹 toast
+  const quiet = !!(opts && opts.quiet);
+  const fmt = $('archive-fmt') ? $('archive-fmt').value : '7z';
+  const fmtCaps = formatCapabilities(fmt);
+  const { notes, legacyCp, zip } = resetInvalidArchiveOptions(fmtCaps);
+  const caps = capabilities();
+  applyArchiveOptionWidgets(caps, archiveOptionTitles(fmt, fmtCaps, legacyCp, zip));
   if (notes.length && !quiet) toast(notes.join('；'));
   return caps;
 }
@@ -431,7 +468,7 @@ $('btn-archive-pwd').onclick = () => {
     const had = !!archivePwd;
     archivePwd = pwd || '';
     // 空密码即不加密，编码一并清掉；非 zip 固定 UTF-8，避免保留误选
-    archivePwdEnc = (archivePwd && archiveCaps().passwordEncoding) ? (encoding || '') : '';
+    archivePwdEnc = (archivePwd && capabilities().passwordEncoding) ? (encoding || '') : '';
     syncArchivePwdButton();
     // 先给本次操作的反馈；随后回算分卷若另有提示，会覆盖成更紧急的那条
     if (archivePwd) toast('压缩密码已设置');
@@ -445,9 +482,19 @@ $('btn-archive').onclick = async () => {
   // 慢网双击会起两个任务写同一输出文件，故防重
   if (archiving) return;
   const out = $('archive-out').value.trim();
-  const typed = $('src-path').value.split(/\r?\n|,\s*(?=\/vol\d+\/)/).map(s => s.trim()).filter(Boolean);
-  const allSources = [...new Set([...sources, ...typed])];
+  const typed = normalizePathList($('src-path').value);
+  const allSources = mergePaths(sources, typed);
   if (!allSources.length) { toast('请先添加要压缩的文件或文件夹'); return; }
+  if (cfg?.canRequestAccess) {
+    const first = allSources[0];
+    const destination = out || parentPath(first) + '/';
+    const ok = await ensureAccess({sources:allSources, output:destination});
+    if (!ok || archiving) return;
+    if (out !== $('archive-out').value.trim() ||
+        JSON.stringify(allSources) !== JSON.stringify(mergePaths(sources,normalizePathList($('src-path').value)))) {
+      toast('压缩路径已变化，请重新提交'); return;
+    }
+  }
   // xz/bz2/gz 遇目录/多源会报退出码2，提前拦截并给建议
   
   const curFmt = $('archive-fmt').value;
@@ -470,7 +517,7 @@ $('btn-archive').onclick = async () => {
     }
   }
   // 置灰项不再提交，避免后端按无效组合报错
-  const caps = archiveCaps();
+  const caps = capabilities();
   const volume = caps.volume ? selectedVolumeValue() : '';
   
   const volRaw = ($('volume').value === 'custom') ? ($('volume-size').value || '').trim() : '';
@@ -481,8 +528,9 @@ $('btn-archive').onclick = async () => {
   sources = allSources; $('src-path').value = ''; refreshSources();
   archiving = true; $('btn-archive').disabled = true;
   try {
+    const output = out || defaultOut();
     await startJob('/api/archive', {
-      sources: allSources, output: out || defaultOut(), fmt: $('archive-fmt').value,
+      sources: allSources, output, fmt: $('archive-fmt').value,
       level: Number($('level').value), threads: Number($('ar-threads').value),
       volume: volume,
       password: caps.password ? (archivePwd || null) : null,
