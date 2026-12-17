@@ -14,10 +14,10 @@ function updateDestination() {
   $('delete-warning').hidden = $('once-keep').checked;
   $('once-nested').hidden = !$('once-recursive').checked;
   $('once-nested').querySelector('summary').textContent = '嵌套选项 · ' +
-    ($('once-clean').checked ? '删除中间包' : '保留中间包') +
+    ($('once-clean').checked ? '清理中间包' : '保留中间包') +
     ($('once-protect-resources').checked ? ' · 跳过资源目录' : '') +
     ($('once-pair-volumes').checked ? ' · 配对分卷' : '') +
-    ($('once-hidden').checked ? ' · 识别隐藏包' : '');
+    ($('once-hidden').checked ? ' · 识别隐写包' : '');
   $('once-carriers').parentElement.hidden = !$('once-hidden').checked;
   $('once-carriers').disabled = !$('once-clean').checked;
 }
@@ -170,7 +170,7 @@ function updateFoldSummaries() {
       summary.textContent = vaultLoaded ? vault.length + ' 条记录' : '当前账号的密码';
     } else if (card.querySelector('#set-recursive')) {
       summary.textContent = (s.recursiveExtract ? s.recursiveDepth + ' 层 · ' + s.recursiveLimit +
-        ' 个包' + (s.cleanupNested ? ' · 清理中间包' : '') : '未开启内层解压') +
+        ' 个包' + (s.cleanupNested ? ' · 清理中间包' : '') : '递归关闭') +
         (s.deleteOriginal ? ' · 全部成功后删除原包' : ' · 保留原包');
     } else {
       summary.textContent = (s.autoPassword ? '自动尝试开启' : '自动尝试关闭') +
