@@ -23,6 +23,7 @@ fi
 # 缺省与 cmd-main 一致，绝不落到 /。
 SELF_DIR="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)"
 APPDEST="${TRIM_APPDEST:-$SELF_DIR}"
+[ -n "$APPDEST" ] || APPDEST="${TRIM_PKGVAR:-}"
 PKGVAR="${TRIM_PKGVAR:-/tmp/YuZip-var}"
 
 # 两种选择都清运行态（含自定义 SOCKET_PATH）。

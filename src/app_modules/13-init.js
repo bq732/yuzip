@@ -1,7 +1,7 @@
 // —— 职责：事件绑定与初始化 ——
 $('open-path').addEventListener('input', invalidateListing);
 $('open-path').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') { e.preventDefault(); onExtractPrimary(); }
+  if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); onExtractPrimary(); }
 });
 
 for (const id of ['alert-modal', 'browse-modal', 'vault-edit-modal', 'size-confirm-modal']) {

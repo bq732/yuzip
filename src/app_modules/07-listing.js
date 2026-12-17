@@ -1,7 +1,7 @@
 // —— 职责：列目录与日志/大小格式化 ——
 function invalidateListing() {
   // 手动改路径视为脱离文件管理器来源，清掉来源标记让提示回到通用文案
-  if (typeof clearAutoStartPending === 'function') clearAutoStartPending();
+  clearAutoStartPending();
   const hint = $('path-hint');
   if (hint && hint.dataset.source) delete hint.dataset.source;
   
@@ -11,7 +11,7 @@ function invalidateListing() {
   }
   if (listing) { listing = null; renderListing(); }
   
-  if (typeof renderExtractChips === 'function') renderExtractChips();
+  renderExtractChips();
 }
 
 

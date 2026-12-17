@@ -40,7 +40,7 @@ def name_to_bytes(name):
     except UnicodeEncodeError:
         return name.encode("cp437", "replace")
 
-def fix_name(name, codec, from_bytes=False):
+def fix_name(name, codec):
     """按选定代码页重新解码成员名（7-Zip 给出的名称可能是 PUA 或代理转义）。"""
     if not codec or codec.lower() in ("utf-8", "utf8", "auto"):
         return pua_escape(name)

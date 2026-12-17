@@ -34,8 +34,6 @@ def _zip_entries_from_sources(sources):
 
 def _deflate_stream(job, full, level, emit):
     """流式 deflate 单个文件，emit 负责写出压缩块；返回 (crc, usize, csize)。"""
-    import zlib
-
     co = zlib.compressobj(level, zlib.DEFLATED, -15)
     crc = usize = csize = 0
     with open(full, "rb") as sf:
@@ -56,21 +54,14 @@ def _deflate_stream(job, full, level, emit):
         emit(tail)
     return crc & 0xFFFFFFFF, usize, csize + len(tail)
 
-def zip_archive_with_codec(job, sources, out, codec, level=6, volume=None):
-    """用 Python 直接写 ZIP 头，使成员名保持 GBK/Big5 等原始字节（UTF-8 标志位清零）。"""
-    try:
-        "测试".encode(codec)
-    except (UnicodeEncodeError, LookupError):
-        raise ValueError("无效的文件名编码: %s" % codec)
-    if volume and volume not in ("0", "0b", "0k", "0m", "0g"):
-        raise ValueError("传统编码 ZIP 不支持分卷；如需分卷请选择 UTF-8 或 7z 格式")
 
+def _prepare_entries(sources, count_msg, size_msg):
+    """展开源路径并校验 32 位 ZIP 头限制，供两种写入口共用。"""
     entries = _zip_entries_from_sources(sources)
     if not entries:
         raise ValueError("没有可压缩的文件")
-    # 传统 ZIP 尾部 32 位大小/偏移，越界直接拒绝，不写 ZIP64。
     if len(entries) > 65535:
-        raise ValueError("文件数量超过 65535 个，GBK 编码的 ZIP 无法记录；请改用 UTF-8 编码或 7z 格式")
+        raise ValueError(count_msg)
     total_bytes = 0
     for full, _arc, is_dir in entries:
         if is_dir:
@@ -80,7 +71,24 @@ def zip_archive_with_codec(job, sources, out, codec, level=6, volume=None):
         except OSError:
             pass
         if total_bytes > 0xFFFFFFFE:
-            raise ValueError("总大小超过 4 GB，GBK 编码的 ZIP 无法记录；请改用 UTF-8 编码或 7z 格式")
+            raise ValueError(size_msg)
+    return entries
+
+
+def zip_archive_with_codec(job, sources, out, codec, level=6, volume=None):
+    """用 Python 直接写 ZIP 头，使成员名保持 GBK/Big5 等原始字节（UTF-8 标志位清零）。"""
+    try:
+        "测试".encode(codec)
+    except (UnicodeEncodeError, LookupError):
+        raise ValueError("无效的文件名编码: %s" % codec)
+    if volume and volume not in ("0", "0b", "0k", "0m", "0g"):
+        raise ValueError("传统编码 ZIP 不支持分卷；如需分卷请选择 UTF-8 或 7z 格式")
+
+    # 传统 ZIP 尾部 32 位大小/偏移，越界直接拒绝，不写 ZIP64。
+    entries = _prepare_entries(
+        sources,
+        "文件数量超过 65535 个，GBK 编码的 ZIP 无法记录；请改用 UTF-8 编码或 7z 格式",
+        "总大小超过 4 GB，GBK 编码的 ZIP 无法记录；请改用 UTF-8 编码或 7z 格式")
     total = max(1, len(entries))
     level = max(1, min(9, int(level or 6)))
 
@@ -98,8 +106,6 @@ def zip_archive_with_codec(job, sources, out, codec, level=6, volume=None):
             "method": "raw-zip-headers(deflate)", "count": len(entries)}
 
 def _write_zip(fh_path, entries, codec, level, job, total):
-    import struct
-
     with open(fh_path, "wb") as fh:
         central = []
         for i, (full, arc, is_dir) in enumerate(entries):
@@ -135,7 +141,7 @@ def _write_zip(fh_path, entries, codec, level, job, total):
         cd_start = fh.tell()
         for name, crc, csize, usize, offset, dtime, ddate, is_dir in central:
             method = 0 if is_dir else 8
-                # 创建者设为 UNIX (3)，external_attr 才能携带真实 mode 位。
+            # 创建者设为 UNIX (3)，external_attr 才能携带真实 mode 位。
             made_by = (3 << 8) | 20
             ext_attr = ((0o40755 if is_dir else 0o100644) & 0xFFFF) << 16
             fh.write(struct.pack("<4s6H3L5H2L", b"PK\x01\x02", made_by, 20, 0, method,
@@ -147,29 +153,16 @@ def _write_zip(fh_path, entries, codec, level, job, total):
 
 def zip_archive_aes(job, sources, out, password, encoding="gbk", level=6):
     """用 WinZip AES-256 写加密 ZIP，密码按指定编码派生密钥；7-Zip 的 -p 只按 UTF-8 派生，与老工具互操作只能自写：method=99 + 0x9901(strength=3)，每成员 salt16+verifier2+AES-CTR+HMAC-SHA1(10)。"""
-    import struct
-
     try:
         pwbytes = password.encode(encoding)
     except (UnicodeEncodeError, LookupError):
         raise ValueError("密码编码 %s 无效或无法表示输入的密码" % encoding)
 
-    entries = _zip_entries_from_sources(sources)
-    if not entries:
-        raise ValueError("没有可压缩的文件")
     # 与传统编码 ZIP 同样的 32 位头部限制，不写 ZIP64。
-    if len(entries) > 65535:
-        raise ValueError("文件数量超过 65535 个；请减少文件或改用 7z 格式")
-    total_bytes = 0
-    for full, _arc, is_dir in entries:
-        if is_dir:
-            continue
-        try:
-            total_bytes += os.path.getsize(full)
-        except OSError:
-            pass
-        if total_bytes > 0xFFFFFFFE:
-            raise ValueError("总大小超过 4 GB；请改用 7z 格式")
+    entries = _prepare_entries(
+        sources,
+        "文件数量超过 65535 个；请减少文件或改用 7z 格式",
+        "总大小超过 4 GB；请改用 7z 格式")
     total = max(1, len(entries))
     level = max(1, min(9, int(level or 6)))
     # WinZip AES-256：salt 16 字节，派生 66 字节 = key32 + mac32 + verifier2。
@@ -210,15 +203,15 @@ def zip_archive_aes(job, sources, out, password, encoding="gbk", level=6):
                     enc = ctr.decrypt(data)
                     hm.update(enc)
                     fh.write(enc)
-                crc, _usize, deflated = _deflate_stream(job, full, level, _emit)
+                crc, usize, deflated = _deflate_stream(job, full, level, _emit)
                 csize = len(salt) + len(verifier) + deflated
                 fh.write(hm.digest()[:10])
                 csize += 10
                 end = fh.tell()
                 fh.seek(offset + 14)
-                fh.write(struct.pack("<3L", crc, csize, st.st_size))
+                fh.write(struct.pack("<3L", crc, csize, usize))
                 fh.seek(end)
-                central.append((name, crc, csize, st.st_size, offset, dtime, ddate, False, len(aes_extra)))
+                central.append((name, crc, csize, usize, offset, dtime, ddate, False, len(aes_extra)))
                 _job_progress(job, int((i + 1) * 100 / total))
                 _job_log(job, arc)
 

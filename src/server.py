@@ -3,10 +3,12 @@
 """YuZip 后端：fnOS 网关后的 Unix-socket HTTP 服务，仅用标准库；旧式编码名的 ZIP 走 zipfile 以便按代码页修复乱码。"""
 
 import bisect
+import base64
 import collections
 import contextlib
 import ctypes
 import ctypes.util
+import glob
 import queue as _queue
 import hashlib
 import hmac

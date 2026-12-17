@@ -1,6 +1,9 @@
 // —— 职责：成员树构建、勾选态与渲染 ——
 let treeRoot = null;
-let treeStates = new Map(); 
+let treeNodes = new Map();
+let treeCountsStale = false;
+// 按路径读取节点勾选态的自定义视图：始终由节点计数或全选标志实时推导
+const treeStates = { get(path) { const n = treeNodes.get(path); return n ? nodeState(n) : undefined; } };
 // 复用 Collator，万级成员每次新建太贵
 const NAME_COLLATOR = new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' });
 
@@ -13,7 +16,9 @@ function entryShownPath(e) {
   return raw.replace(/\\/g, '/');
 }
 function buildEntryTree(entries) {
-  const root = { name: '', path: '', folder: true, entry: null, children: new Map(), _expanded: true };
+  treeNodes = new Map();
+  const root = { name: '', path: '', folder: true, entry: null, children: new Map(), _expanded: true, _parent: null };
+  const expandTop = entries.length <= 200;
   for (const e of entries) {
     const full = entryShownPath(e);
     const parts = full.split('/').filter(Boolean);
@@ -24,8 +29,9 @@ function buildEntryTree(entries) {
       let child = node.children.get(part);
       if (!child) {
         child = { name: part, path: acc, folder: isLast ? !!e.Folder : true,
-                  entry: isLast ? e : null, children: new Map(), _expanded: i === 0 };
+                  entry: isLast ? e : null, children: new Map(), _expanded: expandTop && i === 0, _parent: node };
         node.children.set(part, child);
+        treeNodes.set(acc, child);
       } else if (isLast && e.Folder) {
         child.folder = true; child.entry = e;
       }
@@ -33,6 +39,7 @@ function buildEntryTree(entries) {
     });
   }
   computeNodeSizes(root);
+  initTreeSelection(root);
   return root;
 }
 
@@ -53,17 +60,17 @@ function computeNodeSizes(root) {
     let childSum = 0;
     for (const c of node.children.values()) childSum += c._size || 0;
     const own = node.entry ? (Number(node.entry.Size) || 0) : 0;
-    node._size = own || childSum;
+    node._size = (node.children.size ? 0 : own) + childSum;
   }
   return root._size || 0;
 }
-// 用迭代版，递归在深目录会爆栈
+// 只收集叶子（文件名），目录自身不进入 selected/提交成员；迭代防深目录爆栈。
 function treePaths(node, out) {
   const stack = [node];
   while (stack.length) {
     const n = stack.pop();
-    out.push(n.path);
-    for (const c of n.children.values()) stack.push(c);
+    if (n.children.size) for (const c of n.children.values()) stack.push(c);
+    else if (!n.folder) out.push(n.path);
   }
   return out;
 }
@@ -72,104 +79,102 @@ function allTreePaths() {
   if (treeRoot) for (const c of treeRoot.children.values()) treePaths(c, out);
   return out;
 }
-// 显式栈后序遍历算全树勾选态：避免重复走子树、深目录爆栈
-
-function allTreeStates(selectedSet) {
-  const set = selectedSet || new Set(listing.selected);
-  const states = new Map();
-  if (!treeRoot) return states;
-  
+// 建树/全选切换后一次性初始化每个节点的可选叶子数与已选数，之后勾选只做局部增量更新
+function initTreeSelection(root) {
+  if (listing && !(listing.selected instanceof Set)) listing.selected = new Set(listing.selected || []);
+  const set = (listing && listing.selected) || new Set();
+  const all = !!(listing && listing.selectAll);
   const stack = [];
-  
-  const base = (n) => (n.children.size ? 0 : 1);
-  for (const c of treeRoot.children.values()) {
-    const u = base(c);
-    stack.push([c, false, u, (u && set.has(c.path)) ? 1 : 0]);
-  }
+  if (root) stack.push([root, false]);
   while (stack.length) {
     const top = stack[stack.length - 1];
     const node = top[0];
     if (!top[1]) {
       top[1] = true;
-      for (const c of node.children.values()) {
-        const u = base(c);
-        stack.push([c, false, u, (u && set.has(c.path)) ? 1 : 0]);
-      }
+      for (const c of node.children.values()) stack.push([c, false]);
       continue;
     }
     stack.pop();
-    let total = top[2], hits = top[3];
-    for (const c of node.children.values()) {
-      
-      total += c._treeTotal || 0;
-      hits += c._treeHits || 0;
+    if (node.children.size) {
+      let total = 0, hits = 0;
+      for (const c of node.children.values()) { total += c._leafTotal || 0; hits += c._checkedCount || 0; }
+      node._leafTotal = total; node._checkedCount = hits;
+    } else {
+      const total = node.folder ? 0 : 1;
+      node._leafTotal = total;
+      node._checkedCount = total && (all || set.has(node.path)) ? 1 : 0;
     }
-    node._treeTotal = total; node._treeHits = hits;
-    states.set(node.path, hits === 0 ? 'unchecked' : (hits === total ? 'checked' : 'partial'));
   }
-  return states;
+  treeCountsStale = false;
 }
-function treeCheckedState(node, states) {
-  return states.get(node.path) || 'unchecked';
-}
-function displayName(node) {
-  return node.name;
-}
-function displayPath(node) {
-  return node.path || displayName(node);
-}
-function nodeSize(node) {
-  // 读建树时缓存的大小，避免逐行重复递归
-  return node._size || 0;
+function nodeState(node) {
+  if (!node || !node._leafTotal) return 'unchecked';
+  if (listing && listing.selectAll) return 'checked';
+  if (treeCountsStale || !listing || !listing.selected || !listing.selected.size) return 'unchecked';
+  return node._checkedCount === 0 ? 'unchecked' : (node._checkedCount === node._leafTotal ? 'checked' : 'partial');
 }
 
 function totalExtractSize() {
   if (!treeRoot) return 0;
   let total = 0;
-  for (const c of treeRoot.children.values()) total += nodeSize(c);
+  for (const c of treeRoot.children.values()) total += c._size || 0;
   return total;
 }
 function setNodeChecked(node, checked) {
-  const paths = treePaths(node, []);
-  const set = new Set(listing.selected);
-  for (const p of paths) checked ? set.add(p) : set.delete(p);
-  // 7-Zip 收到目录名会展开整棵子树。只有所有子项都选中时才提交目录名。
-  const parents = [];
-  let current = treeRoot;
-  for (const part of node.path.split('/')) {
-    if (current !== treeRoot) parents.push(current);
-    current = current.children.get(part);
+  if (!listing || !node) return;
+  if (!(listing.selected instanceof Set)) listing.selected = new Set(listing.selected || []);
+  if (listing.selectAll) {
+    listing.selected = new Set(allTreePaths());
+    listing.selectAll = false;
+    initTreeSelection(treeRoot);
+  } else if (treeCountsStale) {
+    initTreeSelection(treeRoot);
   }
-  for (const parent of parents.reverse()) {
-    if (checked && [...parent.children.values()].every(c => set.has(c.path))) set.add(parent.path);
-    else set.delete(parent.path);
+  const set = listing.selected;
+  const touched = [];
+  const stack = [node];
+  while (stack.length) {
+    const n = stack.pop();
+    touched.push(n);
+    for (const c of n.children.values()) stack.push(c);
   }
-  listing.selected = [...set];
-  // 只更新受影响节点，避免大包每次点击全树重建
-  refreshTreeChecks();
+  const old = node._checkedCount;
+  for (const n of touched) {
+    if (!n.children.size && !n.folder) checked ? set.add(n.path) : set.delete(n.path);
+    n._checkedCount = checked ? n._leafTotal : 0;
+  }
+  const delta = node._checkedCount - old;
+  if (delta) for (let p = node._parent; p; p = p._parent) p._checkedCount += delta;
+  for (const n of touched) updateRowState(n);
+  for (let p = node._parent; p; p = p._parent) updateRowState(p);
+  syncTreeHeader();
 }
 
-// states 可由调用方传入，避免重复全树遍历与分配
-function refreshTreeChecks(states) {
-  states = states || allTreeStates();
-  treeStates = states;
+function applyRowState(row, node) {
+  const sel = row && row._sel;
+  if (!sel || !node) return;
+  const st = nodeState(node);
+  const next = st === 'checked', ind = st === 'partial';
+  if (sel.checked !== next) sel.checked = next;
+  if (sel.indeterminate !== ind) sel.indeterminate = ind;
+}
+function updateRowState(node) {
+  if (node && node._row) applyRowState(node._row, node);
+}
+// 只同步当前可见行，不重算全树状态。
+function refreshTreeChecks() {
   for (const row of $('filelist').querySelectorAll('.tree-row')) {
-    const st = states.get(row.dataset.path);
-    if (!st) continue;
-    const sel = row._sel;
-    if (!sel) continue;
-    sel.checked = st === 'checked'; sel.indeterminate = st === 'partial';
+    applyRowState(row, treeNodes.get(row.dataset.path));
   }
   syncTreeHeader();
 }
 
 function syncTreeHeader() {
-  const states = treeStates;
-  let all = states.size > 0, any = false;
-  for (const st of states.values()) {
-    if (st !== 'checked') all = false;
-    if (st !== 'unchecked') any = true;
-  }
+  const total = (treeRoot && treeRoot._leafTotal) || 0;
+  const all = !!(listing && total && (listing.selectAll ||
+    (!treeCountsStale && treeRoot._checkedCount === total)));
+  const any = !!(listing && total && (listing.selectAll ||
+    (!treeCountsStale && treeRoot._checkedCount > 0)));
   const selAll = $('sel-all');
   if (selAll) {
     selAll.checked = all;
@@ -178,7 +183,7 @@ function syncTreeHeader() {
   syncExtractMode();
   updateSelCount();
 }
-function makeTreeRow(node, depth, states, sel) {
+function makeTreeRow(node, depth, sel) {
   const row = document.createElement('div');
   row.className = 'file-row tree-row';
   row.dataset.path = node.path;
@@ -186,8 +191,10 @@ function makeTreeRow(node, depth, states, sel) {
   row.style.paddingLeft = (6 + depth * 16) + 'px';
   // 缓存行内引用，避免勾选/展开时再 querySelector 整树
   if (!sel) { sel = document.createElement('input'); sel.type = 'checkbox'; }
-  sel.setAttribute('aria-label', '选择 ' + displayName(node));
-  const st = treeCheckedState(node, states);
+  const emptyDir = node.folder && !node._leafTotal;
+  sel.disabled = !!emptyDir;
+  sel.setAttribute('aria-label', '选择 ' + node.name);
+  const st = nodeState(node);
   sel.checked = st === 'checked'; sel.indeterminate = st === 'partial';
   sel.onchange = () => setNodeChecked(node, sel.checked);
   row.appendChild(sel);
@@ -196,7 +203,7 @@ function makeTreeRow(node, depth, states, sel) {
     tog.textContent = node._expanded ? '▾' : '▸';
     tog.setAttribute('role', 'button');
     tog.setAttribute('tabindex', '0');
-    tog.setAttribute('aria-label', (node._expanded ? '折叠 ' : '展开 ') + displayName(node));
+    tog.setAttribute('aria-label', (node._expanded ? '折叠 ' : '展开 ') + node.name);
     tog.onclick = () => toggleTreeNode(node);
     tog.onkeydown = (e) => {
       if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleTreeNode(node); }
@@ -205,13 +212,13 @@ function makeTreeRow(node, depth, states, sel) {
   row.appendChild(tog);
   const name = document.createElement('span');
   name.className = 'file-name' + (node.folder ? ' folder' : '') + (node.entry && node.entry.Garbled ? ' bad' : '');
-  name.textContent = displayName(node);
+  name.textContent = node.name;
   
-  name.title = displayPath(node);
-  name.onclick = () => { sel.checked = !sel.checked; sel.onchange(); };
+  name.title = node.path || node.name;
+  name.onclick = () => { if (sel.disabled) return; sel.checked = !sel.checked; sel.onchange(); };
   row.appendChild(name);
   const sz = document.createElement('span'); sz.className = 'file-size muted';
-  sz.textContent = humanSize(nodeSize(node));
+  sz.textContent = humanSize(node._size || 0);
   row.appendChild(sz);
   row._sel = sel;
   node._row = row;
@@ -240,7 +247,7 @@ function toggleTreeNode(node) {
   const tog = row.querySelector('.tree-toggle');
   if (tog) {
     tog.textContent = node._expanded ? '▾' : '▸';
-    tog.setAttribute('aria-label', (node._expanded ? '折叠 ' : '展开 ') + displayName(node));
+    tog.setAttribute('aria-label', (node._expanded ? '折叠 ' : '展开 ') + node.name);
   }
   if (!node._expanded || !node.children.size) return;
   const frag = document.createDocumentFragment();
@@ -248,7 +255,7 @@ function toggleTreeNode(node) {
   for (const c of sortKids(node).reverse()) stack.push([c, depth + 1]);
   while (stack.length) {
     const [n, d] = stack.pop();
-    frag.appendChild(makeTreeRow(n, d, treeStates));
+    frag.appendChild(makeTreeRow(n, d));
     if (n.children.size && n._expanded) {
       for (const c of sortKids(n).reverse()) stack.push([c, d + 1]);
     }
@@ -261,15 +268,13 @@ function toggleTreeNode(node) {
 function renderTree() {
   const fl = $('filelist'); const top = fl.scrollTop;
   fl.innerHTML = '';
-  const states = allTreeStates();
-  treeStates = states;
   const frag = document.createDocumentFragment();
   
   const stack = [];
   for (const c of sortKids(treeRoot).reverse()) stack.push([c, 0]);
   while (stack.length) {
     const [node, depth] = stack.pop();
-    frag.appendChild(makeTreeRow(node, depth, states));
+    frag.appendChild(makeTreeRow(node, depth));
     if (node.children.size && node._expanded) {
       for (const c of sortKids(node).reverse()) stack.push([c, depth + 1]);
     }
@@ -284,13 +289,15 @@ function renderListing() {
   if (!listing) {
     syncListCardMode();
     treeRoot = null;
+    treeNodes = new Map();
+    treeCountsStale = false;
     $('filelist').innerHTML = '';
     $('list-summary').textContent = '';
     syncExtractMode();
     $('sel-count').textContent = '未选择时解压全部内容';
     return;
   }
-  listing.selected = listing.selected || [];
+  if (!(listing.selected instanceof Set)) listing.selected = new Set(listing.selected || []);
   // 仅列表原隐藏时滚动，避免打断当前位置
   const justOpened = $('list-card').hidden;
   syncListCardMode();
@@ -316,11 +323,18 @@ function renderListing() {
 }
 
 function updateSelCount() {
-  const n = (listing && listing.selected) ? listing.selected.length : 0;
+  let n = 0;
+  if (listing) {
+    if (listing.selectAll) n = (treeRoot && treeRoot._leafTotal) || 0;
+    else if (listing.selected) n = listing.selected instanceof Set ? listing.selected.size : listing.selected.length;
+  }
   $('sel-count').textContent = n ? `已选 ${n} 项` : '未选择时解压全部内容';
 }
 $('sel-all').onchange = () => {
   if (!listing || !treeRoot) return;
-  listing.selected = $('sel-all').checked ? allTreePaths() : [];
+  const checked = $('sel-all').checked;
+  listing.selected = new Set();
+  listing.selectAll = checked;
+  treeCountsStale = !checked;
   refreshTreeChecks();
 };

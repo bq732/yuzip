@@ -39,19 +39,6 @@ def _load_libzstd():
             continue
     _LIBZSTD_FAILED = True
     return None
-def count_volumes(out):
-    """为 `out` 生成的分卷数量（未分卷时为 0）。"""
-    base = os.path.basename(out)
-    directory = os.path.dirname(out) or "."
-    count = 0
-    try:
-        for name in os.listdir(directory):
-            if name.startswith(base + ".") and name[len(base) + 1:].isdigit():
-                count += 1
-    except OSError:
-        return 0
-    return count
-
 def _first_volume(out):
     """分卷压缩时 7-Zip 实际写的是 out.001；返回真正会先被创建的那个路径。"""
     first = out + ".001"
@@ -138,6 +125,10 @@ def _output_names(out):
         pass
     return directory, names
 
+def count_volumes(out):
+    """为 `out` 生成的分卷数量（未分卷时为 0）。"""
+    return max(0, len(_output_names(out)[1]) - 1)
+
 def _promote_output(temp, final):
     """把临时名归档及分卷换成正式名：a 命令会往旧归档追加残留旧内容，故先写临时名再整体替换，中途失败旧包完好，新包分卷更少时清掉多余旧分卷。"""
     directory = os.path.dirname(final) or "."
@@ -147,17 +138,21 @@ def _promote_output(temp, final):
     # 替换前先备份所有旧分卷，任一分卷失败即整体回滚：宁可多几次 rename，也不留下半新半旧的包。
     _, old_names = _output_names(final)
     backups = {}
-    for name in old_names:
-        src = os.path.join(directory, name)
-        if not os.path.exists(src):
-            continue
-        fd, bak = tempfile.mkstemp(prefix=".YuZip-bak-", dir=directory)
-        os.close(fd)
-        os.replace(src, bak)
-        backups[name] = bak
     kept = set()
     failed = []
     try:
+        for name in old_names:
+            src = os.path.join(directory, name)
+            if not os.path.exists(src):
+                continue
+            fd, bak = tempfile.mkstemp(prefix=".YuZip-bak-", dir=directory)
+            os.close(fd)
+            try:
+                os.replace(src, bak)
+            except Exception:
+                _unlink_quiet(bak)
+                raise
+            backups[name] = bak
         for name in tnames:
             rest = name[len(tbase):]
             src = os.path.join(directory, name)
@@ -255,11 +250,9 @@ def _do_archive_impl(job, params):
     # 记录运行前已存在的输出/分卷，失败时不误删旧文件。
     job["_preexisting"] = set()
     try:
-        base0 = os.path.basename(out)
-        dir0 = os.path.dirname(out) or "."
-        for name in os.listdir(dir0):
-            if name == base0 or (name.startswith(base0 + ".") and name[len(base0) + 1:].isdigit()):
-                job["_preexisting"].add(name)
+        dir0, names0 = _output_names(out)
+        existing0 = set(os.listdir(dir0))
+        job["_preexisting"] = {name for name in names0 if name in existing0}
     except OSError:
         pass
     out_dir = os.path.dirname(final_out)
@@ -296,7 +289,7 @@ def _do_archive_impl(job, params):
         common.append("-p%s" % password)
         if fmt == "7z":
             common.append("-mhe=on")
-            # Linux CLI 总以 UTF-8 存归档名且无 -mcu 开关；界面用 0 表示不分卷。
+    # Linux CLI 总以 UTF-8 存归档名且无 -mcu 开关。
     vol_args = ["-v%s" % volume] if volume and volume not in ("0", "0b", "0k", "0m", "0g") else []
 
     # 旧式代码页文件名：CLI 无可靠开关，ZIP 改用 zipfile 写原始字节。
@@ -449,6 +442,8 @@ def _do_archive_impl(job, params):
             # tar.zst/tzst：多个源先经 7zz 打成 tar 流（-so）再喂 libzstd；zst/zstd 只接受单文件，直接流式压缩该文件。
             stream_dir = tempfile.gettempdir()
             dummy = stream_dummy()
+            p1 = None
+            src_stream = None
             try:
                 if multi:
                     p1 = subprocess.Popen([SEVENZ, "a", "-ttar", "-so", "-y", "-bb0", dummy] + sources,
@@ -456,7 +451,6 @@ def _do_archive_impl(job, params):
                                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
                     src_stream = p1.stdout
                 else:
-                    p1 = None
                     src_stream = open(sources[0], "rb")
                 _job_update(job, procs=[p for p in (p1,) if p is not None])
                 try:
@@ -472,19 +466,34 @@ def _do_archive_impl(job, params):
 
                         _zstd_compress_stream(src_stream, dst, level_z, threads, _progress)
                     if p1 is not None:
-                        p1.stdout.close()
                         rc = p1.wait(timeout=RUN7Z_TIMEOUT)
                         if job.get("cancelled"):
                             raise RuntimeError("任务已取消")
                         if rc != 0:
                             raise RuntimeError("tar 流生成失败（退出码 %d）" % rc)
-                except (RuntimeError, subprocess.TimeoutExpired):
+                except BaseException:
                     _drop_partial(out, job.get("_preexisting"))
                     raise
                 finally:
                     _job_update(job, proc=None, procs=[])
-                    if p1 is None:
-                        src_stream.close()
+                    if p1 is not None:
+                        if p1.poll() is None:
+                            p1.terminate()
+                            try:
+                                p1.wait(timeout=2)
+                            except Exception:
+                                p1.kill()
+                                try:
+                                    p1.wait(timeout=2)
+                                except Exception:
+                                    pass
+                        if p1.stdout is not None:
+                            p1.stdout.close()
+                    if src_stream is not None:
+                        try:
+                            src_stream.close()
+                        except Exception:
+                            pass
             finally:
                 discard_stream_dummy(dummy)
             return _finish({"output": out, "format": fmt, "method": "libzstd",
@@ -518,4 +527,3 @@ def _do_archive_impl(job, params):
         raise RuntimeError("压缩失败（退出码 %d）: %s" % (rc, out_log[-800:]))
     return _finish({"output": out, "format": fmt, "method": "7zzs",
                     "volumes": count_volumes(out), "outputLog": out_log[-4000:]})
-

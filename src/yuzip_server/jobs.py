@@ -136,7 +136,7 @@ def pump_jobs():
 def pump_jobs_locked():
     """按类别启动任务，调用方须持有 PARALLEL_LOCK；扫整队挑第一个能进槽的任务而非 popleft，heavy 占满时后面的 light 仍能启动。"""
     global _RUNNING, _RUNNING_LIGHT
-    heavy_limit = get_parallel()
+    heavy_cap = heavy_limit()
     started = True
     while started and _JOB_QUEUE:
         started = False
@@ -145,7 +145,7 @@ def pump_jobs_locked():
         for item in list(_JOB_QUEUE):
             jid, fn, params, kind = item
             if kind == "heavy":
-                if _RUNNING >= heavy_limit:
+                if _RUNNING >= heavy_cap:
                     continue
                 _RUNNING += 1
             else:
@@ -180,5 +180,4 @@ def job_queue_info():
 
 # MP4 头伪装 ZIP 时，从文件头往后有界扫描 PK 魔数的上限（16 MiB）。
 MP4_ZIP_SCAN_LIMIT = ZIP_PREFIX_SCAN
-
 

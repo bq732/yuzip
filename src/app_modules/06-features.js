@@ -36,12 +36,23 @@ function syncFeatureOptionState() {
   const autoPwd = $('set-auto-password') && $('set-auto-password').checked;
   const cacheOptions = $('auto-password-cache-options');
   if (cacheOptions) cacheOptions.hidden = !autoPwd;
-  const recursive = $('set-recursive') && $('set-recursive').checked;
+  const recEl = $('set-recursive');
+  const recursive = !!(recEl && recEl.checked);
   const recursiveOptions = $('recursive-options');
   if (recursiveOptions) recursiveOptions.hidden = !recursive;
-  const showCarriers = recursive && $('set-hidden-archives') && $('set-hidden-archives').checked;
-  const carrierOptions = $('hidden-carrier-options');
-  if (carrierOptions) carrierOptions.hidden = !showCarriers;
+  for (const id of ['set-hidden-archives', 'set-recursive-depth', 'set-recursive-limit', 'set-cleanup-nested']) {
+    const el = $(id);
+    if (el) setMuted(el, !recursive, recursive ? '' : '开启「自动递归解压内层压缩包」后可调');
+  }
+  const archEl = $('set-hidden-archives');
+  const showCarriers = recursive && !!(archEl && archEl.checked);
+  const carriers = $('hidden-carrier-options');
+  if (carriers) carriers.hidden = !showCarriers;
+  const cleanEl = $('set-cleanup-nested');
+  const cleanup = !!(cleanEl && cleanEl.checked);
+  const keepMuted = !showCarriers || !cleanup;
+  setMuted($('set-keep-carriers'), keepMuted, keepMuted
+    ? (showCarriers ? '开启「成功后清理中间压缩包」后可调' : '开启递归解压并识别隐写包后可调') : '');
 }
 function renderSettingsForm() {
   const s = currentSettings();
@@ -123,9 +134,10 @@ async function resumeBackgroundJobs() {
   // 重新打开页面时接回后台仍在运行的任务：显示角标、恢复进度轮询。
   try {
     const jobs = await refreshTasks();
-    const active = (jobs || []).filter(j => !j.done);
+    if (!jobs) return;
+    const active = jobs.filter(j => !j.done);
     if (!active.length) return;
-    startMonitor();
+    startMonitor(true);
     const openedPath = currentExtractPath();
     if (!openedPath) showTab('tasks');
     toast('已连接后台任务：' + active.length + ' 个运行中');
@@ -136,6 +148,6 @@ async function resumeBackgroundJobs() {
 for (const el of document.querySelectorAll('#panel-settings .settings-list input, #panel-settings .settings-list select')) {
   el.addEventListener('change', onSettingsChanged);
   if (el.type === 'number') {
-    el.addEventListener('keydown', e => { if (e.key === 'Enter') el.blur(); });
+    el.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing) el.blur(); });
   }
 }

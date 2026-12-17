@@ -1,5 +1,5 @@
 // —— 职责：标签页切换与服务状态轮询 ——
-let activeTab = '';
+let activeTab = 'extract';
 const allTabs = () => [...document.querySelectorAll('.tab')];
 function showTab(name) {
   const changed = activeTab !== name;
@@ -81,5 +81,5 @@ window.addEventListener('pagehide', () => {
   if (!document.persisted) { stopStatus(); stopMonitor(); }
 });
 window.addEventListener('pageshow', (e) => {
-  if (e.persisted) { refreshTasks(); if (activeTab === 'tasks') startMonitor(); }
+  if (e.persisted) startMonitor();
 });

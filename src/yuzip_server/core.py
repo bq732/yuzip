@@ -87,6 +87,8 @@ _PARALLEL_CACHE = None
 # 并发槽位：heavy（7z/xz 等自带多线程）用界面配置上限，多开只增抢核；light（单线程）按核数放宽。
 LIGHT_MAX = 16          # light 上限，防止核数很多时一次起太多进程
 LIGHT_TASK_MB = 160
+# heavy 任务（7z/xz/zstd 等）峰值内存较大，按可用内存预算动态收缩并发，避免换页或 OOM。
+HEAVY_TASK_MB = int(os.environ.get("YUZIP_HEAVY_TASK_MB", "512"))
 HEAVY_FMTS = frozenset((
     "7z", "xz", "txz", "tar.xz", "bz2", "tbz2", "tar.bz2",
     "zst", "zstd", "tzst", "tar.zst",
@@ -189,6 +191,14 @@ def light_limit(running_heavy=0):
         limit = min(limit, max(1, free // LIGHT_TASK_MB))
     if running_heavy:
         limit = min(limit, max(1, cores // (running_heavy + 1)))
+    return max(1, limit)
+
+def heavy_limit():
+    """heavy 并发上限：界面配置值再按可用内存预算收缩，最低保留 1 个；取不到内存时只看配置。"""
+    limit = get_parallel()
+    free = available_mb()
+    if free is not None and free > 0:
+        limit = min(limit, max(1, free // HEAVY_TASK_MB))
     return max(1, limit)
 
 def parse_threads(value):

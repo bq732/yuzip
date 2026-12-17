@@ -44,7 +44,6 @@ def parse_7z_listing(out):
     folders = [e for e in entries if e["Folder"]]
     if folders:
         # 索引路径后二分求前缀总和，避免 O(n²)。
-        import bisect
         pairs = sorted((x["Path"], int(float(x.get("Size", 0) or 0)))
                        for x in entries if not x["Folder"])
         paths = [p for p, _ in pairs]
@@ -169,8 +168,19 @@ def _selected_member_size(items, wanted):
         hit = False
         for name in names:
             norm = _normalize_member_path(name)
-            if norm in wanted or any(norm.startswith(w + "/") for w in wanted):
+            if not norm:
+                continue
+            if norm in wanted:
                 hit = True
+                break
+            # 目录选中：按 / 逐级回退查 wanted，避免每个成员都遍历全部选中项（O(成员×选中)）。
+            idx = norm.rfind("/")
+            while idx > 0:
+                if norm[:idx] in wanted:
+                    hit = True
+                    break
+                idx = norm.rfind("/", 0, idx)
+            if hit:
                 break
         if hit:
             matched = True
@@ -188,6 +198,31 @@ def _ratio_guard(plain, packed):
         raise ExtractLimitExceeded(
             "压缩比异常（解压后约 %s，压缩包仅 %s，超过 %d 倍），疑似压缩炸弹，已中止"
             % (_human_bytes(plain), _human_bytes(packed), EXTRACT_MAX_RATIO))
+
+
+def _load_entries(path, job=None, password_arg="", forced_type=""):
+    """列目录：先读缓存，未命中再 l -slt；ZIP 列不出时用 SplitReader 直读兜底。"""
+    key = _list_cache_key(path, password_arg, forced_type)
+    entries = _list_cache_get(key)
+    if entries is not None:
+        return entries
+    args = ["l", "-slt"]
+    if forced_type:
+        args.insert(1, "-t%s" % forced_type)
+    if password_arg:
+        args.append("-p%s" % password_arg)
+    args += ["--", path]
+    _rc, out = run7z(args, job=job, capture_log=False)
+    entries = parse_7z_listing(out)
+    if not entries and is_zip(path):
+        try:
+            with zip_open(path) as zf:
+                entries = _zip_listing_entries(zf)
+        except Exception:
+            entries = []
+    if entries:
+        _list_cache_put(key, entries)
+    return entries
 
 def _check_archive_members(entries, total, link_getter, size_confirmed=False,
                            unsafe_message="归档包含不安全的成员路径或链接，已拒绝解压",
@@ -231,26 +266,7 @@ def _archive_size_guard(zpath, job=None, password=None, forced_type=None,
                         size_confirmed=False, members=None):
     """7z 主路径解压前用 l -slt 预估总解压体积，超限按确认状态拒绝或放行；同时拒绝 ..、绝对路径与链接成员；返回 (总体积, 成员条目列表) 供上层统计同名冲突。"""
     password_arg = _pwd_arg(password)
-    args = ["l", "-slt"]
-    if forced_type:
-        args.insert(1, "-t%s" % forced_type)
-    if password_arg:
-        args.append("-p%s" % password_arg)
-    args += ["--", zpath]
-    key = _list_cache_key(zpath, password_arg, forced_type)
-    entries = _list_cache_get(key)
-    if entries is None:
-        _rc, out = run7z(args, job=job, capture_log=False)
-        entries = parse_7z_listing(out)
-        if not entries and is_zip(zpath):
-            # 第三方 ZIP 分卷的中央目录常在末卷，7-Zip 读首卷列不出成员；改由 SplitReader 直读，成员校验与体积统计才不漏。
-            try:
-                with zip_open(zpath) as zf:
-                    entries = _zip_listing_entries(zf)
-            except Exception:
-                entries = []
-        if entries:
-            _list_cache_put(key, entries)
+    entries = _load_entries(zpath, job, password_arg, forced_type or "")
     # 列不出成员时不阻断，交给后续解压命令报错；用归档磁盘大小作保守体积兜底。
     try:
         fallback = os.path.getsize(zpath)
@@ -266,26 +282,10 @@ def _premerge_size_check(path, job, password=None):
     if not split_volume_parts(path):
         return
     password_arg = _pwd_arg(password)
-    args = ["l", "-slt"]
-    if password_arg:
-        args.append("-p%s" % password_arg)
-    args += ["--", path]
-    key = _list_cache_key(path, password_arg)
-    entries = _list_cache_get(key)
-    if entries is None:
-        try:
-            _rc, out = run7z(args, job=job, capture_log=False)
-        except Exception:
-            return  # 早期检查失败不阻断，交给合并后的既有守卫
-        entries = parse_7z_listing(out)
-        if not entries and is_zip(path):
-            try:
-                with zip_open(path) as zf:
-                    entries = _zip_listing_entries(zf)
-            except Exception:
-                entries = []
-        if entries:
-            _list_cache_put(key, entries)
+    try:
+        entries = _load_entries(path, job, password_arg)
+    except Exception:
+        return  # 早期检查失败不阻断，交给合并后的既有守卫
     if not entries:
         return  # 列不出成员就跳过，避免误报/漏报
     total = 0
@@ -301,33 +301,22 @@ def _premerge_size_check(path, job, password=None):
 
 def _split_direct_ok(path, job, password=None):
     """探测 7-Zip 能否从分卷首卷直接列出成员，以决定能否跳过 GB 级临时包合并；tar.gz 等单流分卷直读走「首卷 x -so | 7z l -ttar -si」直接信任，其他分卷以 l -slt 能否列出为准，列不出则回退合并保兼容。"""
+    password_arg = _pwd_arg(password)
+    cache = job.setdefault("_split_direct_cache", {}) if job is not None else None
+    cache_key = (path, password_arg)
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
     if tar_wrapper(path):
         return True
-    if is_zip(path):
-        # ZIP 分卷的中央目录可能落在末卷：7-Zip 读首卷不一定成功，Python 侧 SplitReader 顺序读总能定位；任一能列出即可直读。
-        try:
-            with zip_open(path) as zf:
-                listed = _zip_listing_entries(zf)
-                if listed:
-                    _list_cache_put(_list_cache_key(path, password_arg), listed)
-                    return True
-        except Exception:
-            pass
-    password_arg = _pwd_arg(password)
-    args = ["l", "-slt"]
-    if password_arg:
-        args.append("-p%s" % password_arg)
-    args += ["--", path]
+    ok = False
+    # ZIP 分卷的中央目录可能落在末卷：7-Zip 读首卷不一定成功，Python 侧 SplitReader 顺序读总能定位；任一能列出即可直读。
     try:
-        rc, out = run7z(args, job=job, capture_log=False)
+        ok = bool(_load_entries(path, job, password_arg))
     except Exception:
-        return False
-    if rc != 0:
-        return False
-    entries = parse_7z_listing(out)
-    if entries:
-        _list_cache_put(_list_cache_key(path, password_arg), entries)
-    return bool(entries)
+        ok = False
+    if cache is not None:
+        cache[cache_key] = ok
+    return ok
 
 def _tar_stream_size_guard(path, job=None, size_confirmed=False, members=None, split=False):
     """tar.gz/tar.bz2/tar.xz 等单流归档解压前的体积与链接防护；gzip ISIZE 只有低 32 位可靠、仅作快速否决，准确估值走「外层解压 -> 7z l -ttar -si」累加成员 Size，并扫描绝对路径、.. 与链接成员；估值失败不阻断，链接防护仍由 -snl -snh 兜底。"""
@@ -335,7 +324,6 @@ def _tar_stream_size_guard(path, job=None, size_confirmed=False, members=None, s
     # gzip 流可直接读尾部 ISIZE 做一次快速否决（膨胀超 4 GiB 必然触发）；分卷首卷尾部不是 gzip 尾，ISIZE 无意义，跳过。
     if not split:
         try:
-            import struct
             with open(path, "rb") as fh:
                 head = fh.read(2)
                 if head == b"\x1f\x8b":
@@ -392,4 +380,3 @@ def _tar_stream_size_guard(path, job=None, size_confirmed=False, members=None, s
     if not members and entries and len(entries) > 80000:
         _verdict_put(key, total)
     return total, entries
-
