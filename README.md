@@ -1,4 +1,8 @@
-# YuZip · 雨压缩 for fnOS
+# YuZip · 雨压缩 for fnOS（复刻版）
+
+> 本仓库是 [wsy741963/yuzip](https://github.com/wsy741963/yuzip) 的非官方复刻版，由 [bingqingpeng](https://github.com/bingqingpeng/yuzip) 维护。这里的版本号、安装包和功能说明适用于本复刻版。上游发布信息请查看[原项目](https://github.com/wsy741963/yuzip/releases)。
+>
+> 复刻版与上游使用相同的应用 ID `com.yu.yuzip`。切换版本前请备份应用数据，尤其是密码库和配套密钥。
 
 <img src="src/icons/ICON_256.PNG" alt="雨压缩图标" width="88" align="right">
 
