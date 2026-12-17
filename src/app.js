@@ -895,7 +895,7 @@ function syncFeatureOptionState() {
   for (const id of ['set-hidden-archives', 'set-recursive-depth', 'set-recursive-limit', 'set-nested-budget',
     'set-protect-resources', 'set-pair-volumes', 'set-cleanup-nested']) {
     const el = $(id);
-    if (el) setMuted(el, !recursive, recursive ? '' : '开启「自动递归解压内层压缩包」后可调');
+    if (el) setMuted(el, !recursive, recursive ? '' : '开启「自动解压内层压缩包」后可调');
   }
   const archEl = $('set-hidden-archives');
   const showCarriers = recursive && !!(archEl && archEl.checked);
@@ -905,7 +905,7 @@ function syncFeatureOptionState() {
   const cleanup = !!(cleanEl && cleanEl.checked);
   const keepMuted = !showCarriers || !cleanup;
   setMuted($('set-keep-carriers'), keepMuted, keepMuted
-    ? (showCarriers ? '开启「成功后清理中间压缩包」后可调' : '开启递归解压并识别隐写包后可调') : '');
+    ? (showCarriers ? '开启「解压成功后删除中间压缩包」后可调' : '开启「自动解压内层压缩包」和「识别并解压隐藏压缩包」后可调') : '');
 }
 function renderSettingsForm() {
   const s = currentSettings();
@@ -3665,10 +3665,10 @@ function updateDestination() {
   $('delete-warning').hidden = $('once-keep').checked;
   $('once-nested').hidden = !$('once-recursive').checked;
   $('once-nested').querySelector('summary').textContent = '嵌套选项 · ' +
-    ($('once-clean').checked ? '清理中间包' : '保留中间包') +
+    ($('once-clean').checked ? '删除中间包' : '保留中间包') +
     ($('once-protect-resources').checked ? ' · 跳过资源目录' : '') +
     ($('once-pair-volumes').checked ? ' · 配对分卷' : '') +
-    ($('once-hidden').checked ? ' · 识别隐写包' : '');
+    ($('once-hidden').checked ? ' · 识别隐藏包' : '');
   $('once-carriers').parentElement.hidden = !$('once-hidden').checked;
   $('once-carriers').disabled = !$('once-clean').checked;
 }
@@ -3821,7 +3821,7 @@ function updateFoldSummaries() {
       summary.textContent = vaultLoaded ? vault.length + ' 条记录' : '当前账号的密码';
     } else if (card.querySelector('#set-recursive')) {
       summary.textContent = (s.recursiveExtract ? s.recursiveDepth + ' 层 · ' + s.recursiveLimit +
-        ' 个包' + (s.cleanupNested ? ' · 清理中间包' : '') : '递归关闭') +
+        ' 个包' + (s.cleanupNested ? ' · 清理中间包' : '') : '未开启内层解压') +
         (s.deleteOriginal ? ' · 全部成功后删除原包' : ' · 保留原包');
     } else {
       summary.textContent = (s.autoPassword ? '自动尝试开启' : '自动尝试关闭') +
