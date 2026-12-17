@@ -108,6 +108,8 @@
            <label class="check switch"><input id="once-recursive" type="checkbox">递归解压内层包</label>
            <details id="once-nested"><summary>嵌套与清理选项</summary>
              <label class="check"><input id="once-clean" type="checkbox">成功后清理中间包</label>
+             <label class="check"><input id="once-protect-resources" type="checkbox">跳过程序资源目录</label>
+             <label class="check"><input id="once-pair-volumes" type="checkbox">配对批量解压得到的分卷</label>
              <label class="check"><input id="once-hidden" type="checkbox">识别并解压内层隐写包</label>
              <label class="check"><input id="once-carriers" type="checkbox">保留隐写载体</label>
              <p id="limit-summary" class="hint"></p>
@@ -288,8 +290,6 @@
           <label class="check"><input type="checkbox" id="set-recursive" autocomplete="off"> 自动递归解压内层压缩包</label>
           <p class="hint">解出内层 zip/7z/rar/tar 等归档后继续解压；不会拆开 docx/xlsx/pptx/apk/jar 等 ZIP 容器。</p>
           <div id="recursive-options" hidden>
-            <label class="check"><input type="checkbox" id="set-cleanup-nested" autocomplete="off"> 成功后清理中间压缩包</label>
-            <p class="hint">仅在该包及其所有内层包都解压成功后清理。失败、跳过或超限时保留。</p>
             <label class="inline-field" for="set-recursive-depth">最大嵌套层数
               <select id="set-recursive-depth">
                 <option value="1">1 层</option><option value="2">2 层</option><option value="3">3 层</option>
@@ -305,6 +305,8 @@
               <input type="number" id="set-nested-budget" value="0" min="0" max="1048576" step="1" required inputmode="numeric" autocomplete="off">
             </label>
             <p class="hint">每个任务合计外层和各内层解出的文件大小，0 表示不额外限制。超限时保留未完成的包。</p>
+            <label class="check"><input type="checkbox" id="set-cleanup-nested" autocomplete="off"> 成功后清理中间压缩包</label>
+            <p class="hint">仅在该包及其所有内层包都解压成功后清理。失败、跳过或超限时保留。</p>
             <label class="check"><input type="checkbox" id="set-protect-resources"> 跳过程序资源目录</label>
             <p class="hint">发现普通 EXE、DLL、动态库或 macOS 应用标记时，保留该目录及子目录中的压缩包。</p>
             <label class="check"><input type="checkbox" id="set-pair-volumes"> 配对批量解压得到的分卷</label>

@@ -2727,6 +2727,7 @@ function onceOptions() {
   if (!$('once-recursive').dataset.ready) return {};
   return {recursiveExtract: $('once-recursive').checked, cleanupNested: $('once-clean').checked,
     detectHiddenArchives: $('once-hidden').checked, keepHiddenCarriers: $('once-carriers').checked,
+    protectResources: $('once-protect-resources').checked, pairVolumes: $('once-pair-volumes').checked,
     keepOriginal: $('once-keep').checked};
 }
 let extracting = false;
@@ -3664,12 +3665,16 @@ function updateDestination() {
   $('delete-warning').hidden = $('once-keep').checked;
   $('once-nested').hidden = !$('once-recursive').checked;
   $('once-nested').querySelector('summary').textContent = '嵌套选项 · ' +
-    ($('once-clean').checked ? '清理中间包' : '保留中间包') + ($('once-hidden').checked ? ' · 识别隐写包' : '');
+    ($('once-clean').checked ? '清理中间包' : '保留中间包') +
+    ($('once-protect-resources').checked ? ' · 跳过资源目录' : '') +
+    ($('once-pair-volumes').checked ? ' · 配对分卷' : '') +
+    ($('once-hidden').checked ? ' · 识别隐写包' : '');
   $('once-carriers').parentElement.hidden = !$('once-hidden').checked;
   $('once-carriers').disabled = !$('once-clean').checked;
 }
 const onceEdited = new Set();
-for (const id of ['once-recursive','once-clean','once-hidden','once-carriers','once-keep']) {
+for (const id of ['once-recursive','once-clean','once-protect-resources','once-pair-volumes',
+  'once-hidden','once-carriers','once-keep']) {
   $(id).addEventListener('change', () => onceEdited.add(id));
 }
 function resetOnceOptions(preserve = false) {
@@ -3678,6 +3683,8 @@ function resetOnceOptions(preserve = false) {
   $('once-recursive').dataset.ready = 'yes';
   if (!onceEdited.has('once-recursive')) $('once-recursive').checked = s.recursiveExtract;
   if (!onceEdited.has('once-clean')) $('once-clean').checked = s.cleanupNested;
+  if (!onceEdited.has('once-protect-resources')) $('once-protect-resources').checked = s.protectResources;
+  if (!onceEdited.has('once-pair-volumes')) $('once-pair-volumes').checked = s.pairVolumes;
   if (!onceEdited.has('once-hidden')) $('once-hidden').checked = s.detectHiddenArchives;
   if (!onceEdited.has('once-carriers')) $('once-carriers').checked = s.keepHiddenCarriers;
   if (!onceEdited.has('once-keep') || !s.deleteOriginal) $('once-keep').checked = !s.deleteOriginal;

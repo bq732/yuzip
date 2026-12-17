@@ -3,6 +3,7 @@ function onceOptions() {
   if (!$('once-recursive').dataset.ready) return {};
   return {recursiveExtract: $('once-recursive').checked, cleanupNested: $('once-clean').checked,
     detectHiddenArchives: $('once-hidden').checked, keepHiddenCarriers: $('once-carriers').checked,
+    protectResources: $('once-protect-resources').checked, pairVolumes: $('once-pair-volumes').checked,
     keepOriginal: $('once-keep').checked};
 }
 let extracting = false;

@@ -320,8 +320,10 @@ def _post_batch_extract(handler, data, uid):
         requests.append(params)
     prefs = _yz_settings.get_settings(uid)
     opts = data.get("options")
-    if isinstance(opts, dict) and type(opts.get("recursiveExtract")) is bool:
-        prefs["recursiveExtract"] = opts["recursiveExtract"]
+    if isinstance(opts, dict):
+        for key in ("recursiveExtract", "pairVolumes"):
+            if type(opts.get(key)) is bool:
+                prefs[key] = opts[key]
     batch = _yz_batch.ExtractionBatch(uid, ids, prefs)
     with _yz_core.JOBS_LOCK:
         for jid in ids:

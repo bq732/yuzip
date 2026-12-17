@@ -199,18 +199,34 @@ def _settings_ui_autosave_contract():
     # 自动解压与密码：自动开始解压在自动尝试密码前面；缓存选项包裹在可隐藏容器内
     assert panel.index('id="set-auto-start"') < panel.index('id="set-auto-password"')
     assert 'id="auto-password-cache-options"' in panel
-    # 清理与嵌套：删除原包在最上面；递归选项包裹在可隐藏容器内；隐写包在清理前
+    # 清理与嵌套：删除原包在最上面；递归选项包裹在可隐藏容器内；清理中间包紧接在程序资源目录之前
     assert panel.index('id="set-delete-original"') < panel.index('id="set-recursive"')
     assert 'id="recursive-options"' in panel
-    assert panel.index('id="set-recursive"') < panel.index('id="set-cleanup-nested"') < panel.index('id="set-recursive-depth"')
-    assert panel.index('id="set-hidden-archives"') < panel.index('id="set-keep-carriers"')
+    ordered = ("set-recursive-depth", "set-recursive-limit", "set-nested-budget",
+               "set-cleanup-nested", "set-protect-resources", "set-pair-volumes",
+               "set-hidden-archives", "set-keep-carriers")
+    positions = [panel.index('id="%s"' % i) for i in ordered]
+    assert positions == sorted(positions), positions
+    assert panel.index('id="set-recursive"') < positions[0]
+    # 解压页本次选项：新增项与设置项默认值解耦，可单独调整
+    extract_panel = html.split('id="panel-extract"', 1)[1].split('id="panel-create"', 1)[0]
+    once_ids = ("once-clean", "once-protect-resources", "once-pair-volumes", "once-hidden", "once-carriers")
+    once_pos = [extract_panel.index('id="%s"' % i) for i in once_ids]
+    assert once_pos == sorted(once_pos), once_pos
+    archive_js = open(os.path.join(ROOT_SRC, "app_modules", "11-archive.js"), encoding="utf-8").read()
+    workspace_js = open(os.path.join(ROOT_SRC, "app_modules", "12-workspace.js"), encoding="utf-8").read()
+    assert "protectResources: $('once-protect-resources').checked" in archive_js
+    assert "pairVolumes: $('once-pair-volumes').checked" in archive_js
+    assert "onceEdited.has('once-protect-resources')" in workspace_js
+    assert "onceEdited.has('once-pair-volumes')" in workspace_js
     css = open(os.path.join(ROOT_SRC, "style.css"), encoding="utf-8").read()
     assert "#set-recursive-limit{width:120px;max-width:120px}" in css
     assert "修改后自动保存" in html, html[html.find("panel-settings"):html.find("panel-settings")+500]
     for el_id in ("set-auto-password", "set-auto-password-cache", "set-auto-password-cache-ttl",
-                  "set-auto-start", "set-recursive",
+                  "set-auto-start", "set-recursive", "set-protect-resources", "set-pair-volumes",
                   "set-hidden-archives", "set-recursive-depth", "set-recursive-limit",
-                  "set-cleanup-nested", "set-keep-carriers", "set-delete-original"):
+                  "set-cleanup-nested", "set-keep-carriers", "set-delete-original",
+                  "once-protect-resources", "once-pair-volumes"):
         assert ('id="%s"' % el_id) in html, el_id
     feat = open(os.path.join(ROOT_SRC, "app_modules", "06b-features.js"), encoding="utf-8").read()
     assert "addEventListener('change', onSettingsChanged)" in feat
@@ -1310,14 +1326,15 @@ check("nested retry checks uid, identity, one-shot and preserves source", _neste
 
 def _batch_parts():
     uid = 6017
-    settings(uid, recursiveExtract=True, pairVolumes=True, deleteOriginal=True, cleanupNested=True)
+    # 全局关闭配对，仅本次批量任务开启；验证单次选项可覆盖全局设置。
+    settings(uid, recursiveExtract=True, pairVolumes=False, deleteOriginal=True, cleanupNested=True)
     d = Path(fresh_dir(ROOT + "/batchparts"))
     d.mkdir()
     whole = Path(make_zip(str(d / "joined.zip"), [("joined.txt", b"test payload")])).read_bytes()
     paths = [make_zip(str(d / ("part%d.zip" % i)), [("joined.zip.%03d" % i, body)])
              for i, body in [(2, whole[64:]), (1, whole[:64])]]
     with patch.object(server, "heavy_limit", return_value=1):
-        ids = _batch_post(uid, paths)
+        ids = _batch_post(uid, paths, options={"recursiveExtract": True, "pairVolumes": True})
         results = _await_jobs(ids, uid, 1)
     assert all(j["ok"] for j in results), [(j["title"], j["error"]) for j in results]
     assert list((d / "part1").rglob("joined.txt"))
