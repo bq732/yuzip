@@ -27,7 +27,6 @@ function nextTheme() {
 }
 // TrimJS 0.7 的移动端没有 $on。设备外观变化仅触发重读，飞牛固定主题始终优先。
 const deviceScheme = window.matchMedia?.('(prefers-color-scheme: dark)');
-let themeTimer, mobileWatch = false;
 function acceptHostTheme(value) {
   const setting = value?.theme ?? value?.nightMode ?? value;
   const mode = (setting === 'auto' || setting === 'system') && deviceScheme
@@ -39,29 +38,13 @@ function acceptHostTheme(value) {
     drawTheme();
   }
 }
-function stopThemeCheck() {
-  ++themeSeq;
-  clearTimeout(themeTimer);
-}
-function refreshHostTheme() {
-  stopThemeCheck();
+async function refreshHostTheme() {
+  const seq = ++themeSeq;
   if (themeMode !== 'auto' || document.hidden) return;
-  // 返回 App 时原生配置可能晚于 WebView 更新。先即时读取，再短暂复查。
-  const read = async (attempt = 0) => {
-    if (themeMode !== 'auto' || document.hidden) return;
-    const seq = ++themeSeq;
-    try {
-      const config = await app.getPlatformConfig();
-      if (seq !== themeSeq) return;
-      acceptHostTheme(config);
-    } catch {
-      if (seq !== themeSeq) return;
-    }
-    if (!mobileWatch && app.isWeb !== false) return;
-    const delay = [300,1200][attempt] ?? 5000;
-    themeTimer = setTimeout(() => read(attempt + 1),delay);
-  };
-  read();
+  try {
+    const config = await app.getPlatformConfig();
+    if (seq === themeSeq && !document.hidden) acceptHostTheme(config);
+  } catch { /* 旧版宿主没有配置接口，保留最近一次有效主题。 */ }
 }
 $('theme-toggle').onclick = () => {
   themeMode = nextTheme();
@@ -74,17 +57,12 @@ refreshHostTheme();
 (async () => {
   try {
     await app.$on('os/theme', acceptHostTheme);
-  } catch {
-    // 仅在原生桥接或 iOS 内嵌页面启用兜底。桌面仍走飞牛事件。
-    mobileWatch = app.isWeb === false || /iP(ad|hone|od)/.test(navigator.userAgent) ||
-      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-    if (mobileWatch) refreshHostTheme();
-  }
+  } catch { /* 移动端没有事件总线，通过外观变化与页面生命周期事件同步。 */ }
 })();
 if (deviceScheme?.addEventListener) deviceScheme.addEventListener('change', refreshHostTheme);
 else deviceScheme?.addListener?.(refreshHostTheme);
 window.addEventListener('focus', refreshHostTheme);
 window.addEventListener('pageshow', refreshHostTheme);
-window.addEventListener('pagehide', stopThemeCheck);
+window.addEventListener('pagehide', () => { ++themeSeq; });
 document.addEventListener('resume', refreshHostTheme);
 document.addEventListener('visibilitychange', refreshHostTheme);
