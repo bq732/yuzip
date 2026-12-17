@@ -127,6 +127,7 @@ async function saveFeatureSettings(patch) {
     if (r && r.settings) cfg.settings = r.settings;
     else cfg.settings = patch;
     if (latestSettingsPatch === patch) {
+      saveRetry('features');
       $('save-state').textContent = '已保存';
       $('save-state').onclick = null;
       updateFoldSummaries();
@@ -143,6 +144,7 @@ async function saveFeatureSettings(patch) {
           if (patch === latestSettingsPatch) renderSettingsForm();
         });
       };
+      saveRetry('features','功能设置',() => $('save-state').click());
       toast('保存设置失败: ' + e.message);
     }
   }

@@ -64,13 +64,13 @@ _DEPS = {
     'format': ('core', 'splitstream'),
     'listing': ('core', 'extract', 'format', 'nested', 'runner', 'settings', 'splitstream'),
     'jobs': ('acl', 'archive', 'batch', 'core', 'extract', 'http_helpers', 'listing', 'vault'),
-    'splitstream': ('core', 'extract', 'format', 'http_helpers', 'jobs', 'vault'),
+    'splitstream': ('acl', 'core', 'extract', 'format', 'http_helpers', 'jobs', 'vault'),
     'extract': ('acl', 'archive', 'batch', 'codec', 'commit', 'core', 'format', 'http_helpers', 'jobs', 'listing', 'nested', 'pathutil', 'runner', 'settings', 'splitstream', 'vault'),
     'nested': ('acl', 'batch', 'commit', 'core', 'extract', 'format', 'http_helpers', 'jobs', 'pathutil', 'settings'),
     'archive': ('acl', 'core', 'extract', 'http_helpers', 'pathutil', 'runner', 'settings', 'splitstream', 'vault', 'zipwrite'),
-    'http_server': ('acl', 'archive', 'batch', 'codec', 'core', 'extract', 'http_helpers', 'jobs', 'listing', 'nested', 'pathutil', 'settings', 'vault'),
+    'http_server': ('acl', 'archive', 'batch', 'codec', 'commit', 'core', 'extract', 'http_helpers', 'jobs', 'listing', 'nested', 'pathutil', 'settings', 'vault'),
     'batch': ('acl', 'commit', 'core', 'extract', 'format', 'jobs', 'nested', 'pathutil', 'settings', 'vault'),
-    'commit': ('batch', 'core', 'extract', 'http_helpers', 'pathutil', 'vault'),
+    'commit': ('acl', 'batch', 'core', 'extract', 'http_helpers', 'pathutil', 'vault'),
 }
 
 for _name, _mod in _MODULES.items():
@@ -352,7 +352,7 @@ for _name, _names in {
         '_history_maintenance',
         '_job_state',
         '_job_summary',
-        '_last_owner',
+        '_rotation',
         '_restore_interrupted',
         '_resuming',
         '_seal_job_params',

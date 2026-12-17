@@ -212,6 +212,7 @@ def do_archive(job, params):
     try:
         return _do_archive_impl(job, params)
     finally:
+        _yz_acl._release_space(job)
         _release_claim(job.pop("_claim", None))
 
 def _do_archive_impl(job, params):
@@ -271,6 +272,19 @@ def _do_archive_impl(job, params):
             raise ValueError("输出文件不能与源文件相同: %s" % p)
         if os.path.isdir(p) and (final_out == p or final_out.startswith(p + os.sep)):
             raise ValueError("输出文件不能放在待压缩目录内部，否则归档会包含自身")
+    # 共用同盘预算。预留源文件大小的上界估计，不依赖客户端报告的数字。
+    if job.get("_slot"):
+        job["_writing"] = out
+        estimate = 0
+        for source in sources:
+            if os.path.isfile(source):
+                estimate += os.stat(source).st_size
+                continue
+            for directory, _, files in os.walk(source):
+                if job.get("cancelled"):
+                    raise RuntimeError("任务已取消")
+                estimate += sum(os.lstat(os.path.join(directory, name)).st_size for name in files)
+        _yz_acl._check_free_space(out, estimate, job=job)
     # 非 zip 的自定义密码编码未实现，提前拦住说明原因。
     pwd_encoding_input = (params.get("passwordEncoding") or "").strip()
     if (pwd_encoding_input and pwd_encoding_input.lower() not in ("utf-8", "utf8", "auto")
@@ -298,7 +312,7 @@ def _do_archive_impl(job, params):
     pwd_stdin = _yz_settings.sevenz_password_stdin(password, pwd_encoding or "") if password else None
     if password:
         # 不带密码字符的裸 -p 让 7-Zip 从 stdin 读密码，避免密码进 argv。
-        if pwd_stdin is None:
+        if pwd_stdin is None and fmt.lower() != "zip":
             raise ValueError("密码不支持包含换行符或回车，请修改密码后重试")
         common.append("-p")
         if fmt == "7z":

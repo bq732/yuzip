@@ -25,20 +25,43 @@ function drawTheme() {
 function nextTheme() {
   return { auto: 'dark', dark: 'light', light: 'auto' }[themeMode];
 }
+// TrimJS 0.7 的移动端没有 $on。设备外观变化仅触发重读，飞牛固定主题始终优先。
+const deviceScheme = window.matchMedia?.('(prefers-color-scheme: dark)');
+let themeTimer, mobileWatch = false;
 function acceptHostTheme(value) {
-  const mode = value?.theme ?? value;
+  const setting = value?.theme ?? value?.nightMode ?? value;
+  const mode = (setting === 'auto' || setting === 'system') && deviceScheme
+    ? (deviceScheme.matches ? 'dark' : 'light') : setting;
   if (mode !== 'dark' && mode !== 'light') return;
   ++themeSeq;
-  hostTheme = mode;
-  drawTheme();
+  if (hostTheme !== mode) {
+    hostTheme = mode;
+    drawTheme();
+  }
 }
-async function refreshHostTheme() {
+function stopThemeCheck() {
+  ++themeSeq;
+  clearTimeout(themeTimer);
+}
+function refreshHostTheme() {
+  stopThemeCheck();
   if (themeMode !== 'auto' || document.hidden) return;
-  const seq = ++themeSeq;
-  try {
-    const config = await app.getPlatformConfig();
-    if (seq === themeSeq) acceptHostTheme(config?.theme);
-  } catch {} // 无宿主时不依赖浏览器的 prefers-color-scheme
+  // 返回 App 时原生配置可能晚于 WebView 更新。先即时读取，再短暂复查。
+  const read = async (attempt = 0) => {
+    if (themeMode !== 'auto' || document.hidden) return;
+    const seq = ++themeSeq;
+    try {
+      const config = await app.getPlatformConfig();
+      if (seq !== themeSeq) return;
+      acceptHostTheme(config);
+    } catch {
+      if (seq !== themeSeq) return;
+    }
+    if (!mobileWatch && app.isWeb !== false) return;
+    const delay = [300,1200][attempt] ?? 5000;
+    themeTimer = setTimeout(() => read(attempt + 1),delay);
+  };
+  read();
 }
 $('theme-toggle').onclick = () => {
   themeMode = nextTheme();
@@ -48,6 +71,20 @@ $('theme-toggle').onclick = () => {
 };
 drawTheme();
 refreshHostTheme();
-try { Promise.resolve(app.$on('os/theme', acceptHostTheme)).catch(() => {}); } catch {}
+(async () => {
+  try {
+    await app.$on('os/theme', acceptHostTheme);
+  } catch {
+    // 仅在原生桥接或 iOS 内嵌页面启用兜底。桌面仍走飞牛事件。
+    mobileWatch = app.isWeb === false || /iP(ad|hone|od)/.test(navigator.userAgent) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    if (mobileWatch) refreshHostTheme();
+  }
+})();
+if (deviceScheme?.addEventListener) deviceScheme.addEventListener('change', refreshHostTheme);
+else deviceScheme?.addListener?.(refreshHostTheme);
 window.addEventListener('focus', refreshHostTheme);
+window.addEventListener('pageshow', refreshHostTheme);
+window.addEventListener('pagehide', stopThemeCheck);
+document.addEventListener('resume', refreshHostTheme);
 document.addEventListener('visibilitychange', refreshHostTheme);

@@ -444,7 +444,7 @@ _SELECTIONS = collections.OrderedDict()
 _SELECTION_LOCK = threading.Lock()
 
 
-def _compact_listing(result, uid):
+def _compact_listing(result, uid, paged=False):
     entries = []
     names = []
     for e in result["entries"]:
@@ -462,12 +462,25 @@ def _compact_listing(result, uid):
     if len(entries) < 1000:
         return
     token = uuid.uuid4().hex
-    identity = _yz_nested._original_identity(result["path"])
+    identity = selection_identity(result["path"])
     now = time.monotonic()
+    pages = None
+    if paged and len(entries) > 3000 and any(names):
+        indices = [i for i, name in enumerate(names) if name]
+        sizes = {i: int(entries[i].get("Size") or 0) for i in indices}
+        pages = (sizes, sorted(indices, key=lambda i: names[i].casefold()))
+        root, single = _yz_extract._top_folders(entries)
+        result.update(paged=True, fileCount=len(indices), totalBytes=sum(sizes.values()),
+                      outputRoot=root if single else _yz_extract._archive_stem(result["path"]))
+        result.update(_page(names, pages, {}))
     with _SELECTION_LOCK:
-        _SELECTIONS[token] = (str(uid), identity, names, now + 1800)
+        estimate = sum(96 + 4 * len(name or "") for name in names) + (112 * len(indices) if pages else 0)
+        if estimate > 96 * 1024 * 1024:
+            raise ValueError("目录索引超过 96 MiB，请拆分归档")
+        _SELECTIONS[token] = (str(uid), identity, names, now + 1800, pages, estimate)
         while len(_SELECTIONS) > 1 and (len(_SELECTIONS) > 24 or
-                sum(len(v[2]) for v in _SELECTIONS.values()) > 300000):
+                sum(len(v[2]) for v in _SELECTIONS.values()) > 300000 or
+                sum(v[5] for v in _SELECTIONS.values()) > 96 * 1024 * 1024):
             _SELECTIONS.popitem(last=False)
     result["listingId"] = token
 
@@ -479,17 +492,15 @@ def _resolve_selection(data, uid):
         raise ValueError("无效的成员选择")
     if members == []:
         raise ValueError("未选择解压成员")
+    if "listingId" in data:
+        data["_selection_identity"] = _selection_row(data, uid, data["listingId"])[1]
     if "selection" not in data:
         return
     spec = data.pop("selection")
     if (members is not None or not isinstance(spec, dict) or not isinstance(spec.get("ids"), list)
             or type(spec.get("exclude", False)) is not bool):
         raise ValueError("无效的成员选择")
-    with _SELECTION_LOCK:
-        row = _SELECTIONS.get(str(spec.get("id")))
-    if (not row or row[0] != str(uid) or row[3] <= time.monotonic()
-            or row[1] != _yz_nested._original_identity(data["path"])):
-        raise ValueError("归档已变化或目录已过期，请重新打开")
+    row = _selection_row(data, uid, spec.get("id"))
     ids, names = spec["ids"], row[2]
     if any(type(i) is not int or not 0 <= i < len(names) or not names[i] for i in ids):
         raise ValueError("无效的成员编号")
@@ -513,3 +524,67 @@ def _filter_args(job, members, codec):
         for name in names:
             out.write(name + "\n")
     return ["-scsUTF-8", "-i@" + out.name], []
+
+
+def check_targets(entries, members=None, job=None):
+    """先核对成员身份，再允许解压。按路径过滤的引擎无法区分同名成员。"""
+    wanted = {_normalize_member_path(n) for n in members} if members else None
+    seen = {}
+    for index, row in enumerate(entries or (), 1):
+        if _yz_extract._entry_is_folder(row):
+            continue
+        path = _normalize_member_path(row.get("FixedPath") or row.get("Path") or "")
+        if not path:
+            continue
+        if wanted is not None and path not in wanted:
+            parts = path.split("/")
+            if not any("/".join(parts[:i]) in wanted for i in range(1, len(parts))):
+                continue
+        if path in seen:
+            raise ValueError("包内路径重复（第 %d、%d 项）：%s。已停止并保留原包，请排除冲突项后再解压。" %
+                             (seen[path], index, path))
+        seen[path] = index
+    if job is not None and seen:
+        job["_expected_paths"] = set(seen)
+    return len(seen)
+
+
+def selection_identity(path):
+    identity = _yz_nested._original_identity(path)
+    if re.search(r"\.\d{3}$", path):
+        return (identity, tuple(_yz_nested._original_identity(p)
+                                for p in _yz_splitstream.split_volume_parts(path) or ()))
+    return identity
+
+
+def _selection_row(data, uid, key):
+    with _SELECTION_LOCK:
+        row = _SELECTIONS.get(str(key))
+    if (not row or row[0] != str(uid) or row[3] <= time.monotonic()
+            or row[1] is None or row[1] != selection_identity(data["path"])):
+        raise ValueError("归档已变化或目录已过期，请重新打开")
+    return row
+
+
+def _page(names, pages, data):
+    sizes, order = pages
+    term = str(data.get("query", "")).strip().casefold()
+    if term:
+        order = [i for i in order if term in names[i].casefold()]
+    if data.get("only"):
+        selected = set(data["ids"])
+        order = [i for i in order if (i in selected) != bool(data.get("exclude"))]
+    if data.get("sort") == "size":
+        order = sorted(order, key=sizes.get, reverse=True)
+    elif data.get("sort") == "type":
+        order = sorted(order, key=lambda i: os.path.splitext(names[i])[1].casefold())
+    offset = min(max(0, int(data.get("offset", 0))), max(0, (len(order)-1)//200*200))
+    return {"matched": len(order), "offset": offset, "entries": [
+        {"Path": names[i], "Size": sizes[i], "memberId": i} for i in order[offset:offset+200]]}
+
+
+def list_page(data, uid):
+    row = _selection_row(data, uid, data["listingId"])
+    if not row[4]:
+        raise ValueError("该归档无需分页")
+    return _page(row[2], row[4], data)

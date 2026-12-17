@@ -18,7 +18,15 @@ from . import config as _yz_config
 # 静态资源缓存：开页即读盘并全量重下在 NAS 下拖慢首屏；按 (mtime_ns, size) 缓存内容、配 If-Modified-Since 回 304，文件一变缓存键随之变化。
 _STATIC_CACHE = {}
 # 列表/预检/探测走线程内同步执行，单独限并发，避免占满线程拖垮任务队列。
-_HEAVY_API = threading.BoundedSemaphore(2)
+_prechecks = {}
+_precheck_lock = threading.Lock()
+
+def _can_set_parallel(uid):
+    # 网关提供的 UID 为准，不采信客户端提交的管理员标记。
+    admins = os.environ.get("YUZIP_PARALLEL_ADMINS", "")
+    return (_yz_acl._dev_no_acl() or str(uid) == "0" or
+            str(uid) in re.split(r"[,\s]+", admins.strip()))
+
 
 def _static_file(target):
     """返回 (mtime_ns, size, etag, mime, data) 或 None（读取失败）。"""
@@ -89,6 +97,19 @@ def retry_job_with_password(jid, uid, password, encoding):
                          passwordEncoding=encoding if isinstance(encoding, str) else "")
 
 
+_admissions = {}
+_admission_lock = threading.Lock()
+
+
+def _reserve(uid, count):
+    with _admission_lock, _yz_core.JOBS_LOCK:
+        busy = sum(j.get("uid") == str(uid) and not j.get("done") for j in _yz_core.JOBS.values())
+        if busy + count + _admissions.get(uid, 0) > 200:
+            return False
+        _admissions[uid] = _admissions.get(uid, 0) + count
+        return True
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -118,6 +139,13 @@ class Handler(BaseHTTPRequestHandler):
             # 界面探活用，不起子进程，可频繁调用。
             _yz_http_helpers.json_response(self, 200, {"ok": True, "app": _yz_config.APP_NAME})
             return
+        if path == "/api/recoveries":
+            uid = self._uid()
+            if not _yz_core.valid_uid(uid):
+                _yz_http_helpers.error(self, 401, "无效账号")
+                return
+            _yz_http_helpers.json_response(self, 200, {"ok": True, "items": _yz_commit.recoveries(uid)})
+            return
         if path == "/api/config":
             uid = self._uid()
             if not _yz_core.valid_uid(uid):
@@ -135,7 +163,7 @@ class Handler(BaseHTTPRequestHandler):
                 "formats": formats,
                 "archiveCapabilities": {f: _yz_archive.archive_format_capabilities(f) for f in formats},
                 "extractOnly": ["rar", "rar5", "arj", "lzh", "iso", "cab", "wim"],
-                "home": home,
+                "home": home, "canSetParallel": _can_set_parallel(uid),
                 "browseRoots": _yz_pathutil.authorized_roots(uid),
                 "settings": _yz_settings.get_settings(uid),
             })
@@ -149,7 +177,13 @@ class Handler(BaseHTTPRequestHandler):
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             compact = query.get("compact") == ["1"]
             rows = _yz_jobs.list_jobs(uid, compact)
-            r = {"ok": True, "jobs": rows}
+            batches = {}
+            for j in rows:
+                if j.get("batchId"):
+                    b = batches.setdefault(j["batchId"], {"total": 0, "done": 0})
+                    b["total"] += 1
+                    b["done"] += int(bool(j["done"]))
+            r = {"ok": True, "jobs": rows, "batches": batches}
             if compact:
                 limit = min(200, int(query.get("limit", ["40"])[0][:3])) if query.get("limit", [""])[0].isdigit() else 40
                 active = [j for j in rows if not j["done"] or not j["clearable"]]
@@ -244,15 +278,24 @@ class Handler(BaseHTTPRequestHandler):
             _yz_http_helpers.error(self, 400, "无效的编号")
             return
         data["uid"] = int(uid)
-        if path in ("/api/extract", "/api/test", "/api/archive", "/api/batch-extract"):
-            paths = data.get("paths")
-            count = len(paths) if path == "/api/batch-extract" and isinstance(paths, list) else 1
-            with _yz_core.JOBS_LOCK:
-                busy = sum(j.get("uid") == str(uid) and not j.get("done") for j in _yz_core.JOBS.values())
-            if busy + count > 200:
-                _yz_http_helpers.error(self, 429, "账号最多同时提交 200 项，请等待部分任务完成后再试")
-                return
+        # 禁止客户端提供内部的身份、临时文件或重试标记。
+        data = {k: v for k, v in data.items() if not k.startswith("_")}
+        if path not in ("/api/extract", "/api/test", "/api/archive", "/api/batch-extract"):
+            return Handler._dispatch(self, path, data, uid)
+        paths = data.get("paths")
+        count = len(paths) if path == "/api/batch-extract" and isinstance(paths, list) else 1
+        if not _reserve(uid, count):
+            _yz_http_helpers.error(self, 429, "账号最多同时提交 200 项，请等待部分任务完成后再试")
+            return
+        try:
+            return Handler._dispatch(self, path, data, uid)
+        finally:
+            with _admission_lock:
+                _admissions[uid] -= count
+                if not _admissions[uid]:
+                    del _admissions[uid]
 
+    def _dispatch(self, path, data, uid):
         if isinstance(data.get("password"), dict):
             ref = data["password"].get("vaultId")
             item = next((it for it in _yz_vault.vault_list(uid) if it.get("id") == ref and ref), None)
@@ -261,12 +304,20 @@ class Handler(BaseHTTPRequestHandler):
                 return
             data["password"] = item["password"]
         data.pop("_selection_identity", None)
-        if path == "/api/extract":
+        if path in ("/api/extract", "/api/preview"):
             try:
                 _yz_listing._resolve_selection(data, uid)
             except (OSError, TypeError, KeyError, ValueError) as exc:
                 _yz_http_helpers.error(self, 400, str(exc))
                 return
+
+        if path == "/api/recover":
+            try:
+                restored = _yz_commit.restore(uid, data.get("id", ""))
+                _yz_http_helpers.json_response(self, 200, {"ok": True, "paths": restored})
+            except (ValueError, OSError, RuntimeError) as exc:
+                _yz_http_helpers.error(self, 400, "恢复未完成，请核对恢复目录：" + str(exc))
+            return
 
         if path == "/api/settings":
             patch = {key: data[key] for key in _yz_settings.FEATURE_DEFAULTS if key in data}
@@ -335,6 +386,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/parallel":
             action = data.get("action") or "get"
             if action == "set":
+                if not _can_set_parallel(uid):
+                    _yz_http_helpers.error(self, 403, "只有获授权的管理员可以修改全局并发")
+                    return
                 try:
                     n = _yz_core.set_parallel(data.get("max"))
                 except ValueError as exc:
@@ -350,20 +404,37 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/api/batch-precheck", "/api/batch-extract") and isinstance(data.get("paths"), list) and len(data["paths"]) > 200:
             _yz_http_helpers.error(self, 400, "单批最多 200 个外包，请分批提交")
             return
+        if path == "/api/cancel-precheck":
+            with _precheck_lock:
+                event = _prechecks.get((str(uid), data.get("id")))
+                if event:
+                    event.set()
+            _yz_http_helpers.json_response(self, 200, {"ok": True})
+            return
         if path == "/api/batch-precheck":
             paths = data.get("paths")
             if not isinstance(paths, list) or not paths:
                 _yz_http_helpers.error(self, 400, "paths 必须是非空数组")
                 return
+            key = (str(uid), data.get("id") or uuid.uuid4().hex)
+            event = threading.Event()
+            with _precheck_lock:
+                if key in _prechecks:
+                    _yz_http_helpers.error(self, 409, "重复预检")
+                    return
+                _prechecks[key] = event
             try:
                 # precheck_batch 逐包占用 HEAVY_SYNC，避免外层重复占槽。
                 result = _yz_extract.precheck_batch(
                     paths, password=data.get("password") or "",
                     password_encoding=data.get("passwordEncoding") or "",
-                    codepage=data.get("codepage") or "", uid=uid)
+                    codepage=data.get("codepage") or "", uid=uid, cancel=event)
             except Exception as exc:
                 _yz_http_helpers.error(self, 400, str(exc))
                 return
+            finally:
+                with _precheck_lock:
+                    _prechecks.pop(key, None)
             _yz_http_helpers.json_response(self, 200, result)
             return
 
@@ -542,13 +613,27 @@ class Handler(BaseHTTPRequestHandler):
             _yz_http_helpers.json_response(self, 200, {"ok": True, "id": new_id})
             return
 
-        if path == "/api/list":
+        if path == "/api/list-page":
+            try:
+                data["path"] = _yz_pathutil.safe_path(data["path"], must_exist=True)
+                if _yz_acl.acl_denied(data["path"], uid):
+                    raise ValueError("没有归档读取权限")
+                result = _yz_listing.list_page(data, uid)
+                _yz_http_helpers.json_response(self, 200, {"ok": True, **result})
+            except (TypeError, ValueError, KeyError, OSError) as exc:
+                _yz_http_helpers.error(self, 400, str(exc))
+            return
+
+        if path in ("/api/list", "/api/preview"):
             # 列目录很快，直接返回结果而非任务 ID。
             job = _yz_jobs.ephemeral_job("list")
             try:
-                with _HEAVY_API:
+                with _yz_jobs.sync_slot():
                     result, _auto_src = _yz_settings.auto_list_with_password(job, data)
-                    _yz_listing._compact_listing(result, uid)
+                    if path == "/api/preview":
+                        result = _yz_extract.preview_overwrite(data, result["entries"], uid)
+                    else:
+                        _yz_listing._compact_listing(result, uid, data.get("paged"))
             except _yz_http_helpers.PasswordRequired as exc:
                 _yz_http_helpers.error(self, 401, str(exc), needPassword=True)
                 return
@@ -564,7 +649,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/probe":
             try:
-                with _HEAVY_API:
+                with _yz_jobs.sync_slot():
                     result = _yz_extract.probe_archive(data.get("path"), uid)
             except Exception as exc:
                 _yz_http_helpers.error(self, 400, str(exc))

@@ -12,7 +12,7 @@ async function startExtractNow(automatic = false) {
     if (automatic) { setAutoStartPending(currentExtractPath()); toast('当前有任务进行中，请稍后手动开始'); }
     return;
   }
-  if (listing?.selectAll === false && !listing.selected?.size && extractSelection().length === 1) return;
+  if ((listing?.paged ? listing.empty : listing?.selectAll === false && !listing.selected?.size) && extractSelection().length === 1) return;
   if (!automatic && extractSelection().length >= 2) return onBatchExtract();
   const path = currentExtractPath();
   if (!path) { toast('请先打开一个压缩包'); return; }
@@ -34,7 +34,8 @@ async function startExtractNow(automatic = false) {
     }
     // 成员必须属当前路径，否则会全量解压
     const cached = cachedPasswordFor(path);
-    const sel = (listing && listing.path === path && !listing.selectAll) ? listing.selected : null;
+    if (listing?.paged && listing.empty) return;
+    const sel = (listing && !listing.paged && listing.path === path && !listing.selectAll) ? listing.selected : null;
     const members = sel
       ? (sel instanceof Set ? (sel.size ? [...sel] : null) : (sel.length ? sel : null))
       : null;
@@ -47,6 +48,10 @@ async function startExtractNow(automatic = false) {
       password: cached.password,
       passwordEncoding: cached.passwordEncoding
     };
+    if (listing?.paged && listing.path === path) {
+      delete payload.members;
+      Object.assign(payload, pageSelection());
+    }
     if (members && listing.listingId) {
       const included = [], excluded = [];
       listing.entries.forEach((e, i) => {
@@ -129,9 +134,9 @@ function syncExtractMode() {
     btn.title = !canOpen && pickedN >= 2 ? '已选多个包，请在下方点「批量解压」' : '';
   }
   if (exBtn) {
-    const empty = listing && !listing.selectAll && listing.selected && !listing.selected.size && !listing.selected.length;
+    const empty = listing?.paged ? listing.empty : listing && !listing.selectAll && listing.selected && !listing.selected.size && !listing.selected.length;
     exBtn.textContent = n >= 2 ? '批量解压' : empty ? '请选择文件' : listing?.selectAll ? '解压全部' : '解压所选';
-    const ready = n === 1 && listing?.path === currentExtractPath() && listing.entries?.length;
+    const ready = n === 1 && listing?.path === currentExtractPath() && (listing.paged || listing.entries?.length);
     exBtn.disabled = extracting || batchExtracting || (n < 2 && (!ready || !!empty));
   }
   if ($('path-hint')) {
@@ -189,13 +194,18 @@ async function onBatchExtract() {
       const cancel = $('precheck-cancel');
       let cancelled = false;
       cancel.hidden = false;
-      cancel.onclick = () => { cancelled = true; cancel.textContent = '正在取消…'; };
+      const id = Date.now() + '-' + Math.random();
+      cancel.onclick = () => {
+        cancelled = true;
+        cancel.textContent = '正在取消…';
+        api('/api/cancel-precheck','POST',{id}).catch(() => toast('当前预检结束后停止'));
+      };
       try {
         for (let i = 0; i < paths.length; i += 4) {
           const part = paths.slice(i,i+4);
           cancel.textContent = '取消预检 · ' + (i+1) + '–' + (i+part.length) + ' / ' + paths.length;
           cancel.title = part.join('\n');
-          const r = await api('/api/batch-precheck','POST',{...prePayload,paths:part});
+          const r = await api('/api/batch-precheck','POST',{...prePayload,paths:part,id});
           if (cancelled) { toast('已取消预检'); return; }
           pre.needPassword ||= !!r.needPassword;
           pre.wrongPassword.push(...(r.wrongPassword || []));
@@ -504,3 +514,9 @@ $('parallel-limit').onchange = async () => {
     refreshTasks();
   } catch (e) { toast('设置失败: ' + e.message); }
 };
+
+
+function pageSelection() {
+  if (listing.selectAll) return {listingId:listing.listingId};
+  return {selection:{id:listing.listingId,ids:[...listing.selected],exclude:listing.exclude}};
+}

@@ -121,6 +121,8 @@ def _history_maintenance():
 def _job_summary(job):
     result = job.get("result")
     return {"id": job["id"], "kind": job["kind"], "title": job["title"],
+            "retryable": bool(job.get("needPassword") or job.get("needConfirm") or job.get("_nested_retry")),
+            "errorCode": job.get("errorCode"),
             "state": _job_state(job), "errorType": job.get("errorType"),
             "expiresAt": (job.get("finished") or 0) + _yz_core.JOB_KEEP_SECONDS if job.get("done") else None,
             "batchId": job.get("batchId"), "clearable": bool(_clearable(job)),
@@ -187,6 +189,8 @@ def job_view(jid, uid=None, compact=False):
             **_job_summary(job),
             "done": job["done"], "ok": job["ok"], "progress": job["progress"],
             "stage": job.get("stage", ""),
+            "runSeconds": job.get("runSeconds"),
+            "timings": None if compact else dict(job.get("_timings", {})),
             "log": [] if compact else list(job["log"])[-60:], "error": job["error"],
             "result": _summary_result(job["result"]) if compact else job["result"],
             "cancelled": job.get("cancelled", False),
@@ -225,14 +229,15 @@ def worker(jid, fn, params):
         _yz_core._job_update(job, error="任务已取消", done=True, finished=time.time(),
                     proc=None, procs=[])
         return
+    started = time.monotonic()
     try:
         result = fn(job, params)
         _yz_core._job_update(job, result=result, ok=True, progress=100)
     except _yz_http_helpers.PasswordRequired as exc:
-        _yz_core._job_update(job, error=str(exc), needPassword=True)
+        _yz_core._job_update(job, error=str(exc), needPassword=True, errorCode="password")
         _yz_http_helpers.log("job %s needs password" % jid)
     except _yz_extract.SizeConfirmRequired as exc:
-        _yz_core._job_update(job, error=str(exc), needConfirm=True,
+        _yz_core._job_update(job, error=str(exc), needConfirm=True, errorCode="size",
                     result={"sizeBytes": exc.size_bytes})
         _yz_http_helpers.log("job %s needs size confirm" % jid)
     except Exception as exc:
@@ -241,9 +246,16 @@ def worker(jid, fn, params):
             msg = "任务已取消"
         else:
             msg = "%s: %s" % (type(exc).__name__, exc)
-        _yz_core._job_update(job, error=msg, errorType=type(exc).__name__)
+        code = ("cancelled" if job.get("cancelled") else
+                "space" if isinstance(exc, _yz_extract.ExtractLimitExceeded) else
+                "permission" if isinstance(exc, PermissionError) or "权限" in msg else
+                "conflict" if "冲突" in msg or "路径重复" in msg else
+                "io" if isinstance(exc, OSError) else
+                "input" if isinstance(exc, ValueError) else "processing")
+        _yz_core._job_update(job, error=msg, errorType=type(exc).__name__, errorCode=code)
         _yz_http_helpers.log("job %s failed: %s" % (jid, type(exc).__name__))
     finally:
+        _yz_core._job_update(job, runSeconds=round(time.monotonic() - started, 3))
         _yz_acl._release_space(job)
         _yz_core._job_pop(job, "_slot")
         if not (job.get("needPassword") or job.get("needConfirm")):
@@ -257,6 +269,9 @@ def worker(jid, fn, params):
 _worker_local = threading.local()
 _slot_changed = threading.Condition(_yz_core.PARALLEL_LOCK)
 _waiters = 0
+_waiting_by_uid = collections.Counter()
+_sync_active = 0
+_sync_pending = 0
 _resuming = collections.Counter()
 
 
@@ -269,8 +284,11 @@ def _yield_slot(job):
         yield
         return
     with _slot_changed:
-        if _waiters >= 32:
-            raise RuntimeError("等待输入的任务太多，请先处理已有任务后重试")
+        owner = str(job.get("uid"))
+        if _waiters >= 32 or _waiting_by_uid[owner] >= 16:
+            # 仅拒绝需要更多交互的任务。外层走补密码重提，内层保留来源和重试明细。
+            raise _yz_http_helpers.PasswordRequired("等待输入的任务已满，请稍后补充密码")
+        _waiting_by_uid[owner] += 1
         _waiters += 1
         if kind == "heavy":
             _yz_core._RUNNING -= 1
@@ -284,11 +302,14 @@ def _yield_slot(job):
         with _slot_changed:
             _resuming[kind] += 1
             while not job.get("cancelled") and (
-                    _yz_core._RUNNING >= _yz_core.heavy_limit() if kind == "heavy" else
-                    _yz_core._RUNNING_LIGHT >= _yz_core.light_limit(_yz_core._RUNNING)):
+                    _yz_core._RUNNING + _sync_active >= _yz_core.heavy_limit() if kind == "heavy" else
+                    _yz_core._RUNNING_LIGHT >= _yz_core.light_limit(_yz_core._RUNNING + _sync_active)):
                 _slot_changed.wait(0.5)
             _resuming[kind] -= 1
             _waiters -= 1
+            _waiting_by_uid[owner] -= 1
+            if not _waiting_by_uid[owner]:
+                del _waiting_by_uid[owner]
             if kind == "heavy":
                 _yz_core._RUNNING += 1
             else:
@@ -306,35 +327,73 @@ def pump_jobs():
     with _yz_core.PARALLEL_LOCK:
         pump_jobs_locked()
 
-_last_owner = {}
+_rotation = collections.defaultdict(collections.deque)
+
+
+def _next_queued(kind):
+    # 每一类槽按账号轮转。队列内部的置顶仅改变本账号的顺序。
+    first = {}
+    for item in _yz_core._JOB_QUEUE:
+        if item[3] == kind:
+            first.setdefault(str(item[2].get("uid")), item)
+    ring = _rotation[kind]
+    known = set(ring)
+    ring.extend(uid for uid in first if uid not in known)
+    while ring:
+        owner = ring.popleft()
+        if owner in first:
+            ring.append(owner)
+            return first[owner]
+    return None
 
 
 def pump_jobs_locked():
-    """按类别启动任务，调用方须持有 PARALLEL_LOCK；扫整队挑第一个能进槽的任务而非 popleft，heavy 占满时后面的 light 仍能启动。"""
-    heavy_cap = _yz_core.heavy_limit()
-    started = True
-    while started and _yz_core._JOB_QUEUE and _waiters < 32:
-        started = False
-        # 每轮按 heavy 占用重算 light 配额，启动后 break 重来。
-        light_lim = _yz_core.light_limit(_yz_core._RUNNING)
-        # 按类别轮换账号，同一账号内部保持队列顺序。
-        for item in sorted(_yz_core._JOB_QUEUE, key=lambda it: _last_owner.get(it[3]) == it[2].get("uid")):
-            jid, fn, params, kind = item
-            if _resuming[kind]:
-                continue
-            if kind == "heavy":
-                if _yz_core._RUNNING >= heavy_cap:
-                    continue
-                _yz_core._RUNNING += 1
-            else:
-                if _yz_core._RUNNING_LIGHT >= light_lim:
-                    continue
-                _yz_core._RUNNING_LIGHT += 1
-            _last_owner[kind] = params.get("uid")
-            _yz_core._JOB_QUEUE.remove(item)
-            started = True
-            _spawn_worker(jid, fn, params, kind)
+    """调用方持有 PARALLEL_LOCK。交互等待上限绝不阻塞普通任务。"""
+    while _yz_core._JOB_QUEUE:
+        running = _yz_core._RUNNING + _sync_active
+        item = None
+        if not _resuming["heavy"] and running + min(1, _sync_pending) < _yz_core.heavy_limit():
+            item = _next_queued("heavy")
+        if not item and not _resuming["light"] and _yz_core._RUNNING_LIGHT < _yz_core.light_limit(running):
+            item = _next_queued("light")
+        if not item:
             break
+        if item[3] == "heavy":
+            _yz_core._RUNNING += 1
+        else:
+            _yz_core._RUNNING_LIGHT += 1
+        _yz_core._JOB_QUEUE.remove(item)
+        _spawn_worker(*item)
+
+
+@contextlib.contextmanager
+def sync_slot(cancel=None):
+    """同步探测和预检与重任务共享内存预算，不占用任务线程。"""
+    global _sync_pending, _sync_active
+    while not _yz_core.HEAVY_SYNC.acquire(timeout=.25):
+        if cancel and cancel.is_set():
+            raise RuntimeError("预检已取消")
+    try:
+        with _slot_changed:
+            _sync_pending += 1
+            try:
+                while _yz_core._RUNNING + _sync_active >= _yz_core.heavy_limit() or _resuming["heavy"]:
+                    if cancel and cancel.is_set():
+                        raise RuntimeError("预检已取消")
+                    _slot_changed.wait(.25)
+                _sync_active += 1
+            finally:
+                _sync_pending -= 1
+        try:
+            yield
+        finally:
+            with _slot_changed:
+                _sync_active -= 1
+                _slot_changed.notify_all()
+                pump_jobs_locked()
+    finally:
+        _yz_core.HEAVY_SYNC.release()
+
 
 def _spawn_worker(jid, fn, params, kind):
     def run():
@@ -354,9 +413,10 @@ def _spawn_worker(jid, fn, params, kind):
 
 def job_queue_info():
     with _yz_core.PARALLEL_LOCK:
-        return {"max": _yz_core.get_parallel(), "running": _yz_core._RUNNING,
+        return {"max": _yz_core.get_parallel(), "effectiveMax": _yz_core.heavy_limit(),
+                "syncRunning": _sync_active, "waiting": _waiters, "running": _yz_core._RUNNING,
                 "queued": len(_yz_core._JOB_QUEUE),
-                "lightMax": _yz_core.light_limit(_yz_core._RUNNING), "lightRunning": _yz_core._RUNNING_LIGHT}
+                "lightMax": _yz_core.light_limit(_yz_core._RUNNING + _sync_active), "lightRunning": _yz_core._RUNNING_LIGHT}
 
 
 # MP4 头伪装 ZIP 时，从文件头往后有界扫描 PK 魔数的上限（16 MiB）。

@@ -229,6 +229,7 @@ test('主题跟随飞牛，手动固定时忽略宿主变化', async () => {
   ctx.app = { getPlatformConfig: async () => ({ theme: 'dark' }), $on: (event, fn) => {
     assert.equal(event, 'os/theme'); change = fn;
   } };
+  Object.assign(ctx, {setTimeout, clearTimeout});
   ctx.window = ctx.document;
   ctx.document.addEventListener = () => {};
   ctx.document.documentElement = { dataset: {} };

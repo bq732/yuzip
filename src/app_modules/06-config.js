@@ -107,11 +107,14 @@ $('alert-ok').onclick = () => {
 
 // 按到达顺序排队，避免后到者覆盖回调导致串任务
 const confirmQueue = createCallbackQueue((item) => {
+  $('size-confirm-title').textContent = item.title || '体积超限提醒';
+  $('size-confirm-ok').textContent = item.action || '继续解压';
+  $('size-confirm-cancel').textContent = item.title ? '取消' : '取消解压';
   $('size-confirm-message').textContent = item.message;
   openModal('size-confirm-modal', '#size-confirm-ok');
 });
-function showConfirm(message, onOk, onCancel) {
-  confirmQueue.push({ message: message || '', onOk: onOk || null, onCancel: onCancel || null });
+function showConfirm(message, onOk, onCancel, title, action) {
+  confirmQueue.push({ title, action, message: message || '', onOk: onOk || null, onCancel: onCancel || null });
 }
 
 function settleConfirm(which) {

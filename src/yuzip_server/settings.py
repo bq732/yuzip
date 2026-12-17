@@ -29,6 +29,7 @@ FEATURE_DEFAULTS = {
     "autoPasswordCacheTtl": 60,  # 缓存有效期（分钟，1-1440）
     "batchPassword": False,      # 同批次复用已验证的密码
     "passwordOrder": "saved",
+    "foldedSettings": 24,  # 默认折叠压缩解压偏好与外观
     "nestedBudgetMiB": 0,       # 0 表示只保留原有的单包限制
     "protectResources": False,
     "pairVolumes": False,
@@ -44,7 +45,7 @@ FEATURE_DEFAULTS = {
 _BOOL_KEYS = ("batchPassword", "protectResources", "pairVolumes", "autoPassword", "autoPasswordCache", "autoStartFromOpen",
               "recursiveExtract", "detectHiddenArchives", "cleanupNested",
               "keepHiddenCarriers", "deleteOriginal")
-INT_MINMAX = {"nestedBudgetMiB": (0, 1048576), "autoPasswordCacheTtl": (1, 1440),
+INT_MINMAX = {"foldedSettings": (0, 31), "nestedBudgetMiB": (0, 1048576), "autoPasswordCacheTtl": (1, 1440),
               "recursiveDepth": (1, 8), "recursiveLimit": (1, 10000)}
 
 
@@ -424,6 +425,10 @@ def _retry_passwords(uid, path, params, settings, extra=None, job=None):
         raw = candidate_raw(cand)
         if raw is None or raw in seen:
             continue
+        if not supported_candidate(path, cand):
+            if job is not None:
+                job["_unsupported_pwd"] = True
+            continue
         seen.add(raw)
         out.append(cand)
         if len(out) >= MAX_PASSWORD_CANDIDATES:
@@ -578,6 +583,8 @@ def auto_list_with_password(job, params):
                 except Exception:
                     pass
             return result, label
+        if (job or {}).pop("_unsupported_pwd", False):
+            raise _yz_http_helpers.PasswordRequired("没有匹配的密码，已跳过当前格式不支持的含换行密码")
         raise first_exc
     pwd = params.get("password") or ""
     if pwd:
@@ -609,3 +616,9 @@ def sevenz_password_stdin(password, encoding=""):
     if b"\n" in raw or b"\r" in raw:
         return None
     return raw + b"\n"
+
+
+def supported_candidate(path, cand):
+    raw = candidate_raw(cand)
+    return raw is not None and ((b"\n" not in raw and b"\r" not in raw) or
+                                (_yz_format.is_zip(path) and _yz_extract._zip_has_aes_entries(path)))

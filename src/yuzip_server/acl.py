@@ -139,6 +139,26 @@ def _release_space(job):
         _SPACE.pop(id(job), None)
 
 
+def _allocated(path):
+    """只抵扣已经实际落盘的字节。限制单次统计工作量，遗漏时保守预留。"""
+    if not path:
+        return 0
+    try:
+        if not os.path.isdir(path):
+            return os.lstat(path).st_blocks * 512
+        size = 0
+        count = 0
+        for folder, dirs, files in os.walk(path):
+            count += len(files) + 1
+            if count > 4096:
+                break
+            for name in files:
+                size += os.lstat(os.path.join(folder, name)).st_blocks * 512
+        return size
+    except OSError:
+        return 0
+
+
 def _check_free_space(dest, need_bytes, job=None):
     """解压前检查目标盘剩余空间（预估体积 + 元数据/并发预留），不足即中止；取 dest 最近存在祖先的 statvfs，不可用时不阻断、交给写入报错。"""
     try:
@@ -149,11 +169,19 @@ def _check_free_space(dest, need_bytes, job=None):
     need = need_bytes + _yz_core.EXTRACT_FREE_MARGIN
     # 按文件系统共享预留。只在解压尝试期间占用，等密码和开始内层包前归还。
     device = os.stat(nearest_existing(dest)).st_dev
+    # 慢盘统计不占用全局锁。最终持锁复读空闲量并计入并发新增的预留。
     with _SPACE_LOCK:
-        free -= sum(n for key, (dev, n) in _SPACE.items() if dev == device and key != id(job))
+        others = [v for key, v in _SPACE.items() if v[0] == device and key != id(job)]
+    used = {id(v): _allocated(v[2]) for v in others}
+    with _SPACE_LOCK:
+        if others:
+            st = os.statvfs(nearest_existing(dest))
+            free = st.f_bavail * st.f_frsize
+        free -= sum(max(0, v[1] - used.get(id(v), 0)) for key, v in _SPACE.items()
+                    if v[0] == device and key != id(job))
         if free >= need:
             if job is not None and job.get("_slot"):
-                _SPACE[id(job)] = (device, need_bytes)
+                _SPACE[id(job)] = (device, need_bytes, job.get("_stage_dir") or job.get("_writing"))
             return
     msg = ("目标磁盘剩余空间不足：需要约 %s（含 %s 预留），当前仅剩 %s，"
            "已中止解压，请先清理磁盘或更换输出目录"

@@ -81,6 +81,10 @@ def _verified_hit(job, uid, cand, settings):
         return
     _yz_vault._record_vault_hit(uid, cand, settings)
     batch = _batch_session(job, uid, settings)
+    _share_password(batch, cand)
+
+
+def _share_password(batch, cand):
     if batch:
         with batch.lock:
             if batch.share:
@@ -101,10 +105,18 @@ def _password_turn(job, batch):
             while not batch.prompt.acquire(timeout=0.25):
                 if job.get("cancelled"):
                     raise RuntimeError("任务已取消")
+    held = True
+
+    def release():
+        nonlocal held
+        if held:
+            held = False
+            batch.prompt.release()
+
     try:
-        yield
+        yield release
     finally:
-        batch.prompt.release()
+        release()
 
 
 def _volume_key(path):

@@ -45,6 +45,10 @@ function renderChips(containerId, list, withStats, onRemove) {
     chip.dataset.path = s;   
     const name = document.createElement('span'); name.className = 'chip-name';
     name.title = s;
+    name.tabIndex = 0;
+    name.setAttribute('role','button');
+    name.onclick = () => showAlert('完整路径',s);
+    name.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); name.click(); } };
     name.textContent = short[i] || s;
     if (duplicate.has(short[i])) {
       const parts = s.split('/');

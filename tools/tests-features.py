@@ -1632,6 +1632,158 @@ def _failed_member():
 check("failed password must not count a damaged staged member", _failed_member)
 
 server._AUTO_PWD_CACHE.clear()
+def _safety_duplicates():
+    root = Path(ROOT, "dup-new")
+    path = make_zip(str(root / "same.zip"), [("x",b"first"),("./x",b"last"),("safe",b"ok")])
+    uid = 8021
+    settings(uid, recursiveExtract=True, cleanupNested=True, deleteOriginal=True)
+    for params in ({}, {"codepage":"gbk","threads":2,"overwrite":True}, {"threads":1,"autoRename":True}):
+        raises(ValueError, lambda: server.do_extract(job(), dict(uid=uid,path=path,**params)), "路径重复")
+    assert Path(path).exists() and not (root / "same").exists()
+    server.do_extract(job(), dict(uid=uid, path=path, members=["safe"]))
+    assert (root / "same/safe").read_bytes() == b"ok" and Path(path).exists()
+    outer = make_zip(str(root / "outer.zip"), [("inner.zip", Path(path).read_bytes())])
+    r = server.do_extract(job(), dict(uid=uid,path=outer))
+    assert Path(outer).exists() and (root / "outer/inner.zip").exists() and not r["originalDeleted"]
+check("duplicate targets: full, selected, nested, both originals retained", _safety_duplicates)
+
+
+def _new_api(path, data, uid=8022, status=200):
+    h = _FakeHandler("/api/" + path, data, str(uid))
+    server.Handler.do_POST(h)
+    assert h.code == status, (h.code, str(h.response_json())[:200])
+    return h.response_json()
+
+
+def _verify_pages():
+    root = Path(ROOT, "paged")
+    path = make_zip(str(root / "many.zip"), [("dir/%04d" % i,b"x") for i in range(3102)])
+    first = _new_api("list",dict(path=path,paged=True))
+    assert first["paged"] and len(first["entries"]) == 200 and first["matched"] == 3102
+    args = dict(path=path,listingId=first["listingId"])
+    second = _new_api("list-page",dict(args,offset=200))
+    assert second["entries"][0]["memberId"] == 200
+    only = _new_api("list-page",dict(args,query="dir/30",only=True,ids=[3001],exclude=True))
+    assert only["matched"] == 99 and not any(e["memberId"] == 3001 for e in only["entries"])
+    _new_api("list-page",args,8023,400)
+    (root / "dir").mkdir()
+    for name in ("0000","0001"):
+        (root / "dir" / name).write_text("old")
+    spec = dict(id=first["listingId"],ids=[1],exclude=True)
+    r = _new_api("preview",dict(path=path,selection=spec))
+    assert r["count"] == 1 and r["paths"] == [str(root / "dir/0000")], r
+    assert (root / "dir/0000").read_text() == "old"
+    Path(path).write_bytes(b"changed")
+    _new_api("list-page",args,status=400)
+    _new_api("extract",args,status=400)
+check("server pages, query, exclusions, preview, UID and changed archive", _verify_pages)
+
+
+def _recovery_case():
+    from yuzip_server import commit
+    root = Path(ROOT, "recovery-case")
+    dst = root / "result"
+    src = root / "stage"
+    src.mkdir(parents=True)
+    dst.mkdir()
+    target = dst / "a.txt"
+    target.write_text("old")
+    (src / "a.txt").write_text("new")
+    def race(source, dest, **kwargs):
+        Path(dest).write_text("concurrent")
+        raise FileExistsError("race")
+    with patch.object(os,"link",race):
+        raises(RuntimeError,lambda: server._commit_stage(dict(final=str(dst),single=False), str(src),
+                                                      dict(job(),uid="8022"),True),"未完全恢复")
+    item, = commit.recoveries(8022)
+    assert commit.recoveries(8023) == [] and item["count"] == 1
+    _new_api("recover",dict(id=item["id"]),8023,400)
+    assert target.read_text() == "concurrent"
+    with open(Path(commit._registry()) / item["id"], "a") as out:
+        out.write('["torn')
+    r = _new_api("recover",dict(id=item["id"]))
+    assert target.read_text() == "concurrent" and Path(r["paths"][0]).read_text() == "old"
+    assert commit.recoveries(8022) == []
+check("recovery owner, exclusive alternate path and registry cleanup",_recovery_case)
+
+
+def _mixed_candidates():
+    uid = 8024
+    settings(uid,autoPassword=True)
+    for secret in ("bad\r\nline","hdrpass"):
+        server.vault_remember(uid,secret)
+    params = dict(path=ROOT + "/hdr.7z",uid=uid,dest=ROOT+"/mixed-out")
+    log = job()
+    res,_ = server.auto_list_with_password(log, params)
+    assert res["autoPassword"]["used"]
+    assert server.do_test_archive(job(),params)["note"]
+    assert server.do_extract(log,params)["files"] > 0
+    assert "hdrpass" not in str(log["log"]) and "bad" not in str(log["log"])
+check("CR/LF vault entry cannot block later valid 7z password", _mixed_candidates)
+
+
+def _special_aes():
+    from yuzip_server import runner
+    import io
+    uid = 8026
+    settings(uid, autoPassword=True)
+    root = Path(ROOT, "special-aes")
+    root.mkdir()
+    (root / "secret").write_bytes(b"verified")
+    path = str(root / "old.zip")
+    password = "legacy\r\ncase"
+    server.do_archive(job(),dict(uid=uid,fmt="zip",sources=[str(root / "secret")],output=path,password=password))
+    server.vault_remember(uid,password)
+    params = dict(path=path,uid=uid)
+    assert server.do_test_archive(job(),params)["note"]
+    assert not (root / "old").exists()
+    server.do_extract(job(),params)
+    assert (root / "old/secret").read_bytes()==b"verified"
+    j = job()
+    result = runner._pump_pipeline(j, [], stream=io.BytesIO(b"private\n"), collect=True, parse_percent=True)
+    assert "private" in result and not j["log"]
+check("legacy AES ZIP newline password, read-only verification, silent pipeline",_special_aes)
+
+
+def _saturated_wait():
+    from yuzip_server import jobs
+    ran = threading.Event()
+    uid = 8025
+    with patch.object(jobs,"_waiters",32), patch.object(server,"heavy_limit",return_value=1):
+        jid = server.new_job("extract","independent",uid)
+        server.submit_job(jid, lambda j,p: ran.set(), dict(uid=uid))
+        assert ran.wait(3)
+        assert _await_jobs([jid],uid)[0]["ok"]
+        assert server.job_queue_info()["effectiveMax"] == 1
+check("32 interactive waits do not block independent work",_saturated_wait)
+
+
+def _cancel_budget():
+    from yuzip_server import jobs, http_server
+    ready = threading.Event()
+    def pending(paths, **kw):
+        ready.set()
+        assert kw["cancel"].wait(3)
+        return dict(ok=True)
+    with patch.object(server,"precheck_batch",pending):
+        t = threading.Thread(target=_new_api,args=("batch-precheck",dict(paths=["x"],id="cancel-1")))
+        t.start()
+        assert ready.wait(2)
+        _new_api("cancel-precheck",dict(id="cancel-1"),8023)
+        assert not http_server._prechecks[("8022","cancel-1")].is_set()
+        _new_api("cancel-precheck",dict(id="cancel-1"))
+        t.join(2)
+        assert not t.is_alive() and not http_server._prechecks
+    with jobs.sync_slot():
+        assert server.job_queue_info()["syncRunning"] == 1
+    with patch.dict(os.environ,{"YUZIP_PARALLEL_ADMINS":"8023"}), patch.object(server,"_dev_no_acl",return_value=False):
+        _new_api("parallel",dict(action="set",max=10,uid=8023),8022,403)
+        assert http_server._can_set_parallel("8023")
+    _new_api("settings",dict(foldedSettings=7))
+    assert server.get_settings(8022)["foldedSettings"] == 7 and server.get_settings(8023)["foldedSettings"] == 24
+check("precheck cancellation, concurrency permission and fold isolation",_cancel_budget)
+
+
 print("\n%d pass, %d fail" % (len(ok), len(fail)))
 if fail:
     for name, err in fail:

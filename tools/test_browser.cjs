@@ -1,14 +1,15 @@
 // 从仓库根目录运行。依赖 Playwright 与 Chromium，可用 YUZIP_CHANNEL=chrome 选择已安装的浏览器。
-const {chromium} = require('playwright');
+const {chromium, webkit} = require('playwright');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 
 (async () => {
-  const browser = await chromium.launch({channel:process.env.YUZIP_CHANNEL || undefined});
+  const browser = process.env.YUZIP_WEBKIT ? await webkit.launch() : await chromium.launch({channel:process.env.YUZIP_CHANNEL || undefined});
   try {
     const page = await browser.newPage({viewport:{width:390,height:844},colorScheme:'light'});
     page.setDefaultTimeout(8000);
     const errors = [];
+    let paged = false, recovered = false;
     let submitted, browsed = 0, rejectStyle = false;
     const settings = {deleteOriginal:true,defaultFormat:'7z'};
     page.on('pageerror', e => errors.push(e.message));
@@ -29,12 +30,26 @@ const path = require('node:path');
           Object.assign(settings,r.request().postDataJSON());
           obj.settings = settings;
         }
-        if (name === 'api/list') Object.assign(obj, {
+        if (paged && (name === 'api/list' || name === 'api/list-page')) {
+          const args = r.request().postDataJSON();
+          const offset = args.offset || 0;
+          const query = args.query;
+          const entries = Array.from({length:query ? 1 : 200},(_,i) => {
+            const id = query ? 3100 : offset+i;
+            return {Path:'folder/' + id + '.txt',Size:1,memberId:id};
+          });
+          Object.assign(obj,{paged:true,listingId:'page-ref',count:3200,matched:query?1:3200,
+            fileCount:3200,outputRoot:'folder',totalBytes:3200,offset,entries});
+        } else if (name === 'api/list') Object.assign(obj, {
           count:30000,listingId:'test-ref',format:'zip',
           entries:Array.from({length:30000},(_,i) => ({
             Path:'./' + String(i).padStart(6,'0') + '-长文件名'.repeat(8) + '.txt',Size:1024
           }))
         });
+        if (name === 'api/preview') Object.assign(obj,{target:'/vol1/1000/folder',count:1,paths:['folder/file.txt']});
+        if (name === 'api/recoveries' && paged && !recovered) obj.items = [
+          {id:'old',count:1,folder:'backup',paths:['before.txt']}];
+        if (name === 'api/recover') { recovered = true; obj.paths = ['before.txt.恢复']; }
         if (name === 'api/extract') {
           submitted = r.request().postDataJSON();
           obj.id = 'pick';
@@ -44,8 +59,9 @@ const path = require('node:path');
       if (name === 'vendor/trimjs.js') return r.fulfill({
         contentType:'application/javascript',
         body:`export class TrimApp {
+          isWeb = !location.search.includes('mobileHost');
           getPlatformConfig(){ return {theme:window.mode||'dark'} }
-          $on(e,f){ if(e==='os/theme') window.change=f }
+          $on(e,f){ if(!this.isWeb) throw Error('mobile'); if(e==='os/theme') window.change=f }
           async pickFile(){ throw {msg:'Cancelled'} }
         }`
       });
@@ -79,6 +95,9 @@ const path = require('node:path');
     await page.click('#pwd-ok');
     await page.click('#tab-settings');
     assert.equal(await page.locator('#panel-settings .fold').count(),5);
+    assert.equal(await page.locator('.card.folded').count(),2);
+    await page.click('.defaults .fold');
+    await page.click('.appearance .fold');
     const appearance = () => page.evaluate(() => {
       const nav = getComputedStyle(document.querySelector('.tabs'), '::before');
       const card = getComputedStyle(document.querySelector('.appearance'));
@@ -115,7 +134,10 @@ const path = require('node:path');
     await page.waitForFunction(() => document.querySelector('#appearance-state').textContent.includes('失败'));
     assert.deepEqual(await appearance(),[true,false]);
     rejectStyle = false;
-    await page.selectOption('#pref-uiStyle','glass');
+    await page.click('.appearance .fold');
+    assert(await page.isVisible('#retry-uiStyle'));
+    await page.click('#retry-uiStyle');
+    await page.click('.appearance .fold');
     await page.waitForFunction(() => document.querySelector('#appearance-state').textContent === '已保存');
     await page.selectOption('#pref-defaultFormat','zip');
     await page.waitForFunction(() => document.querySelector('#defaults-state').textContent.includes('已保存'));
@@ -142,6 +164,8 @@ const path = require('node:path');
     assert.equal(await page.inputValue('#archive-fmt'),'zip');
     await page.check('#once-keep');
     await page.click('#tab-settings');
+    assert.equal(await page.locator('.card.folded').count(),4);
+    await page.click('.card:has(#set-auto-password) .fold');
     await page.check('#set-auto-password');
     await page.waitForFunction(() => document.querySelector('#save-state').textContent==='已保存');
     await page.click('#tab-extract');
@@ -160,8 +184,59 @@ const path = require('node:path');
     assert.equal(submitted.options.keepOriginal,true);
     assert.deepEqual(submitted.selection,{id:'test-ref',ids:[29999],exclude:true});
     assert(!('members' in submitted));
+    paged = true;
+    await page.setViewportSize({width:390,height:844});
+    await page.goto('http://yuzip.test/index.html?path=/vol1/1000/big.zip',{waitUntil:'networkidle'});
+    await page.click('#page-next');
+    await page.waitForFunction(() => document.querySelector('#page-range').textContent.startsWith('201'));
+    await page.locator('.tree-row input').first().uncheck();
+    await page.fill('#tree-search','3100');
+    await page.waitForFunction(() => document.querySelectorAll('.tree-row').length === 1);
+    await page.click('.path-details');
+    assert.match(await page.textContent('#alert-message'),/3100/);
+    await page.click('#alert-ok');
+    await page.uncheck('.tree-row input');
+    assert.match(await page.textContent('#sel-count'),/3198/);
+    await page.selectOption('#policy','overwrite');
+    await page.click('#preview-files');
+    await page.waitForSelector('#alert-modal:not([hidden])');
+    assert.match(await page.textContent('#alert-message'),/file.txt/);
+    await page.click('#alert-ok');
+    await Promise.all([page.waitForResponse('**/api/extract'),page.click('#btn-extract')]);
+    assert.deepEqual(submitted.selection,{id:'page-ref',ids:[200,3100],exclude:true});
+    await page.click('#tab-tasks');
+    await page.click('#restore-list button');
+    assert.equal(recovered,false);
+    await page.click('#size-confirm-ok');
+    await page.waitForSelector('#alert-modal:not([hidden])');
+    assert.match(await page.textContent('#alert-message'),/before.txt.恢复/);
+    assert.equal(recovered,true);
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator,'userAgent',{value:'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148'});
+    });
+    await page.goto('http://yuzip.test/index.html?mobileHost=1',{waitUntil:'networkidle'});
+    assert.equal(await mode(),'dark');
+    await page.emulateMedia({colorScheme:'dark'});
+    await page.waitForTimeout(60);
+    await page.evaluate(() => { window.mode='light'; });
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
+    await page.emulateMedia({colorScheme:'light'});
+    await page.emulateMedia({colorScheme:'dark'});
+    await page.waitForTimeout(450);
+    assert.equal(await mode(),'light','固定的飞牛浅色不受设备深色影响');
+    await page.evaluate(() => { window.mode='dark'; window.dispatchEvent(new Event('pageshow')); });
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
+    await page.click('#theme-toggle');
+    await page.evaluate(() => { window.mode='light'; document.dispatchEvent(new Event('resume')); });
+    await page.waitForTimeout(400);
+    assert.equal(await mode(),'dark','固定深色不受恢复事件影响');
+    await page.click('#theme-toggle');
+    await page.click('#theme-toggle');
+    assert.equal(await mode(),'light');
+    await page.evaluate(() => { window.mode='dark'; });
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark',null,{timeout:6500});
     assert.deepEqual(errors,[]);
-    console.log('PASS four appearance combinations, reload, failed save, fnOS theme, cancel, vault, settings, 9 widths, keep original, 30k tree and compact request');
+    console.log('PASS four appearance combinations, reload, failed save, fnOS theme, cancel, vault, settings, 9 widths, keep original, 30k tree, paged search, selection, overwrite preview, recovery and mobile theme without event bus');
   } finally {
     await browser.close();
   }

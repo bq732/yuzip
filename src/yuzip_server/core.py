@@ -24,6 +24,16 @@ def _job_update(job, **fields):
     if job is None:
         return
     with JOBS_LOCK:
+        if ("stage" in fields and fields["stage"] != job.get("stage")) or fields.get("done"):
+            now = time.monotonic()
+            prev = job.get("_phase")
+            if prev:
+                timings = job.setdefault("_timings", {})
+                timings[prev] = round(timings.get(prev, 0) + now - job["_phase_at"], 3)
+            text = fields.get("stage", "")
+            job["_phase"] = next((k for k in ("等待", "密码", "检查", "合并", "提交", "暂存", "压缩", "解压")
+                                  if k in text), "其他")
+            job["_phase_at"] = now
         job.update(fields)
 
 

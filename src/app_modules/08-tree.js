@@ -222,6 +222,7 @@ function makeTreeRow(node, depth, sel) {
   name.title = node.path || node.name;
   name.onclick = () => { if (node.children.size) return toggleTreeNode(node); if (sel.disabled) return; sel.checked = !sel.checked; sel.onchange(); };
   row.appendChild(name);
+  row.appendChild(pathDetails(name.title));
   const sz = document.createElement('span'); sz.className = 'file-size muted';
   sz.textContent = humanSize(node._size || 0);
   row.appendChild(sz);
@@ -291,7 +292,12 @@ function renderTree(reset = false) {
   syncTreeHeader();
 }
 $('filelist').onscroll = () => { if (treeRoot) paintTree(); };
-$('tree-search').oninput = $('tree-sort').onchange = $('tree-only').onchange = () => renderTree(true);
+$('tree-search').oninput = $('tree-sort').onchange = $('tree-only').onchange = () => {
+  if (!listing?.paged) return renderTree(true);
+  clearTimeout(searchDelay);
+  const current = listing;
+  searchDelay = setTimeout(() => { if (current === listing) loadPage(0); }, 200);
+};
 for (const id of ['tree-expand','tree-collapse']) $(id).onclick = () => {
   for (const node of treeNodes.values()) node._expanded = id === 'tree-expand';
   $('tree-search').value = '';
@@ -300,6 +306,9 @@ for (const id of ['tree-expand','tree-collapse']) $(id).onclick = () => {
 };
 
 function renderListing() {
+  clearTimeout(searchDelay);
+  $('pages').hidden = !listing?.paged;
+  $('tree-expand').hidden = $('tree-collapse').hidden = !!listing?.paged;
   if (!listing) {
     syncListCardMode();
     flatRows = []; filteredTree = false;
@@ -334,6 +343,19 @@ function renderListing() {
   $('tree-search').value = '';
   $('tree-only').checked = false;
   $('fallback-note').hidden = !listing.fromSuffix;
+  if (listing.paged) {
+    treeRoot = null;
+    treeNodes.clear();
+    flatRows = [];
+    $('tree-sort').value = 'name';
+    $('panel-extract').classList.add('compact-source');
+    $('list-summary').textContent = listing.count + ' 项' + fmt + ' · 分页浏览文件';
+    listing.exclude = true;
+    listing.selectedBytes = listing.totalBytes;
+    drawPage();
+    updateDestination();
+    return;
+  }
   treeRoot = buildEntryTree(listing.entries);
   $('panel-extract').classList.add('compact-source');
   updateDestination();
@@ -355,6 +377,14 @@ function updateSelCount() {
   $('sel-count').textContent = '已选 ' + n + ' / ' + (treeRoot?._leafTotal || 0) + ' 项 · ' + humanSize(size);
 }
 $('sel-all').onchange = () => {
+  if (listing?.paged) {
+    listing.selected.clear();
+    listing.exclude = $('sel-all').checked;
+    listing.selectedBytes = listing.exclude ? listing.totalBytes : 0;
+    drawPage();
+    if ($('tree-only').checked) loadPage(0);
+    return;
+  }
   if (!listing || !treeRoot) return;
   const checked = $('sel-all').checked;
   if (filteredTree) {
@@ -370,3 +400,93 @@ $('sel-all').onchange = () => {
   treeCountsStale = !checked;
   refreshTreeChecks();
 };
+
+
+function pathDetails(path) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'ghost path-details';
+  btn.textContent = '…';
+  btn.title = '查看完整路径';
+  btn.onclick = () => showAlert(btn.title, path);
+  return btn;
+}
+
+let searchDelay;
+async function loadPage(offset) {
+  const current = listing;
+  const request = current.pageRequest = {};
+  const only = $('tree-only').checked;
+  try {
+    const page = await api('/api/list-page','POST',{
+      path: current.path, listingId: current.listingId, offset,
+      query: $('tree-search').value, sort: $('tree-sort').value, only,
+      exclude: current.exclude, ids: only ? [...current.selected] : []
+    });
+    if (current !== listing || request !== current.pageRequest) return;
+    Object.assign(current, {entries:page.entries, offset:page.offset, matched:page.matched});
+    drawPage();
+    $('filelist').scrollTop = 0;
+  } catch (err) {
+    if (listing === current && request === current.pageRequest) showAlert('分页加载失败',err.message);
+  }
+}
+function drawPage() {
+  const {offset, entries, matched, fileCount, selected, exclude} = listing;
+  const chosen = e => selected.has(e.memberId) !== exclude;
+  const fl = $('filelist');
+  fl.innerHTML = '';
+  const toggle = $('page-toggle');
+  const update = () => {
+    const n = exclude ? fileCount - selected.size : selected.size;
+    listing.selectAll = n === fileCount;
+    listing.empty = !n;
+    $('select-label').textContent = '全选整个包';
+    $('sel-all').checked = listing.selectAll;
+    $('sel-all').indeterminate = n > 0 && !listing.selectAll;
+    $('sel-count').textContent = '已选 ' + n + ' / ' + fileCount + ' 项 · ' + humanSize(listing.selectedBytes);
+    toggle.textContent = entries.length && entries.every(chosen) ? '取消本页' : '选择本页';
+    syncExtractMode();
+  };
+  function change(e, checked) {
+    if (chosen(e) === checked) return;
+    if (checked !== exclude) selected.add(e.memberId);
+    else selected.delete(e.memberId);
+    listing.selectedBytes += checked ? e.Size : -e.Size;
+  }
+  for (const e of entries) {
+    const row = document.createElement('div');
+    row.className = 'tree-row file-row';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = chosen(e);
+    box.setAttribute('aria-label',e.Path);
+    box.onchange = () => {
+      change(e, box.checked);
+      update();
+      if ($('tree-only').checked) loadPage(offset);
+    };
+    const name = document.createElement('span');
+    name.className = 'file-name';
+    name.textContent = name.title = e.Path;
+    name.onclick = () => box.click();
+    const size = document.createElement('span');
+    size.className = 'file-size muted';
+    size.textContent = humanSize(e.Size);
+    row.append(box,name,pathDetails(e.Path),size);
+    fl.appendChild(row);
+  }
+  toggle.disabled = !entries.length;
+  toggle.onclick = () => {
+    const check = !entries.every(chosen);
+    for (const e of entries) change(e, check);
+    drawPage();
+    if ($('tree-only').checked) loadPage(offset);
+  };
+  $('page-prev').disabled = !offset;
+  $('page-next').disabled = offset + entries.length >= matched;
+  $('page-prev').onclick = () => loadPage(offset - 200);
+  $('page-next').onclick = () => loadPage(offset + 200);
+  $('page-range').textContent = matched ? (offset + 1) + '–' + (offset + entries.length) + ' / ' + matched : '无匹配文件';
+  update();
+}

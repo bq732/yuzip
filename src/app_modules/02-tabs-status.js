@@ -20,7 +20,7 @@ function showTab(name) {
   if (changed) window.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
   if (name === 'settings') loadVault();
   else if (changed) maskVaultPasswords();
-  if (name === 'tasks') startMonitor();
+  if (name === 'tasks') { startMonitor(); loadRecoveries(); }
   else if (!monitorRunning) stopMonitor();
 }
 for (const t of document.querySelectorAll('.tab')) {

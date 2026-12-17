@@ -108,7 +108,7 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(cmd, timeout)
             # 取消自检：/api/cancel 读进程表与这里写 job["proc"] 之间有窄竞态，轮询兜底保证 cancelled 置位后至多 0.5 秒内杀掉子进程。
-            if job is not None and job.get("cancelled"):
+            if _cancelled(job):
                 proc.kill()
                 proc.wait()
                 raise RuntimeError("任务已取消")
@@ -137,7 +137,7 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
         raise RuntimeError("7-Zip 处理停滞超时（超过 %d 秒没有任何输出）" % timeout)
     finally:
         _yz_core._job_update(job, proc=None, procs=[])
-    if job is not None and job.get("cancelled"):
+    if _cancelled(job):
         raise RuntimeError("任务已取消")
     if acc is not None:
         return proc.returncode, "\n".join(lines)
@@ -187,7 +187,7 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
     def _append_line(line):
         if collect:
             lines.append(line)
-        if _yz_http_helpers.log is not None and line.strip():
+        if log is not None and line.strip():
             _yz_core._job_log(job, line)
 
     # parse_percent 分支的进度/日志解析统一走累加器，与 run7z 同一份实现。
@@ -221,7 +221,7 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
                 remaining = _remaining()
                 if remaining <= 0:
                     _expired()
-                if job is not None and job.get("cancelled"):
+                if _cancelled(job):
                     _kill_all()
                     raise RuntimeError("任务已取消")
                 try:
@@ -255,3 +255,12 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
     finally:
         _yz_core._job_update(job, proc=None, procs=[])
     return "\n".join(lines)
+
+
+def _cancelled(job):
+    if job is None:
+        return False
+    event = job.get("_cancel_event")
+    if event and event.is_set():
+        job["cancelled"] = True
+    return job.get("cancelled")

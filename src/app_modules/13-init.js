@@ -25,6 +25,8 @@ loadConfig().then(() => {
   renderSettingsForm();
   resetOnceOptions();
   loadDefaults();
+  restoreFolds();
+  loadRecoveries(true);
   initFromUrl();
   resumeBackgroundJobs();
 });

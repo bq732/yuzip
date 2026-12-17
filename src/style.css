@@ -966,3 +966,13 @@ input[type=checkbox]{accent-color:#1869e3}
 @supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
   :root[data-nav-style=glass] :is(.tabs,#theme-toggle.ghost),:root[data-ui-style=glass] :is(.run-bar,.modal-box,dialog){background:var(--bg-elev)}
 }
+
+
+#pages:not([hidden]),#save-retries:not([hidden]){display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+#save-retries:not([hidden]){position:sticky;top:0;z-index:3;background:var(--bg-elev);padding:8px}
+#pages{margin:6px 0}
+.file-row .path-details{flex:none;min-width:32px;padding:4px 6px}
+.chip-name[role=button]{cursor:pointer}
+#restore-list button,#alert-message,#size-confirm-message,#target-preview{overflow-wrap:anywhere;white-space:pre-wrap}
+#restore-list button{max-width:100%;height:auto;text-align:left}
+#alert-message,#size-confirm-message{overflow:auto;max-height:52vh}

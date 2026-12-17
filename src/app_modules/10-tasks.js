@@ -328,6 +328,7 @@ async function loadTaskLog(row, id) {
 
 const historyRows = new Map();
 let historyLimit = 40;
+let batchTotals = {};
 const collapsedBatches = new Set();
 function category(j) {
   if (j.passwordPrompt || j.needPassword || j.needConfirm || j.state === 'partial' || j.result?.originalDeleteError || j.result?.nestedPartial ||
@@ -343,7 +344,7 @@ function drawTaskList(list, jobs) {
   const elements = new Map([...list.children].map(r => [r.dataset.id,r]));
   const groups = new Map();
   for (const j of sorted) {
-    if (filter && category(j) !== filter) continue;
+    if (filter === 'retryable' ? !j.retryable : filter && category(j) !== filter) continue;
     const id = j.batchId || j.id;
     if (!groups.has(id)) groups.set(id, []);
     groups.get(id).push(j);
@@ -356,12 +357,13 @@ function drawTaskList(list, jobs) {
     anchor = row.nextSibling;
   }
   for (const [id, rows] of groups) {
-    if (rows.length > 1) {
+    const total = batchTotals[id];
+    if (rows.length > 1 || total?.total > 1) {
       const key = 'batch-' + id;
       const btn = elements.get(key) || document.createElement('button');
       btn.className = 'ghost batch-group';
       btn.textContent = (collapsedBatches.has(id) ? '▸ ' : '▾ ') + '批次 ' + id.slice(-5) +
-        ' · 已结束 ' + rows.filter(j => j.done).length + ' / ' + rows.length + ' · 待处理 ' + rows.filter(j => category(j) === 'attention').length;
+        ' · 已结束 ' + (total?.done ?? rows.filter(j => j.done).length) + ' / ' + (total?.total ?? rows.length) + ' · 待处理 ' + rows.filter(j => category(j) === 'attention').length;
       btn.onclick = () => {
         if (collapsedBatches.has(id)) collapsedBatches.delete(id); else collapsedBatches.add(id);
         drawTaskList(list,jobs);
@@ -417,6 +419,7 @@ async function refreshTasks() {
     const tracked = [...jobParams.keys()];
     const since = [...historyRows.keys()].join(',');
     const r = await api('/api/jobs?compact=1&limit=' + historyLimit + '&since=' + since, 'GET', null, 20000);
+    batchTotals = r.batches || {};
     setStatus(true, '', 'jobs');
     const changed = new Map((r.jobs || []).map(j => [j.id,j]));
     const jobs = r.ids ? r.ids.map(id => changed.get(id) || historyRows.get(id)).filter(Boolean) : [...changed.values()];
@@ -432,7 +435,7 @@ async function refreshTasks() {
     if (qi) {
       
       const parts = [];
-      if (r.max) parts.push('全局并发 ' + r.max);
+      if (r.max) parts.push('重任务上限 ' + r.max + ' · 当前生效 ' + (r.effectiveMax ?? r.max));
       if (r.lightMax) parts.push('轻任务并发 ' + r.lightMax);
       qi.textContent = parts.length
         ? `· ${parts.join('/')}${r.queued ? ' · 排队 ' + r.queued : ''}`
@@ -443,9 +446,13 @@ async function refreshTasks() {
     if (ph) {
       const activeCount = (r.running || 0) + (r.lightRunning || 0);
       const waiting = jobs.filter(j => j.passwordPrompt || j.needPassword || j.needConfirm).length;
-      ph.textContent = '全局运行 ' + activeCount + ' · 本账号等待输入 ' + waiting;
+      ph.textContent = '全局运行 ' + activeCount + ' · 列表与预检 ' + (r.syncRunning || 0) + ' · 本账号等待输入 ' + waiting;
     }
     const pl = $('parallel-limit');
+    if (pl) {
+      pl.disabled = cfg?.canSetParallel === false;
+      pl.title = pl.disabled ? '只有获授权的管理员可以修改全局并发' : '';
+    }
     if (pl && r.max && Number(pl.value) !== r.max) {
       // 仅下拉存在该选项时赋值，否则空串被后端当成 0
       if ([...pl.options].some(o => Number(o.value) === r.max)) pl.value = String(r.max);
@@ -625,3 +632,33 @@ $('codepage').onchange = () => {
   if (paths.length >= 2) { invalidateListing(); return; }
   if (paths.length === 1) doList();
 };
+
+
+let recoveryRequest;
+async function loadRecoveries(notify = false) {
+  const request = recoveryRequest = {};
+  try {
+    const {items = []} = await api('/api/recoveries');
+    if (request !== recoveryRequest) return;
+    $('recoveries').hidden = !items.length;
+    const list = $('restore-list');
+    list.replaceChildren();
+    for (const item of items) {
+      const btn = document.createElement('button');
+      btn.className = 'ghost';
+      btn.textContent = '核对 ' + item.count + ' 个旧文件 · ' + item.folder;
+      btn.onclick = () => showConfirm('原位置已有文件时将另存为“.恢复”副本。\n' +
+        (item.count > item.paths.length ? '仅列前 20 项，将恢复全部 ' + item.count + ' 项。\n' : '') +
+        item.paths.join('\n'), async () => {
+          btn.disabled = true;
+          try {
+            const r = await api('/api/recover','POST',{id:item.id},120000);
+            showAlert('已恢复 ' + r.paths.length + ' 个旧文件',r.paths.slice(0,100).join('\n'));
+          } catch (e) { showAlert('恢复未完成', e.message); }
+          finally { loadRecoveries(); }
+        },null,'核对恢复清单','恢复旧文件');
+      list.appendChild(btn);
+    }
+    if (items.length && notify) toast('发现待恢复的旧文件，请在任务页核对');
+  } catch (e) { if (!notify) toast('无法检查待恢复文件 ' + e.message); }
+}

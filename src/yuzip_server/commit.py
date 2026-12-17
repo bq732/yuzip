@@ -2,6 +2,8 @@ import json
 import os
 import shutil
 import tempfile
+import threading
+import uuid
 
 # 同盘提交。只信任暂存中的文件，不将目标目录的外部变化当成任务产物。
 def _discard_stage(stage):
@@ -63,7 +65,7 @@ def _stage_inventory(source, final, job):
 def _merge_stage_into(source, final, overwrite, job, files, dirs):
     # 备份独立于暂存区，回滚失败或异常断电时保留原件及路径映射。
     undo, created, written = [], [], {}
-    backup = record = None
+    backup = record = recovery = journal = None
     keep = False
     try:
         for directory in dirs:
@@ -87,12 +89,20 @@ def _merge_stage_into(source, final, overwrite, job, files, dirs):
                 if backup is None:
                     backup = tempfile.mkdtemp(prefix=".yuzip-restore-", dir=os.path.dirname(final))
                     record = open(os.path.join(backup, "restore.jsonl"), "x", encoding="utf-8")
+                    recovery = _open_recovery(backup, job.get("uid"))
+                    journal = open(os.path.join(_registry(), recovery), "a", encoding="utf8")
                 old = os.path.join(backup, str(len(undo)))
                 record.write(json.dumps([os.path.basename(old), dest]) + "\n")
                 record.flush()
                 os.fsync(record.fileno())
+                journal.write(json.dumps([os.path.basename(old), dest, _stamp(dest)[:4]]) + "\n")
+                journal.flush()
+                os.fsync(journal.fileno())
                 os.replace(dest, old)
             undo.append((dest, old, stamp))
+            if old:
+                _sync_dir(backup)
+                _sync_dir(os.path.dirname(dest))
             # 排他创建，检查后并发出现的文件不允许被覆盖。
             try:
                 os.link(src, dest)
@@ -112,6 +122,8 @@ def _merge_stage_into(source, final, overwrite, job, files, dirs):
             written[dest] = _stamp(dest)
             if written[dest][:4] != stamp[:4]:
                 raise RuntimeError("目标文件在提交期间被其他程序修改")
+        if job.get("cancelled"):
+            raise RuntimeError("已停止提交，正在恢复")
         return written
     except BaseException as cause:
         leftovers = []
@@ -137,8 +149,12 @@ def _merge_stage_into(source, final, overwrite, job, files, dirs):
             raise RuntimeError("未完全恢复，保留外部变化。请检查 %s" % (backup or leftovers[0])) from cause
         raise
     finally:
+        if journal:
+            journal.close()
         if record:
             record.close()
+        if recovery:
+            _end_recovery(recovery, keep)
         if backup and not keep:
             shutil.rmtree(backup, ignore_errors=True)
 
@@ -151,6 +167,8 @@ def _commit_stage(layout, stage, job=None, overwrite=False):
     try:
         job["_last_new_files"] = {}
         if not os.listdir(stage):
+            if job.get("_expected_files"):
+                job["_short_stage"] = True
             return 0, 0
         source = stage
         if layout["single"]:
@@ -158,6 +176,14 @@ def _commit_stage(layout, stage, job=None, overwrite=False):
             if os.path.isdir(candidate) and not os.path.islink(candidate):
                 source = candidate
         files, dirs, size = _stage_inventory(source, final, job)
+        # 大小写不敏感卷、解码后同名等仍可能在暂存阶段合并，不可当作成功。
+        expected = job.get("_expected_paths")
+        if expected:
+            prefix = layout["root"] + "/" if source != stage else ""
+            for path in files:
+                expected.discard(prefix + os.path.relpath(path, final))
+        if expected or len(files) < job.get("_expected_files", 0):
+            job["_short_stage"] = True
         _yz_pathutil.recheck_path(final)
         if job.get("cancelled"):
             raise RuntimeError("任务已取消")
@@ -181,3 +207,123 @@ def _commit_stage(layout, stage, job=None, overwrite=False):
     finally:
         _discard_stage(stage)
         job.pop("_stage_dir", None)
+
+
+# 可信索引仅存于应用数据目录。用户目录内的映射供人工查看，不用于决定恢复路径。
+_recovery_lock = threading.Lock()
+_active_backups = set()
+
+
+def _registry():
+    return os.path.join(os.path.dirname(_yz_vault.TEMP_JOURNAL), "recovery")
+
+
+def _sync_dir(folder):
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _open_recovery(backup, uid):
+    directory = _registry()
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    key = uuid.uuid4().hex
+    path = os.path.join(directory, key)
+    with _recovery_lock:
+        with open(path, "x", encoding="utf8") as output:
+            output.write(json.dumps([str(uid), backup, _stamp(backup)[:2]]) + "\n")
+            output.flush()
+            os.fsync(output.fileno())
+        _sync_dir(directory)
+        _sync_dir(os.path.dirname(backup))
+        _active_backups.add(key)
+    return key
+
+
+def _end_recovery(key, keep):
+    with _recovery_lock:
+        if not keep:
+            try:
+                os.unlink(os.path.join(_registry(), key))
+            except OSError:
+                pass
+        _active_backups.discard(key)
+
+
+def _records(uid, key):
+    if key in _active_backups or len(key) != 32 or not key.isalnum():
+        return
+    path = os.path.join(_registry(), key)
+    with open(path, encoding="utf8") as src:
+        owner, folder, identity = json.loads(next(src))
+        if owner != str(uid) or tuple(identity) != _stamp(folder)[:2]:
+            return
+        _yz_pathutil.recheck_path(folder)
+        if _yz_acl.acl_denied(folder, uid, "read"):
+            return
+        for line in src:
+            # 每条完整记录同步后才允许移走原件。断电产生的半行不影响此前已同步的记录。
+            if not line.endswith("\n"):
+                break
+            index, dest, stamp = json.loads(line)
+            old = os.path.join(folder, index)
+            if not os.path.lexists(old):
+                continue
+            _yz_pathutil.recheck_path(old)
+            _yz_pathutil.recheck_path(dest)
+            if (not os.path.isfile(old) or os.path.islink(old) or _stamp(old)[:4] != tuple(stamp)
+                    or _yz_acl.acl_denied(old, uid, "read")
+                    or _yz_acl.acl_denied(os.path.dirname(dest), uid, "write")):
+                continue
+            yield old, dest, stamp
+
+
+def recoveries(uid):
+    rows = []
+    with _recovery_lock:
+        try:
+            keys = os.listdir(_registry())
+        except FileNotFoundError:
+            return rows
+        for key in keys:
+            try:
+                paths = []
+                count = 0
+                for old, dest, _ in _records(uid, key):
+                    if count < 20:
+                        paths.append(dest)
+                    count += 1
+                if count:
+                    rows.append({"id": key, "count": count, "folder": os.path.dirname(old),
+                                 "paths": paths})
+            except (OSError, ValueError, StopIteration, RuntimeError):
+                continue
+    return rows
+
+
+def restore(uid, key):
+    """不覆盖用户的后续写入。以排他硬链接恢复，源和目标在同盘。"""
+    restored = []
+    with _recovery_lock:
+        for old, dest, stamp in _records(uid, key):
+            if _yz_acl.acl_denied(os.path.dirname(old), uid, "write"):
+                raise ValueError("没有恢复目录写权限")
+            if os.path.lexists(dest):
+                dest = _yz_pathutil.unique_target(dest + ".恢复")
+            os.link(old, dest, follow_symlinks=False)
+            if _stamp(dest)[:4] != tuple(stamp) or _stamp(old) != _stamp(dest):
+                raise ValueError("恢复期间文件发生变化，请手动核对")
+            _sync_dir(os.path.dirname(dest))
+            os.unlink(old)
+            restored.append(dest)
+        if not restored:
+            raise ValueError("没有可恢复的文件，请刷新并检查权限")
+        # 未恢复、被修改的备份保留。只清理已空的恢复目录。
+        folder = os.path.dirname(old)
+        if os.listdir(folder) == ["restore.jsonl"]:
+            os.unlink(os.path.join(folder, "restore.jsonl"))
+            os.rmdir(folder)
+            os.unlink(os.path.join(_registry(), key))
+    return restored

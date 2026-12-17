@@ -7,7 +7,7 @@ function updateDestination() {
   const src = currentExtractPath();
   const home = $('extract-dest').value.trim() || src.slice(0,src.lastIndexOf('/'));
   const root = treeRoot?.children.size === 1 ? treeRoot.children.values().next().value : null;
-  const name = root?.folder ? root.name : src.split('/').pop().replace(/(\.tar)?\.[^.]+$/i, '');
+  const name = listing?.outputRoot || (root?.folder ? root.name : src.split('/').pop().replace(/(\.tar)?\.[^.]+$/i, ''));
   $('target-preview').textContent = batch ? '分别按包名或顶层文件夹输出' :
     '预计输出　' + home.replace(/\/$/, '') + '/' + name;
   $('overwrite-warning').hidden = $('policy').value !== 'overwrite';
@@ -89,9 +89,11 @@ function loadAppearance() {
           if (result.settings?.[key] !== value) throw new Error('服务器未保存外观设置');
           cfg.settings = result.settings;
           failed.delete(key);
+          saveRetry(key);
         } catch (e) {
           if (change === version) {
             failed.add(key);
+            retryPreference(key,control,value);
             apply(currentSettings()[key]);
             toast('外观保存失败，已恢复原设置。' + e.message);
           }
@@ -117,10 +119,15 @@ function loadDefaults() {
       settingsSaveChain = settingsSaveChain.then(async () => {
         try {
           const r = await api('/api/settings','POST',{[key]:value});
+          if (r.settings?.[key] !== value) throw Error('服务器未保存偏好设置');
           cfg.settings = r.settings;
+          saveRetry(key);
           $('defaults-state').textContent = '已保存，下次打开生效';
         } catch(e) {
-          if (control.value === value) control.value = currentSettings()[key] || original.value;
+          if (control.value === value) {
+            control.value = currentSettings()[key] || original.value;
+            retryPreference(key,control,value);
+          }
           $('defaults-state').textContent = '保存失败，请重新选择';
           toast('保存失败 ' + e.message);
         }
@@ -133,6 +140,7 @@ function loadDefaults() {
   packSummary();
 }
 // 折叠摘要与保存状态分开，避免后台返回时覆盖摘要或展开后恢复旧状态。
+const foldControls = [];
 const settingCards = document.querySelectorAll('#panel-settings .card');
 function updateFoldSummaries() {
   const s = currentSettings();
@@ -176,11 +184,71 @@ for (const card of settingCards) {
   };
   toggle.onclick = () => {
     setExpanded(card.classList.contains('folded'));
+    persistFolds();
     if (card.classList.contains('folded')) {
       if (card.querySelector('#vault-list')) maskVaultPasswords();
       updateFoldSummaries();
     }
   };
   head.append(summary,toggle);
+  foldControls.push(setExpanded);
   setExpanded(true);
+}
+
+
+$('preview-files').onclick = async () => {
+  const path = currentExtractPath();
+  if (!listing || path !== listing.path || extractSelection().length !== 1) return toast('请先打开单个压缩包');
+  const selection = listing.paged ? pageSelection() : listing.selectAll ? {} : {members:[...listing.selected]};
+  $('preview-files').disabled = true;
+  try {
+    const r = await api('/api/preview','POST',{path, dest:$('extract-dest').value.trim(),
+      codepage:$('codepage').value,...cachedPasswordFor(path),...selection},60000);
+    const scope = r.limited ? '仅检查前 5000 个文件，至少 ' : '发现 ';
+    showAlert('覆盖清单', r.target + '\n' + scope + r.count + ' 个同名文件' +
+      (r.count > r.paths.length ? '，仅列前 100 个' : '') + '。仅预览外层，实际以写入时为准。\n' + r.paths.join('\n'));
+  } catch (err) { showAlert('无法预览',err.message); }
+  finally { $('preview-files').disabled = false; }
+};
+
+
+function saveRetry(id,label,retry) {
+  const area = $('save-retries');
+  $('retry-' + id)?.remove();
+  if (retry) {
+    const btn = document.createElement('button');
+    btn.id = 'retry-' + id;
+    btn.className = 'ghost danger';
+    btn.textContent = label + '未保存，点击重试';
+    btn.onclick = retry;
+    area.appendChild(btn);
+  }
+  area.hidden = !area.childElementCount;
+}
+function retryPreference(key,control,value) {
+  const labels = {navStyle:'导航栏风格',uiStyle:'界面风格',defaultFormat:'压缩格式',
+    defaultLevel:'压缩等级',defaultPolicy:'同名处理',defaultThreads:'线程数'};
+  saveRetry(key,labels[key],() => { control.value = value; control.onchange(); });
+}
+function restoreFolds() {
+  const mask = cfg?.settings?.foldedSettings ?? 24;
+  foldControls.forEach((apply,i) => apply(!(mask & (1 << i))));
+  updateFoldSummaries();
+}
+let foldVersion = 0;
+function persistFolds() {
+  const version = ++foldVersion;
+  const foldedSettings = [...settingCards].reduce((mask,card,i) =>
+    mask | (card.classList.contains('folded') ? 1 << i : 0),0);
+  settingsSaveChain = settingsSaveChain.then(async () => {
+    if (version !== foldVersion) return;
+    try {
+      const r = await api('/api/settings','POST',{foldedSettings});
+      if (r.settings?.foldedSettings !== foldedSettings) throw Error();
+      cfg.settings = r.settings;
+      saveRetry('fold');
+    } catch {
+      if (version === foldVersion) saveRetry('fold','折叠状态',persistFolds);
+    }
+  });
 }

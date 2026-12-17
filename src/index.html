@@ -79,6 +79,12 @@
           <label class="check"><input type="checkbox" id="tree-only"> 只看已选</label>
           <button class="ghost" id="check-archive">检测完整性</button>
         </div>
+        <div class="tree-tools" id="pages" hidden>
+          <button class="ghost" id="page-prev">上一页</button>
+          <span class="hint" id="page-range" aria-live="polite"></span>
+          <button class="ghost" id="page-next">下一页</button>
+          <button class="ghost" id="page-toggle">选择本页</button>
+        </div>
         <div class="filelist" id="filelist"></div>
 
        <div class="action-bar">
@@ -98,7 +104,7 @@
            </div>
            <p class="hint" id="target-preview"></p>
            <label>遇到同名目录<select id="policy"><option value="rename">自动重命名整个文件夹</option><option value="skip">合并，跳过同名文件</option><option value="overwrite">合并，覆盖同名文件</option></select></label>
-           <p class="warn hint" id="overwrite-warning" hidden>将替换同名文件，请先确认目标路径。</p>
+           <p class="warn hint" id="overwrite-warning" hidden>将替换同名文件。<button class="ghost" id="preview-files">查看覆盖清单</button></p>
            <label class="check switch"><input id="once-recursive" type="checkbox">递归解压内层包</label>
            <details id="once-nested"><summary>嵌套与清理选项</summary>
              <label class="check"><input id="once-clean" type="checkbox">成功后清理中间包</label>
@@ -175,6 +181,11 @@
 
     <!-- 任务 -->
     <section class="panel" id="panel-tasks" role="tabpanel" aria-labelledby="tab-tasks" hidden>
+      <div class="card" id="recoveries" hidden>
+        <h2>待恢复的旧文件</h2>
+        <p class="hint">核对后再恢复。原位置已有文件时，旧文件会另存，保留当前版本。</p>
+        <div id="restore-list"></div>
+      </div>
       <section class="card">
         <div class="card-head">
           <div class="head-main"><h2>任务监测 <span class="hint" id="queue-info"></span></h2>
@@ -193,13 +204,14 @@
           <span class="hint" id="parallel-hint">超限排队，自动并行</span>
         </div>
         <p class="empty-note" id="tasks-empty">还没有任务。解压或压缩开始后，进度会显示在这里，可以随时停止。</p>
-        <div class="tree-tools"><select id="task-filter" aria-label="任务筛选"><option value="">全部任务</option><option value="attention">待处理</option><option value="running">运行中与排队</option><option value="ended">已结束</option></select><span class="hint" id="task-totals"></span></div>
+        <div class="tree-tools"><select id="task-filter" aria-label="任务筛选"><option value="">全部任务</option><option value="attention">待处理</option><option value="retryable">可重试</option><option value="running">运行中与排队</option><option value="ended">已结束</option></select><span class="hint" id="task-totals"></span></div>
         <div id="task-list" class="task-list"></div><button class="ghost" id="task-more" hidden>更多历史任务</button>
       </section>
     </section>
 
     <!-- ================= 设置 ================= -->
     <section class="panel" id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
+      <div id="save-retries" role="status" hidden></div>
       <section class="card">
         <div class="card-head">
           <div class="head-main"><h2>密码库</h2></div>

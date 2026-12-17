@@ -29,7 +29,7 @@ async function doList(password, passwordEncoding) {
   const seq = ++listSeq;
   try {
     const result = await api('/api/list', 'POST', {
-      path, codepage: $('codepage').value,
+      path, paged: true, codepage: $('codepage').value,
       password: usePwd, passwordEncoding: useEnc
     }, 60000);
     // 丢弃迟到请求，避免覆盖新包列表

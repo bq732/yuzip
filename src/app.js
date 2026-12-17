@@ -104,7 +104,7 @@ function showTab(name) {
   if (changed) window.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
   if (name === 'settings') loadVault();
   else if (changed) maskVaultPasswords();
-  if (name === 'tasks') startMonitor();
+  if (name === 'tasks') { startMonitor(); loadRecoveries(); }
   else if (!monitorRunning) stopMonitor();
 }
 for (const t of document.querySelectorAll('.tab')) {
@@ -174,20 +174,43 @@ function drawTheme() {
 function nextTheme() {
   return { auto: 'dark', dark: 'light', light: 'auto' }[themeMode];
 }
+// TrimJS 0.7 的移动端没有 $on。设备外观变化仅触发重读，飞牛固定主题始终优先。
+const deviceScheme = window.matchMedia?.('(prefers-color-scheme: dark)');
+let themeTimer, mobileWatch = false;
 function acceptHostTheme(value) {
-  const mode = value?.theme ?? value;
+  const setting = value?.theme ?? value?.nightMode ?? value;
+  const mode = (setting === 'auto' || setting === 'system') && deviceScheme
+    ? (deviceScheme.matches ? 'dark' : 'light') : setting;
   if (mode !== 'dark' && mode !== 'light') return;
   ++themeSeq;
-  hostTheme = mode;
-  drawTheme();
+  if (hostTheme !== mode) {
+    hostTheme = mode;
+    drawTheme();
+  }
 }
-async function refreshHostTheme() {
+function stopThemeCheck() {
+  ++themeSeq;
+  clearTimeout(themeTimer);
+}
+function refreshHostTheme() {
+  stopThemeCheck();
   if (themeMode !== 'auto' || document.hidden) return;
-  const seq = ++themeSeq;
-  try {
-    const config = await app.getPlatformConfig();
-    if (seq === themeSeq) acceptHostTheme(config?.theme);
-  } catch {} // 无宿主时不依赖浏览器的 prefers-color-scheme
+  // 返回 App 时原生配置可能晚于 WebView 更新。先即时读取，再短暂复查。
+  const read = async (attempt = 0) => {
+    if (themeMode !== 'auto' || document.hidden) return;
+    const seq = ++themeSeq;
+    try {
+      const config = await app.getPlatformConfig();
+      if (seq !== themeSeq) return;
+      acceptHostTheme(config);
+    } catch {
+      if (seq !== themeSeq) return;
+    }
+    if (!mobileWatch && app.isWeb !== false) return;
+    const delay = [300,1200][attempt] ?? 5000;
+    themeTimer = setTimeout(() => read(attempt + 1),delay);
+  };
+  read();
 }
 $('theme-toggle').onclick = () => {
   themeMode = nextTheme();
@@ -197,8 +220,22 @@ $('theme-toggle').onclick = () => {
 };
 drawTheme();
 refreshHostTheme();
-try { Promise.resolve(app.$on('os/theme', acceptHostTheme)).catch(() => {}); } catch {}
+(async () => {
+  try {
+    await app.$on('os/theme', acceptHostTheme);
+  } catch {
+    // 仅在原生桥接或 iOS 内嵌页面启用兜底。桌面仍走飞牛事件。
+    mobileWatch = app.isWeb === false || /iP(ad|hone|od)/.test(navigator.userAgent) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    if (mobileWatch) refreshHostTheme();
+  }
+})();
+if (deviceScheme?.addEventListener) deviceScheme.addEventListener('change', refreshHostTheme);
+else deviceScheme?.addListener?.(refreshHostTheme);
 window.addEventListener('focus', refreshHostTheme);
+window.addEventListener('pageshow', refreshHostTheme);
+window.addEventListener('pagehide', stopThemeCheck);
+document.addEventListener('resume', refreshHostTheme);
 document.addEventListener('visibilitychange', refreshHostTheme);
 
 // —— 职责：toast、弹窗焦点陷阱与文本复制 ——
@@ -768,11 +805,14 @@ $('alert-ok').onclick = () => {
 
 // 按到达顺序排队，避免后到者覆盖回调导致串任务
 const confirmQueue = createCallbackQueue((item) => {
+  $('size-confirm-title').textContent = item.title || '体积超限提醒';
+  $('size-confirm-ok').textContent = item.action || '继续解压';
+  $('size-confirm-cancel').textContent = item.title ? '取消' : '取消解压';
   $('size-confirm-message').textContent = item.message;
   openModal('size-confirm-modal', '#size-confirm-ok');
 });
-function showConfirm(message, onOk, onCancel) {
-  confirmQueue.push({ message: message || '', onOk: onOk || null, onCancel: onCancel || null });
+function showConfirm(message, onOk, onCancel, title, action) {
+  confirmQueue.push({ title, action, message: message || '', onOk: onOk || null, onCancel: onCancel || null });
 }
 
 function settleConfirm(which) {
@@ -918,6 +958,7 @@ async function saveFeatureSettings(patch) {
     if (r && r.settings) cfg.settings = r.settings;
     else cfg.settings = patch;
     if (latestSettingsPatch === patch) {
+      saveRetry('features');
       $('save-state').textContent = '已保存';
       $('save-state').onclick = null;
       updateFoldSummaries();
@@ -934,6 +975,7 @@ async function saveFeatureSettings(patch) {
           if (patch === latestSettingsPatch) renderSettingsForm();
         });
       };
+      saveRetry('features','功能设置',() => $('save-state').click());
       toast('保存设置失败: ' + e.message);
     }
   }
@@ -1013,7 +1055,7 @@ async function doList(password, passwordEncoding) {
   const seq = ++listSeq;
   try {
     const result = await api('/api/list', 'POST', {
-      path, codepage: $('codepage').value,
+      path, paged: true, codepage: $('codepage').value,
       password: usePwd, passwordEncoding: useEnc
     }, 60000);
     // 丢弃迟到请求，避免覆盖新包列表
@@ -1311,6 +1353,7 @@ function makeTreeRow(node, depth, sel) {
   name.title = node.path || node.name;
   name.onclick = () => { if (node.children.size) return toggleTreeNode(node); if (sel.disabled) return; sel.checked = !sel.checked; sel.onchange(); };
   row.appendChild(name);
+  row.appendChild(pathDetails(name.title));
   const sz = document.createElement('span'); sz.className = 'file-size muted';
   sz.textContent = humanSize(node._size || 0);
   row.appendChild(sz);
@@ -1380,7 +1423,12 @@ function renderTree(reset = false) {
   syncTreeHeader();
 }
 $('filelist').onscroll = () => { if (treeRoot) paintTree(); };
-$('tree-search').oninput = $('tree-sort').onchange = $('tree-only').onchange = () => renderTree(true);
+$('tree-search').oninput = $('tree-sort').onchange = $('tree-only').onchange = () => {
+  if (!listing?.paged) return renderTree(true);
+  clearTimeout(searchDelay);
+  const current = listing;
+  searchDelay = setTimeout(() => { if (current === listing) loadPage(0); }, 200);
+};
 for (const id of ['tree-expand','tree-collapse']) $(id).onclick = () => {
   for (const node of treeNodes.values()) node._expanded = id === 'tree-expand';
   $('tree-search').value = '';
@@ -1389,6 +1437,9 @@ for (const id of ['tree-expand','tree-collapse']) $(id).onclick = () => {
 };
 
 function renderListing() {
+  clearTimeout(searchDelay);
+  $('pages').hidden = !listing?.paged;
+  $('tree-expand').hidden = $('tree-collapse').hidden = !!listing?.paged;
   if (!listing) {
     syncListCardMode();
     flatRows = []; filteredTree = false;
@@ -1423,6 +1474,19 @@ function renderListing() {
   $('tree-search').value = '';
   $('tree-only').checked = false;
   $('fallback-note').hidden = !listing.fromSuffix;
+  if (listing.paged) {
+    treeRoot = null;
+    treeNodes.clear();
+    flatRows = [];
+    $('tree-sort').value = 'name';
+    $('panel-extract').classList.add('compact-source');
+    $('list-summary').textContent = listing.count + ' 项' + fmt + ' · 分页浏览文件';
+    listing.exclude = true;
+    listing.selectedBytes = listing.totalBytes;
+    drawPage();
+    updateDestination();
+    return;
+  }
   treeRoot = buildEntryTree(listing.entries);
   $('panel-extract').classList.add('compact-source');
   updateDestination();
@@ -1444,6 +1508,14 @@ function updateSelCount() {
   $('sel-count').textContent = '已选 ' + n + ' / ' + (treeRoot?._leafTotal || 0) + ' 项 · ' + humanSize(size);
 }
 $('sel-all').onchange = () => {
+  if (listing?.paged) {
+    listing.selected.clear();
+    listing.exclude = $('sel-all').checked;
+    listing.selectedBytes = listing.exclude ? listing.totalBytes : 0;
+    drawPage();
+    if ($('tree-only').checked) loadPage(0);
+    return;
+  }
   if (!listing || !treeRoot) return;
   const checked = $('sel-all').checked;
   if (filteredTree) {
@@ -1459,6 +1531,96 @@ $('sel-all').onchange = () => {
   treeCountsStale = !checked;
   refreshTreeChecks();
 };
+
+
+function pathDetails(path) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'ghost path-details';
+  btn.textContent = '…';
+  btn.title = '查看完整路径';
+  btn.onclick = () => showAlert(btn.title, path);
+  return btn;
+}
+
+let searchDelay;
+async function loadPage(offset) {
+  const current = listing;
+  const request = current.pageRequest = {};
+  const only = $('tree-only').checked;
+  try {
+    const page = await api('/api/list-page','POST',{
+      path: current.path, listingId: current.listingId, offset,
+      query: $('tree-search').value, sort: $('tree-sort').value, only,
+      exclude: current.exclude, ids: only ? [...current.selected] : []
+    });
+    if (current !== listing || request !== current.pageRequest) return;
+    Object.assign(current, {entries:page.entries, offset:page.offset, matched:page.matched});
+    drawPage();
+    $('filelist').scrollTop = 0;
+  } catch (err) {
+    if (listing === current && request === current.pageRequest) showAlert('分页加载失败',err.message);
+  }
+}
+function drawPage() {
+  const {offset, entries, matched, fileCount, selected, exclude} = listing;
+  const chosen = e => selected.has(e.memberId) !== exclude;
+  const fl = $('filelist');
+  fl.innerHTML = '';
+  const toggle = $('page-toggle');
+  const update = () => {
+    const n = exclude ? fileCount - selected.size : selected.size;
+    listing.selectAll = n === fileCount;
+    listing.empty = !n;
+    $('select-label').textContent = '全选整个包';
+    $('sel-all').checked = listing.selectAll;
+    $('sel-all').indeterminate = n > 0 && !listing.selectAll;
+    $('sel-count').textContent = '已选 ' + n + ' / ' + fileCount + ' 项 · ' + humanSize(listing.selectedBytes);
+    toggle.textContent = entries.length && entries.every(chosen) ? '取消本页' : '选择本页';
+    syncExtractMode();
+  };
+  function change(e, checked) {
+    if (chosen(e) === checked) return;
+    if (checked !== exclude) selected.add(e.memberId);
+    else selected.delete(e.memberId);
+    listing.selectedBytes += checked ? e.Size : -e.Size;
+  }
+  for (const e of entries) {
+    const row = document.createElement('div');
+    row.className = 'tree-row file-row';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = chosen(e);
+    box.setAttribute('aria-label',e.Path);
+    box.onchange = () => {
+      change(e, box.checked);
+      update();
+      if ($('tree-only').checked) loadPage(offset);
+    };
+    const name = document.createElement('span');
+    name.className = 'file-name';
+    name.textContent = name.title = e.Path;
+    name.onclick = () => box.click();
+    const size = document.createElement('span');
+    size.className = 'file-size muted';
+    size.textContent = humanSize(e.Size);
+    row.append(box,name,pathDetails(e.Path),size);
+    fl.appendChild(row);
+  }
+  toggle.disabled = !entries.length;
+  toggle.onclick = () => {
+    const check = !entries.every(chosen);
+    for (const e of entries) change(e, check);
+    drawPage();
+    if ($('tree-only').checked) loadPage(offset);
+  };
+  $('page-prev').disabled = !offset;
+  $('page-next').disabled = offset + entries.length >= matched;
+  $('page-prev').onclick = () => loadPage(offset - 200);
+  $('page-next').onclick = () => loadPage(offset + 200);
+  $('page-range').textContent = matched ? (offset + 1) + '–' + (offset + entries.length) + ' / ' + matched : '无匹配文件';
+  update();
+}
 
 // —— 职责：来源列表与统计 ——
 const sourceStats = {};   
@@ -1507,6 +1669,10 @@ function renderChips(containerId, list, withStats, onRemove) {
     chip.dataset.path = s;   
     const name = document.createElement('span'); name.className = 'chip-name';
     name.title = s;
+    name.tabIndex = 0;
+    name.setAttribute('role','button');
+    name.onclick = () => showAlert('完整路径',s);
+    name.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); name.click(); } };
     name.textContent = short[i] || s;
     if (duplicate.has(short[i])) {
       const parts = s.split('/');
@@ -1935,6 +2101,7 @@ async function loadTaskLog(row, id) {
 
 const historyRows = new Map();
 let historyLimit = 40;
+let batchTotals = {};
 const collapsedBatches = new Set();
 function category(j) {
   if (j.passwordPrompt || j.needPassword || j.needConfirm || j.state === 'partial' || j.result?.originalDeleteError || j.result?.nestedPartial ||
@@ -1950,7 +2117,7 @@ function drawTaskList(list, jobs) {
   const elements = new Map([...list.children].map(r => [r.dataset.id,r]));
   const groups = new Map();
   for (const j of sorted) {
-    if (filter && category(j) !== filter) continue;
+    if (filter === 'retryable' ? !j.retryable : filter && category(j) !== filter) continue;
     const id = j.batchId || j.id;
     if (!groups.has(id)) groups.set(id, []);
     groups.get(id).push(j);
@@ -1963,12 +2130,13 @@ function drawTaskList(list, jobs) {
     anchor = row.nextSibling;
   }
   for (const [id, rows] of groups) {
-    if (rows.length > 1) {
+    const total = batchTotals[id];
+    if (rows.length > 1 || total?.total > 1) {
       const key = 'batch-' + id;
       const btn = elements.get(key) || document.createElement('button');
       btn.className = 'ghost batch-group';
       btn.textContent = (collapsedBatches.has(id) ? '▸ ' : '▾ ') + '批次 ' + id.slice(-5) +
-        ' · 已结束 ' + rows.filter(j => j.done).length + ' / ' + rows.length + ' · 待处理 ' + rows.filter(j => category(j) === 'attention').length;
+        ' · 已结束 ' + (total?.done ?? rows.filter(j => j.done).length) + ' / ' + (total?.total ?? rows.length) + ' · 待处理 ' + rows.filter(j => category(j) === 'attention').length;
       btn.onclick = () => {
         if (collapsedBatches.has(id)) collapsedBatches.delete(id); else collapsedBatches.add(id);
         drawTaskList(list,jobs);
@@ -2024,6 +2192,7 @@ async function refreshTasks() {
     const tracked = [...jobParams.keys()];
     const since = [...historyRows.keys()].join(',');
     const r = await api('/api/jobs?compact=1&limit=' + historyLimit + '&since=' + since, 'GET', null, 20000);
+    batchTotals = r.batches || {};
     setStatus(true, '', 'jobs');
     const changed = new Map((r.jobs || []).map(j => [j.id,j]));
     const jobs = r.ids ? r.ids.map(id => changed.get(id) || historyRows.get(id)).filter(Boolean) : [...changed.values()];
@@ -2039,7 +2208,7 @@ async function refreshTasks() {
     if (qi) {
       
       const parts = [];
-      if (r.max) parts.push('全局并发 ' + r.max);
+      if (r.max) parts.push('重任务上限 ' + r.max + ' · 当前生效 ' + (r.effectiveMax ?? r.max));
       if (r.lightMax) parts.push('轻任务并发 ' + r.lightMax);
       qi.textContent = parts.length
         ? `· ${parts.join('/')}${r.queued ? ' · 排队 ' + r.queued : ''}`
@@ -2050,9 +2219,13 @@ async function refreshTasks() {
     if (ph) {
       const activeCount = (r.running || 0) + (r.lightRunning || 0);
       const waiting = jobs.filter(j => j.passwordPrompt || j.needPassword || j.needConfirm).length;
-      ph.textContent = '全局运行 ' + activeCount + ' · 本账号等待输入 ' + waiting;
+      ph.textContent = '全局运行 ' + activeCount + ' · 列表与预检 ' + (r.syncRunning || 0) + ' · 本账号等待输入 ' + waiting;
     }
     const pl = $('parallel-limit');
+    if (pl) {
+      pl.disabled = cfg?.canSetParallel === false;
+      pl.title = pl.disabled ? '只有获授权的管理员可以修改全局并发' : '';
+    }
     if (pl && r.max && Number(pl.value) !== r.max) {
       // 仅下拉存在该选项时赋值，否则空串被后端当成 0
       if ([...pl.options].some(o => Number(o.value) === r.max)) pl.value = String(r.max);
@@ -2233,6 +2406,36 @@ $('codepage').onchange = () => {
   if (paths.length === 1) doList();
 };
 
+
+let recoveryRequest;
+async function loadRecoveries(notify = false) {
+  const request = recoveryRequest = {};
+  try {
+    const {items = []} = await api('/api/recoveries');
+    if (request !== recoveryRequest) return;
+    $('recoveries').hidden = !items.length;
+    const list = $('restore-list');
+    list.replaceChildren();
+    for (const item of items) {
+      const btn = document.createElement('button');
+      btn.className = 'ghost';
+      btn.textContent = '核对 ' + item.count + ' 个旧文件 · ' + item.folder;
+      btn.onclick = () => showConfirm('原位置已有文件时将另存为“.恢复”副本。\n' +
+        (item.count > item.paths.length ? '仅列前 20 项，将恢复全部 ' + item.count + ' 项。\n' : '') +
+        item.paths.join('\n'), async () => {
+          btn.disabled = true;
+          try {
+            const r = await api('/api/recover','POST',{id:item.id},120000);
+            showAlert('已恢复 ' + r.paths.length + ' 个旧文件',r.paths.slice(0,100).join('\n'));
+          } catch (e) { showAlert('恢复未完成', e.message); }
+          finally { loadRecoveries(); }
+        },null,'核对恢复清单','恢复旧文件');
+      list.appendChild(btn);
+    }
+    if (items.length && notify) toast('发现待恢复的旧文件，请在任务页核对');
+  } catch (e) { if (!notify) toast('无法检查待恢复文件 ' + e.message); }
+}
+
 // —— 职责：解压/压缩表单、格式选项与卷预设 ——
 function onceOptions() {
   if (!$('once-recursive').dataset.ready) return {};
@@ -2247,7 +2450,7 @@ async function startExtractNow(automatic = false) {
     if (automatic) { setAutoStartPending(currentExtractPath()); toast('当前有任务进行中，请稍后手动开始'); }
     return;
   }
-  if (listing?.selectAll === false && !listing.selected?.size && extractSelection().length === 1) return;
+  if ((listing?.paged ? listing.empty : listing?.selectAll === false && !listing.selected?.size) && extractSelection().length === 1) return;
   if (!automatic && extractSelection().length >= 2) return onBatchExtract();
   const path = currentExtractPath();
   if (!path) { toast('请先打开一个压缩包'); return; }
@@ -2269,7 +2472,8 @@ async function startExtractNow(automatic = false) {
     }
     // 成员必须属当前路径，否则会全量解压
     const cached = cachedPasswordFor(path);
-    const sel = (listing && listing.path === path && !listing.selectAll) ? listing.selected : null;
+    if (listing?.paged && listing.empty) return;
+    const sel = (listing && !listing.paged && listing.path === path && !listing.selectAll) ? listing.selected : null;
     const members = sel
       ? (sel instanceof Set ? (sel.size ? [...sel] : null) : (sel.length ? sel : null))
       : null;
@@ -2282,6 +2486,10 @@ async function startExtractNow(automatic = false) {
       password: cached.password,
       passwordEncoding: cached.passwordEncoding
     };
+    if (listing?.paged && listing.path === path) {
+      delete payload.members;
+      Object.assign(payload, pageSelection());
+    }
     if (members && listing.listingId) {
       const included = [], excluded = [];
       listing.entries.forEach((e, i) => {
@@ -2364,9 +2572,9 @@ function syncExtractMode() {
     btn.title = !canOpen && pickedN >= 2 ? '已选多个包，请在下方点「批量解压」' : '';
   }
   if (exBtn) {
-    const empty = listing && !listing.selectAll && listing.selected && !listing.selected.size && !listing.selected.length;
+    const empty = listing?.paged ? listing.empty : listing && !listing.selectAll && listing.selected && !listing.selected.size && !listing.selected.length;
     exBtn.textContent = n >= 2 ? '批量解压' : empty ? '请选择文件' : listing?.selectAll ? '解压全部' : '解压所选';
-    const ready = n === 1 && listing?.path === currentExtractPath() && listing.entries?.length;
+    const ready = n === 1 && listing?.path === currentExtractPath() && (listing.paged || listing.entries?.length);
     exBtn.disabled = extracting || batchExtracting || (n < 2 && (!ready || !!empty));
   }
   if ($('path-hint')) {
@@ -2424,13 +2632,18 @@ async function onBatchExtract() {
       const cancel = $('precheck-cancel');
       let cancelled = false;
       cancel.hidden = false;
-      cancel.onclick = () => { cancelled = true; cancel.textContent = '正在取消…'; };
+      const id = Date.now() + '-' + Math.random();
+      cancel.onclick = () => {
+        cancelled = true;
+        cancel.textContent = '正在取消…';
+        api('/api/cancel-precheck','POST',{id}).catch(() => toast('当前预检结束后停止'));
+      };
       try {
         for (let i = 0; i < paths.length; i += 4) {
           const part = paths.slice(i,i+4);
           cancel.textContent = '取消预检 · ' + (i+1) + '–' + (i+part.length) + ' / ' + paths.length;
           cancel.title = part.join('\n');
-          const r = await api('/api/batch-precheck','POST',{...prePayload,paths:part});
+          const r = await api('/api/batch-precheck','POST',{...prePayload,paths:part,id});
           if (cancelled) { toast('已取消预检'); return; }
           pre.needPassword ||= !!r.needPassword;
           pre.wrongPassword.push(...(r.wrongPassword || []));
@@ -2739,6 +2952,12 @@ $('parallel-limit').onchange = async () => {
     refreshTasks();
   } catch (e) { toast('设置失败: ' + e.message); }
 };
+
+
+function pageSelection() {
+  if (listing.selectAll) return {listingId:listing.listingId};
+  return {selection:{id:listing.listingId,ids:[...listing.selected],exclude:listing.exclude}};
+}
 
 // —— 职责：fnOS 文件选择器与内置浏览器 ——
 const PICK_CANCELLED = 'cancelled';
@@ -3059,7 +3278,7 @@ function updateDestination() {
   const src = currentExtractPath();
   const home = $('extract-dest').value.trim() || src.slice(0,src.lastIndexOf('/'));
   const root = treeRoot?.children.size === 1 ? treeRoot.children.values().next().value : null;
-  const name = root?.folder ? root.name : src.split('/').pop().replace(/(\.tar)?\.[^.]+$/i, '');
+  const name = listing?.outputRoot || (root?.folder ? root.name : src.split('/').pop().replace(/(\.tar)?\.[^.]+$/i, ''));
   $('target-preview').textContent = batch ? '分别按包名或顶层文件夹输出' :
     '预计输出　' + home.replace(/\/$/, '') + '/' + name;
   $('overwrite-warning').hidden = $('policy').value !== 'overwrite';
@@ -3141,9 +3360,11 @@ function loadAppearance() {
           if (result.settings?.[key] !== value) throw new Error('服务器未保存外观设置');
           cfg.settings = result.settings;
           failed.delete(key);
+          saveRetry(key);
         } catch (e) {
           if (change === version) {
             failed.add(key);
+            retryPreference(key,control,value);
             apply(currentSettings()[key]);
             toast('外观保存失败，已恢复原设置。' + e.message);
           }
@@ -3169,10 +3390,15 @@ function loadDefaults() {
       settingsSaveChain = settingsSaveChain.then(async () => {
         try {
           const r = await api('/api/settings','POST',{[key]:value});
+          if (r.settings?.[key] !== value) throw Error('服务器未保存偏好设置');
           cfg.settings = r.settings;
+          saveRetry(key);
           $('defaults-state').textContent = '已保存，下次打开生效';
         } catch(e) {
-          if (control.value === value) control.value = currentSettings()[key] || original.value;
+          if (control.value === value) {
+            control.value = currentSettings()[key] || original.value;
+            retryPreference(key,control,value);
+          }
           $('defaults-state').textContent = '保存失败，请重新选择';
           toast('保存失败 ' + e.message);
         }
@@ -3185,6 +3411,7 @@ function loadDefaults() {
   packSummary();
 }
 // 折叠摘要与保存状态分开，避免后台返回时覆盖摘要或展开后恢复旧状态。
+const foldControls = [];
 const settingCards = document.querySelectorAll('#panel-settings .card');
 function updateFoldSummaries() {
   const s = currentSettings();
@@ -3228,13 +3455,73 @@ for (const card of settingCards) {
   };
   toggle.onclick = () => {
     setExpanded(card.classList.contains('folded'));
+    persistFolds();
     if (card.classList.contains('folded')) {
       if (card.querySelector('#vault-list')) maskVaultPasswords();
       updateFoldSummaries();
     }
   };
   head.append(summary,toggle);
+  foldControls.push(setExpanded);
   setExpanded(true);
+}
+
+
+$('preview-files').onclick = async () => {
+  const path = currentExtractPath();
+  if (!listing || path !== listing.path || extractSelection().length !== 1) return toast('请先打开单个压缩包');
+  const selection = listing.paged ? pageSelection() : listing.selectAll ? {} : {members:[...listing.selected]};
+  $('preview-files').disabled = true;
+  try {
+    const r = await api('/api/preview','POST',{path, dest:$('extract-dest').value.trim(),
+      codepage:$('codepage').value,...cachedPasswordFor(path),...selection},60000);
+    const scope = r.limited ? '仅检查前 5000 个文件，至少 ' : '发现 ';
+    showAlert('覆盖清单', r.target + '\n' + scope + r.count + ' 个同名文件' +
+      (r.count > r.paths.length ? '，仅列前 100 个' : '') + '。仅预览外层，实际以写入时为准。\n' + r.paths.join('\n'));
+  } catch (err) { showAlert('无法预览',err.message); }
+  finally { $('preview-files').disabled = false; }
+};
+
+
+function saveRetry(id,label,retry) {
+  const area = $('save-retries');
+  $('retry-' + id)?.remove();
+  if (retry) {
+    const btn = document.createElement('button');
+    btn.id = 'retry-' + id;
+    btn.className = 'ghost danger';
+    btn.textContent = label + '未保存，点击重试';
+    btn.onclick = retry;
+    area.appendChild(btn);
+  }
+  area.hidden = !area.childElementCount;
+}
+function retryPreference(key,control,value) {
+  const labels = {navStyle:'导航栏风格',uiStyle:'界面风格',defaultFormat:'压缩格式',
+    defaultLevel:'压缩等级',defaultPolicy:'同名处理',defaultThreads:'线程数'};
+  saveRetry(key,labels[key],() => { control.value = value; control.onchange(); });
+}
+function restoreFolds() {
+  const mask = cfg?.settings?.foldedSettings ?? 24;
+  foldControls.forEach((apply,i) => apply(!(mask & (1 << i))));
+  updateFoldSummaries();
+}
+let foldVersion = 0;
+function persistFolds() {
+  const version = ++foldVersion;
+  const foldedSettings = [...settingCards].reduce((mask,card,i) =>
+    mask | (card.classList.contains('folded') ? 1 << i : 0),0);
+  settingsSaveChain = settingsSaveChain.then(async () => {
+    if (version !== foldVersion) return;
+    try {
+      const r = await api('/api/settings','POST',{foldedSettings});
+      if (r.settings?.foldedSettings !== foldedSettings) throw Error();
+      cfg.settings = r.settings;
+      saveRetry('fold');
+    } catch {
+      if (version === foldVersion) saveRetry('fold','折叠状态',persistFolds);
+    }
+  });
 }
 
 // —— 职责：事件绑定与初始化 ——
@@ -3264,6 +3551,8 @@ loadConfig().then(() => {
   renderSettingsForm();
   resetOnceOptions();
   loadDefaults();
+  restoreFolds();
+  loadRecoveries(true);
   initFromUrl();
   resumeBackgroundJobs();
 });

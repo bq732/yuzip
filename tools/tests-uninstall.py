@@ -123,7 +123,9 @@ def test_feature_data_lifecycle():
             "passwords.json": "encrypted-vault",
             "passwords.json.key": "vault-key",
             "parallel.json": "5",
+            "recovery/registry-id": "file stamps",
         }
+        d(var + "/recovery")
         for name, data in paths.items():
             touch(os.path.join(var, name), data)
         other = touch(root + "/settings-1000.json")

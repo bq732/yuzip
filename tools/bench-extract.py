@@ -80,10 +80,13 @@ def _make_samples(size_mb):
 
 
 def main():
-    global _t0
     import time
-    _t0 = time.perf_counter()
+    import resource
+    import statistics
+    import math
+    own, child = resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN
     ap = argparse.ArgumentParser()
+    ap.add_argument("--runs", type=int, default=1, help="每个样本独立运行次数，报告中位数和 P95")
     ap.add_argument("--size-mb", type=int, default=64, help="大文件样本大小（MiB）")
     ap.add_argument("--baseline", help="与基线 JSON 比较，任一用例耗时超过基线×(1+阈值) 则非零退出")
     ap.add_argument("--save-baseline", help="把本次耗时写入基线 JSON（如 baseline.json）")
@@ -93,19 +96,23 @@ def main():
                     help=argparse.SUPPRESS)
     ap.add_argument("--params", default="{}", help=argparse.SUPPRESS)
     args = ap.parse_args()
+    if args.runs < 1:
+        ap.error("--runs 必须大于零")
     if args.one:
         params = json.loads(args.params)
         _setup_vol(os.path.realpath(ROOT))
+        before = [resource.getrusage(who) for who in (own, child)]
+        _t0 = time.perf_counter()
         server.do_extract(_job(), dict(params, path=args.one[1], dest=args.one[2]))
-        import resource
-        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        if sys.platform == "darwin":
-            rss_kb = rss // 1024
-        else:
-            rss_kb = rss
-        print(json.dumps({"seconds": round(time.perf_counter() - _t0, 3),
-                          "cpu": round(sum(resource.getrusage(resource.RUSAGE_SELF)[:2]), 3),
-                          "rss_kb": rss_kb}))
+        duration = time.perf_counter() - _t0
+        after = [resource.getrusage(who) for who in (own, child)]
+        cpu = [round(sum(a[:2]) - sum(b[:2]), 3) for a, b in zip(after, before)]
+        scale = 1024 if sys.platform == "darwin" else 1
+        io = {k: sum(getattr(a, k) - getattr(b, k) for a, b in zip(after, before))
+              for k in ("ru_inblock", "ru_oublock")}
+        print(json.dumps({"seconds": round(duration, 3), "cpu": cpu[0],
+                          "child_cpu": cpu[1], "rss_kb": after[0].ru_maxrss // scale,
+                          "child_rss_kb": after[1].ru_maxrss // scale, **io}))
         return
 
     if not os.path.exists(ROOT):
@@ -114,23 +121,32 @@ def main():
     samples = _make_samples(args.size_mb)
     results = {}
     failed = []
-    print("%-12s %9s %9s %10s" % ("sample", "seconds", "cpu", "peak_rss"))
+    print("%-12s %9s %9s %10s %10s %10s %15s" % ("sample", "seconds", "py_cpu", "py_peak", "child_cpu", "child_peak", "in/out blocks"))
     for name in ("zip-big", "targz-big", "7z-big", "zip-aes", "zip-many"):
         path, params = samples[name]["path"], samples[name]["params"]
         dest = os.path.join(ROOT, "out-" + name)
-        shutil.rmtree(dest, ignore_errors=True)
-        env = dict(os.environ, YUZIP_BENCH_ROOT=ROOT)
-        r = subprocess.run([sys.executable, os.path.abspath(__file__),
-                            "--one", name, path, dest, "--params", json.dumps(params)],
-                           capture_output=True, text=True, env=env)
-        if r.returncode != 0:
-            print("%-12s FAILED: %s" % (name, (r.stderr or r.stdout).strip().splitlines()[-1:]))
-            failed.append(name)
+        measurements = []
+        for _ in range(args.runs):
+            shutil.rmtree(dest, ignore_errors=True)
+            env = dict(os.environ, YUZIP_BENCH_ROOT=ROOT)
+            r = subprocess.run([sys.executable, os.path.abspath(__file__),
+                                "--one", name, path, dest, "--params", json.dumps(params)],
+                               capture_output=True, text=True, env=env)
+            if r.returncode != 0:
+                print("%-12s FAILED: %s" % (name, (r.stderr or r.stdout).strip().splitlines()[-1:]))
+                failed.append(name)
+                break
+            measurements.append(json.loads(r.stdout.strip().splitlines()[-1]))
+        if len(measurements) != args.runs:
             continue
-        stats = json.loads(r.stdout.strip().splitlines()[-1])
+        stats = {k: statistics.median(m[k] for m in measurements) for k in measurements[0]}
+        stats["p95"] = sorted(m["seconds"] for m in measurements)[math.ceil(.95 * args.runs)-1]
         results[name] = stats
-        print("%-12s %9.3f %9.3f %8.1f MB" % (name, stats["seconds"], stats["cpu"],
-                                              stats["rss_kb"] / 1024))
+        print("%-12s %9.3f %9.3f %8.1f MB %10.3f %8.1f MB %8d/%d" % (name, stats["seconds"], stats["cpu"],
+                                              stats["rss_kb"] / 1024, stats["child_cpu"], stats["child_rss_kb"] / 1024,
+                                              stats["ru_inblock"], stats["ru_oublock"]))
+        if args.runs > 1:
+            print("  %d runs, P95 %.3fs" % (args.runs, stats["p95"]))
     status = 0
     if failed:
         print("failed samples: %s" % ", ".join(failed), file=sys.stderr)

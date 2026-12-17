@@ -70,7 +70,8 @@ def do_list(job, params):
     pwd_arg = _yz_settings.sevenz_password_arg(lpassword, pwd_encoding)
     # AES ZIP 按指定编码派生密钥，7z -p 固定 UTF-8 会误报密码错；WinZip AES 文件名头是明文，可用 zipfile 直接列目录（具体构建需实测）。
     aes_entries = None
-    if (lpassword and pwd_encoding.lower() not in ("utf-8", "utf8", "auto")
+    special = bool(lpassword and _yz_settings.sevenz_password_stdin(lpassword, pwd_encoding) is None)
+    if (lpassword and (special or pwd_encoding.lower() not in ("utf-8", "utf8", "auto"))
             and _yz_format.is_zip(path)):
         try:
             with _yz_splitstream.zip_open(path) as zf:
@@ -79,8 +80,8 @@ def do_list(job, params):
             aes_entries = None
     largs = ["l", "-slt"]
     pwd_stdin = _yz_settings.sevenz_password_stdin(lpassword, pwd_encoding) if lpassword else None
-    if lpassword and pwd_stdin is None:
-        raise ValueError("密码不能包含换行")
+    if special and (aes_entries is None or not _zip_has_aes_entries(path)):
+        raise _yz_http_helpers.PasswordRequired("此格式无法通过标准输入使用含换行的密码，请更换密码")
     wrapper = _yz_format.tar_wrapper(path)
     if wrapper:
         _mark("probe")
@@ -195,7 +196,7 @@ def do_list(job, params):
         "timings": _tm_ms,
     }
 
-def precheck_batch(paths, password="", password_encoding="", uid=None, codepage=""):
+def precheck_batch(paths, password="", password_encoding="", uid=None, codepage="", cancel=None):
     """批量解压提交前一次性预检：逐包复用 do_list 判断缺/错密码与分卷，返回 {needPassword, wrongPassword, splitVolumes, results}，让前端只弹一次窗。"""
     if not isinstance(paths, list) or not paths:
         raise ValueError("paths 必须是非空数组")
@@ -223,7 +224,10 @@ def precheck_batch(paths, password="", password_encoding="", uid=None, codepage=
         try:
             params = {"path": path, "password": password, "uid": uid,
                       "codepage": codepage, "passwordEncoding": password_encoding}
-            with _yz_core.HEAVY_SYNC:
+            job["_cancel_event"] = cancel
+            with _yz_jobs.sync_slot(cancel):
+                if cancel and cancel.is_set():
+                    raise RuntimeError("预检已取消")
                 _yz_settings.auto_list_with_password(job, params)
         except _yz_http_helpers.PasswordRequired as exc:
             need_pwd = True
@@ -300,9 +304,10 @@ def _extract_guard(state, plain_bytes, packed_bytes):
     if state["packed"] > 0 and state["plain"] > state["packed"] * _yz_core.EXTRACT_MAX_RATIO:
         raise ExtractLimitExceeded("压缩比异常（疑似压缩炸弹），已中止")
 
-def _zip_extract_plan(path, dest, members, name_codec, job, size_confirmed):
+def _zip_extract_plan(path, dest, members, name_codec, job, size_confirmed, verify_only=False):
     """两条 Python ZIP 解压路径共用前置：列中央目录、估算体积、体积/空间守卫；wanted 为 None 表示未指定成员（解压全部）。"""
-    os.makedirs(dest, exist_ok=True)
+    if not verify_only:
+        os.makedirs(dest, exist_ok=True)
     with _yz_splitstream.zip_open(path) as _zf:
         zinfos = _zf.infolist()
     need = sum(i.file_size for i in zinfos if not i.is_dir())
@@ -320,10 +325,16 @@ def _zip_extract_plan(path, dest, members, name_codec, job, size_confirmed):
         selected = _yz_listing._selected_member_size(items, wanted_norm)
         if selected is not None:
             need = selected
+    expected = _yz_listing.check_targets(({"Path": _yz_codec.fix_name(i.filename, name_codec)}
+                                          for i in zinfos if not i.is_dir()), members,
+                                         job if not verify_only and not job.get("_expected_files") else None)
+    if not verify_only and not job.get("_expected_files"):
+        job["_expected_files"] = expected
     if not size_confirmed and need > _yz_core.EXTRACT_MAX_BYTES:
         raise SizeConfirmRequired(need)
     _yz_commit._check_budget(job, need)
-    _yz_acl._check_free_space(dest, need, job=job)
+    if not verify_only:
+        _yz_acl._check_free_space(dest, need, job=job)
     return zinfos, need, wanted
 
 def _write_plain_zip_member(zf, zi, target, overwrite, limit_state, name,
@@ -412,7 +423,7 @@ def _zip_target_plan(zi, name, dest, overwrite, job):
     return target
 
 def _run_zip_concurrent(job, entries, workers, stop, prepare, run_member):
-    """多成员 ZIP 共用调度：线程池、同名成员串行、进度记账与异常收尾。"""
+    """多成员 ZIP 共用调度：线程池、拒绝重复目标、进度记账与异常收尾。"""
     pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
     pending = collections.deque()
     seen_targets = set()
@@ -442,11 +453,10 @@ def _run_zip_concurrent(job, entries, workers, stop, prepare, run_member):
             if prepared is None:
                 continue
             target, name, args = prepared
+            if target in seen_targets:
+                raise ValueError("包内成员写入路径冲突，已保留原包：" + name)
+            seen_targets.add(target)
             if pool:
-                # 同名成员必须等前一个写完，保持覆盖/跳过的先后语义。
-                if target in seen_targets:
-                    drain_all()
-                seen_targets.add(target)
                 fut = pool.submit(run_member, *args)
                 pending.append((fut, name, idx + 1))
                 if len(pending) >= workers * 2:
@@ -798,7 +808,7 @@ def verify_aes_zip_password(job, path, password, encoding):
     return None
 
 def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite=True,
-                    codec="", size_confirmed=False, threads=0):
+                    codec="", size_confirmed=False, threads=0, verify_only=False):
     """自行实现 WinZip AES 解密：7-Zip 的 -p 只按 UTF-8 处理密码；多成员按线程数并发。"""
     try:
         pwbytes = _yz_settings.password_bytes(password, encoding)
@@ -806,7 +816,7 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
         raise ValueError("密码编码 %s 无效或无法表示输入的密码" % encoding)
     name_codec = codec or encoding
     zinfos, _need, wanted = _zip_extract_plan(
-        path, dest, members, name_codec, job, size_confirmed)
+        path, dest, members, name_codec, job, size_confirmed, verify_only)
     skipped = 0
     limit_state = {"plain": 0, "packed": 0, "size_confirmed": size_confirmed}
     workers = _zip_worker_count(threads, len(zinfos))
@@ -834,6 +844,12 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
             zf_w, src_w = get_ctx()
             chunk = _zip_chunk_size(zi.file_size, workers)
             if aes is None:
+                if verify_only:
+                    with zf_w.open(zi) as member:
+                        while member.read(chunk):
+                            if stop.is_set() or job.get("cancelled"):
+                                raise RuntimeError("任务已取消")
+                    return
                 _write_plain_zip_member(
                     zf_w, zi, target, overwrite, limit_state, name, chunk=chunk,
                     guard_lock=guard_lock, stop=stop)
@@ -876,12 +892,12 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
             readinto = getattr(src_w, "readinto", None)
             target_dir = os.path.dirname(target) or "."
             fd = tmp_target = None
-            if not in_memory:
+            if not in_memory and not verify_only:
                 fd, tmp_target = tempfile.mkstemp(prefix=".YuZip-aes-", dir=target_dir)
                 _yz_core._job_append(job, "tempfiles", tmp_target)
                 _yz_vault._temp_journal_add(tmp_target)
             try:
-                dst = _io.BytesIO() if in_memory else os.fdopen(fd, "wb")
+                dst = open(os.devnull, "wb") if verify_only else (_io.BytesIO() if in_memory else os.fdopen(fd, "wb"))
                 with dst:
                     while remaining > 0:
                         if stop.is_set():
@@ -929,6 +945,8 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
                         crc_ok = (crc_calc & 0xffffffff) == zi.CRC
                     if written != zi.file_size or not crc_ok:
                         raise RuntimeError("成员 %s 的大小或 CRC 校验失败" % name)
+                    if verify_only:
+                        return
                     if in_memory:
                         buf = dst.getvalue()
                 if in_memory:
@@ -960,13 +978,15 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
             if wanted and not (zi.filename in wanted or name in wanted
                                or name.replace("\\", "/") in wanted):
                 return None
-            target = _yz_pathutil.safe_join(dest, name)
+            target = str(idx) if verify_only else _yz_pathutil.safe_join(dest, name)
             if zi.is_dir():
                 # 目录条目不属于解出来的文件，不计数。
-                os.makedirs(target, exist_ok=True)
+                if not verify_only:
+                    os.makedirs(target, exist_ok=True)
                 _yz_core._job_progress(job, min(99, int((idx + 1) * 100 / total)))
                 return None
-            os.makedirs(os.path.dirname(target), exist_ok=True)
+            if not verify_only:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
             if not overwrite and os.path.exists(target):
                 skipped += 1
                 _yz_core._job_log(job, "跳过已存在 %s" % name)
@@ -1040,6 +1060,10 @@ def extract_tar_stream(job, path, dest, members, overwrite, threads, password, c
     _set_cleanup_allowed(job, None if tar_entries is None else
                          [e.get("Path") or e.get("Name") for e in tar_entries],
                          prefix, codec)
+    if tar_entries:
+        expected = _yz_listing.check_targets(tar_entries, members, None if job.get("_expected_files") else job)
+        if not job.get("_expected_files"):
+            job["_expected_files"] = expected
     _yz_commit._check_budget(job, _tar_total)
     _yz_acl._check_free_space(dest, _tar_total, job=job)
     tar_files = sum(1 for e in tar_entries if not e.get("Folder")) if tar_entries else None
@@ -1785,6 +1809,11 @@ def _extract_once(job, params):
     """每次尝试独立管理输出目录认领和失败清理，嵌套任务也走相同路径。"""
     try:
         result = _do_extract_impl(job, params)
+        expected = job.get("_expected_files", 0)
+        if result and expected and (job.get("_short_stage") or
+                                    result.get("files", 0) + result.get("skipped", 0) < expected):
+            result["partial"] = True
+            result["note"] = (result.get("note", "") + " 成员路径或数量不符，已保留压缩包").strip()
     except _yz_http_helpers.PasswordRequired:
         # 密码错时 7-Zip 会先按成员建出 0 字节空文件再报错，必须按快照清掉；其余失败统一走 _reset_failed_attempt。
         _run_partial_cleanup(job)
@@ -1800,6 +1829,9 @@ def _extract_once(job, params):
         raise
     finally:
         # 目录认领名在布局阶段占用、结束即释放（此时目录已落盘，靠 os.path.exists 保护）；worker 的 finally 也会释放，二者幂等。
+        job.pop("_short_stage", None)
+        job.pop("_expected_files", None)
+        job.pop("_expected_paths", None)
         _yz_archive._release_claim(job.pop("_claim", None))
         _yz_acl._release_space(job)
     job.pop("_partial_cleanup", None)
@@ -1811,6 +1843,9 @@ def _extract_once(job, params):
 
 def _extract_attempt_trial(job, params, path, uid, cand, settings=None):
     """只跳过明确错误的密码，磁盘、权限、体积等异常原样上报。"""
+    if not _yz_settings.supported_candidate(path, cand):
+        job["_unsupported_pwd"] = True
+        return None
     if _yz_settings.candidate_password_ok(job, path, cand, uid, settings=settings) is False:
         return None
     try:
@@ -1907,15 +1942,17 @@ def _retry_extract_password(job, params, settings, nested, path, uid, first_exc,
         if batch is None:
             return _ask_extract_password(job, params, settings, nested, path, uid, first_exc, batch, tried)
         # 普通候选可并行验证，只对用户询问及首次验证加锁。
-        with _yz_batch._password_turn(job, batch):
+        with _yz_batch._password_turn(job, batch) as release:
             candidates = [c for c in _yz_batch._batch_candidates(job, uid, settings) if _yz_settings.candidate_raw(c) not in tried]
             if not candidates or len(tried) >= _yz_settings.MAX_PASSWORD_CANDIDATES:
-                return _ask_extract_password(job, params, settings, nested, path, uid, first_exc, batch, tried)
+                return _ask_extract_password(job, params, settings, nested, path, uid, first_exc, batch, tried, release)
 
 
-def _ask_extract_password(job, params, settings, nested, path, uid, first_exc, batch, candidates):
+def _ask_extract_password(job, params, settings, nested, path, uid, first_exc, batch, candidates, release=None):
     auto_on = _yz_settings.auto_password_enabled(settings)
     if not nested and batch is None and not job.get("_retry_nested"):
+        if job.pop("_unsupported_pwd", False):
+            raise _yz_http_helpers.PasswordRequired("没有匹配的密码，已跳过含换行的候选密码")
         raise first_exc
 
     # 内层包：所有自动尝试失败后，才弹窗等待用户输入（可取消跳过该包）。
@@ -1926,7 +1963,7 @@ def _ask_extract_password(job, params, settings, nested, path, uid, first_exc, b
     while True:
         if job.get("cancelled"):
             raise RuntimeError("任务已取消")
-        if not nested:
+        if not nested and reason == "该内层包已加密":
             reason = "请输入正确的密码"
         with _yz_jobs._yield_slot(job):
             answer = _prompt_nested_password(job, path, reason)
@@ -1939,7 +1976,26 @@ def _ask_extract_password(job, params, settings, nested, path, uid, first_exc, b
         pwd = answer.get("password") or ""
         enc = (answer.get("passwordEncoding") or "").strip() or "utf-8"
         cand = {"password": pwd, "encoding": enc, "source": "manual"}
-        got = _extract_attempt_trial(job, params, path, uid, cand, settings=settings)
+        if not _yz_settings.supported_candidate(path, cand):
+            reason = "此格式无法使用含换行的密码，请更换密码"
+            continue
+        if release:
+            verdict = _yz_settings.candidate_password_ok(job, path, cand, uid, settings=settings)
+            if verdict is False:
+                reason = "密码或编码不正确，请重新输入"
+                continue
+            if verdict is True:
+                # 仅共享验证通过的候选。正式解压不再阻塞同批的后续询问。
+                _yz_batch._share_password(batch, cand)
+                release()
+                try:
+                    got = _extract_once(job, _yz_settings._candidate_params(params, cand))
+                except _yz_http_helpers.PasswordRequired as exc:
+                    return _retry_extract_password(job, params, settings, nested, path, uid, exc, batch)
+            else:
+                got = _extract_attempt_trial(job, params, path, uid, cand, settings=settings)
+        else:
+            got = _extract_attempt_trial(job, params, path, uid, cand, settings=settings)
         if got is not None:
             result, trial, new_files = got
             if result.get("partial") or result.get("skipped") or not result.get("files"):
@@ -1959,8 +2015,9 @@ def _ask_extract_password(job, params, settings, nested, path, uid, first_exc, b
 
 def do_extract(job, params):
     """解压入口：自动密码、失败清理与可选嵌套/清理/删原包后处理。"""
+    job.setdefault("uid", params.get("uid"))
     settings = _yz_settings.get_settings(params.get("uid"))
-    if params.get("_selection_identity") and params["_selection_identity"] != _yz_nested._original_identity(params["path"]):
+    if params.get("_selection_identity") and params["_selection_identity"] != _yz_listing.selection_identity(params["path"]):
         raise ValueError("归档已变化，请重新打开")
     options = params.get("options")
     if isinstance(options, dict):
@@ -2042,6 +2099,8 @@ def _do_extract_impl(job, params):
     job["_encrypted_input"] = not params.get("members") and any(
         e.get("Encrypted") == "+" and not e.get("Folder") and str(e.get("Size")) != "0"
         for e in layout_entries or ())
+    # 先于任何成员写入执行，递归解压与批量解压同样适用。
+    job["_expected_files"] = _yz_listing.check_targets(layout_entries, params.get("members"), job)
     layout = _smart_layout(path, params, container, layout_entries, job)
     final_dest = layout["final"]
     # 最终目录必须仍落在容器（解压到哪一层）内，绝不能沿软链写到容器外。
@@ -2098,9 +2157,10 @@ def _do_extract_impl(job, params):
 
     # 非 UTF-8 密码编码的 AES ZIP：自行派生密钥（须在代码页探测前）。
     # 传统 ZipCrypto ZIP 不含 AES 成员，仍走 7z 主路径。
-    if (password and pwd_encoding
-            and pwd_encoding.lower() not in ("utf-8", "utf8", "auto")
+    if (password and ((pwd_encoding and pwd_encoding.lower() not in ("utf-8", "utf8", "auto"))
+                      or _yz_settings.sevenz_password_stdin(password, pwd_encoding) is None)
             and _yz_format.is_zip(zpath) and _zip_has_aes_entries(zpath)):
+        pwd_encoding = pwd_encoding or "utf-8"
         extract_zip_aes(
             job, zpath, dest, password, pwd_encoding, members, overwrite, codec,
             size_confirmed, threads=threads)
@@ -2170,7 +2230,7 @@ def _do_extract_impl(job, params):
     args = ["x", "-snl", "-snh", "-bsp1", "-mmt=%d" % threads if threads else "-mmt=on", "-o%s" % dest]
     pwd_stdin = _yz_settings.sevenz_password_stdin(password, pwd_encoding) if password else None
     if password and pwd_stdin is None:
-        raise ValueError("密码不能包含换行")
+        raise _yz_http_helpers.PasswordRequired("此格式无法通过标准输入使用含换行的密码，请更换密码")
     if auto_rename:
         args.append("-aou")  # 同名文件另存成「名字_1」，原文件不动
     elif not overwrite:
@@ -2182,6 +2242,10 @@ def _do_extract_impl(job, params):
     _yz_core._job_update(job, stage="正在检查压缩包")
     _total, entries = _yz_listing._archive_size_guard(zpath, job=job, password=pwd_arg, forced_type=forced_type,
                                           size_confirmed=size_confirmed, members=members)
+    if entries:
+        expected = _yz_listing.check_targets(entries, members, None if job.get("_expected_files") else job)
+        if not job.get("_expected_files"):
+            job["_expected_files"] = expected
     _yz_commit._check_budget(job, _total)
     _yz_acl._check_free_space(dest, _total, job=job)
     # 归档内文件总数（不含目录），用于精确计算被跳过的同名文件数。
@@ -2294,7 +2358,12 @@ def do_test_archive(job, params):
         pwd_stdin = _yz_settings.sevenz_password_stdin(
             cand.get("password") or "", cand.get("encoding") or cand.get("passwordEncoding") or "")
         if pwd_stdin is None:
-            raise ValueError("密码不能包含换行")
+            if _yz_format.is_zip(path) and _zip_has_aes_entries(path):
+                extract_zip_aes(job, path, None, cand["password"],
+                                cand.get("encoding") or cand.get("passwordEncoding") or "utf-8",
+                                size_confirmed=bool(params.get("sizeConfirmed")), verify_only=True)
+                return {"note": "ZIP 完整性检测通过，未写入目标目录"}
+            raise _yz_http_helpers.PasswordRequired("此格式无法通过标准输入使用含换行的密码，请更换密码")
         target, fmt = _yz_splitstream.sfx_archive_path(path, job)
         args = ["t", "-bsp1"]
         if fmt:
@@ -2318,3 +2387,36 @@ def _discard_job_stage(job):
             _yz_commit._discard_stage(stage)
         except Exception:
             pass
+
+
+def preview_overwrite(data, entries, uid):
+    path = data["path"]
+    container = _yz_pathutil.safe_path((data.get("dest") or "").strip() or os.path.dirname(path))
+    if _yz_acl.acl_denied(container, uid, "write"):
+        raise ValueError("没有目标目录写入权限")
+    layout = _smart_layout(path, {"autoRename": False}, container, entries, None)
+    target = layout["final"]
+    _yz_pathutil.recheck_path(target)
+    wanted = {_yz_listing._normalize_member_path(p) for p in data.get("members") or ()}
+    _yz_listing.check_targets(entries, wanted)
+    found = []
+    count = checked = 0
+    for row in entries:
+        if _entry_is_folder(row):
+            continue
+        name = _yz_listing._normalize_member_path(row.get("FixedPath") or row.get("Path", ""))
+        if not name or (wanted and name not in wanted):
+            continue
+        if checked >= 5000:
+            return {"target": target, "paths": found, "count": count, "limited": True}
+        dest = os.path.join(target, name.split("/", 1)[-1] if layout["single"] else name)
+        if ".." in name.split("/") or os.path.commonpath([target, os.path.realpath(dest)]) != target:
+            raise ValueError("目标路径异常，无法预览")
+        checked += 1
+        if os.path.lexists(dest):
+            if _yz_acl.acl_denied(dest, uid):
+                raise ValueError("没有目标文件读取权限")
+            count += 1
+            if len(found) < 100:
+                found.append(dest)
+    return {"target": target, "paths": found, "count": count, "limited": False}
