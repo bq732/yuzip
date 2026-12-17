@@ -25,9 +25,9 @@ _PREF_CHOICES = {
 FEATURE_DEFAULTS = {
     **{key: values[0] for key, values in _PREF_CHOICES.items()},
     "autoPassword": False,       # 自动尝试密码：当前输入按设定编码 + 密码库（UTF-8）
-    "autoPasswordCache": True,   # 记住已验证的密码（仅内存，按压缩包；仅 autoPassword 开启时生效）
+    "autoPasswordCache": True,   # 缓存已匹配密码（仅内存，按压缩包；仅 autoPassword 开启时生效）
     "autoPasswordCacheTtl": 60,  # 缓存有效期（分钟，1-1440）
-    "batchPassword": False,      # 同一批解压共用已验证密码
+    "batchPassword": False,      # 同批次复用已验证的密码
     "passwordOrder": "saved",
     "foldedSettings": 24,  # 默认折叠压缩解压偏好与外观
     "nestedBudgetMiB": 0,       # 0 表示只保留原有的单包限制
@@ -383,7 +383,7 @@ def remember_verified_password(uid, path, password, encoding, settings=None, job
 def auto_password_cache_clear(uid=None):
     """清空自动匹配密码缓存（不动运行中任务自己的 _pwd_cache）。
 
-    仅在关闭「记住已验证的密码」或「自动尝试密码」时由 update_settings 调用；
+    仅在关闭「缓存已匹配密码」或「自动尝试密码」时由 update_settings 调用；
     密码库条目增删改不影响已缓存密码。
     """
     with _AUTO_PWD_CACHE_LOCK:
