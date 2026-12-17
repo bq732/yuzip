@@ -471,19 +471,24 @@ def _apply_post_extract_options(job, params, result, new_files, settings, origin
                 and not result.get("partial") and not result.get("skipped")
                 and not stats["failed"] and not stats["skipped"]
                 and not stats["depth_limited"] and not stats.get("capped"))
+    deferred = False
+    if settings.get("deleteOriginal") and original:
+        deferred = _yz_batch._defer_original_cleanup(job, original)
+        if deferred:
+            result["originalDeferred"] = True
     if settings.get("deleteOriginal"):
         orig = params.get("path") or ""
         try:
             identity = _original_identity(orig)
             orig_real = identity[0]
             if (not complete or identity != original or os.path.islink(orig)
-                    or not _yz_acl.may_remove_original(orig_real, params.get("uid"))
-                    or _original_identity(orig) != original):
+                    or (not deferred and (not _yz_acl.may_remove_original(orig_real, params.get("uid"))
+                                          or _original_identity(orig) != original))):
                 complete = False
         except Exception:
             orig_real = ""
             complete = False
-        if complete and orig_real and os.path.isfile(orig_real):
+        if complete and not deferred and orig_real and os.path.isfile(orig_real):
             try:
                 os.unlink(orig_real)
                 result["originalDeleted"] = True
@@ -495,7 +500,9 @@ def _apply_post_extract_options(job, params, result, new_files, settings, origin
                 notes.append("删除原始压缩包失败：%s" % exc)
         else:
             result["originalDeleted"] = False
-            if not complete:
+            if deferred:
+                notes.append("原始压缩包将在批次收尾时清理")
+            elif not complete:
                 notes.append("未满足完整解压和安全删除条件，已保留原始压缩包")
     if notes:
         extra = "；".join(notes)

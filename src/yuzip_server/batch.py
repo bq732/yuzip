@@ -17,26 +17,46 @@ class ExtractionBatch:
         self.pair = bool(settings["recursiveExtract"] and settings["pairVolumes"])
         # 与「解压成功后删除中间压缩包」联动：记录本批次提交时的取值。
         self.cleanup_nested = bool(settings.get("cleanupNested"))
+        # 开启分卷配对的批次统一把删除外包原包延迟到配对全部完成后结算。
+        self.delete_original = bool(settings.get("deleteOriginal"))
+        self.deferred_sources = {}
         # 任务提交时固定设置快照，运行期间修改设置页不影响本批次及配对任务。
         self.settings_snapshot = dict(settings)
         self.options = {}
         self.groups = {}
         self.incomplete = False
+        self.cleanup_blocked = False
+        self.parent = None
 
     def finish(self, job):
         # 排队任务被取消也要结算。最后一项结束才提交分卷任务，不阻塞工作槽。
+        parent = None
+        had_groups = False
         with self.lock:
             if job["id"] not in self.pending:
                 return
             self.pending.remove(job["id"])
             result = job.get("result") or {}
-            if job.get("cancelled") or not job.get("ok") or result.get("partial") or result.get("skipped"):
+            bad = (job.get("cancelled") or not job.get("ok") or result.get("partial")
+                   or result.get("skipped"))
+            if bad:
                 self.incomplete = True
+            if bad or result.get("nestedPartial") or result.get("originalDeleteError"):
+                self.cleanup_blocked = True
             if self.pending:
                 return
             groups, self.groups = self.groups, {}
+            had_groups = bool(groups)
             passwords, self.passwords = self.passwords, []
-        if not groups:
+            parent = self.parent
+            self.parent = None
+        if parent is not None:
+            # 配对任务全部结束：由父批次统一结算延迟删除的外包原包。
+            parent._finish_pairing(self)
+            return
+        if not had_groups:
+            if self.deferred_sources:
+                self._finish_pairing(None)
             return
         children = [(_yz_jobs.new_job("extract", "分卷配对 " + name, self.owner), parts)
                     for name, parts in groups.items()]
@@ -49,6 +69,7 @@ class ExtractionBatch:
             session.cleanup_nested = self.cleanup_nested
             session.settings_snapshot = snapshot
             session.options = dict(self.options)
+            session.parent = self
             if session.share:
                 session.passwords = passwords
             pair_params = {"uid": int(self.owner), "threads": 0, "options": dict(self.options)}
@@ -60,6 +81,53 @@ class ExtractionBatch:
                                      params=dict(pair_params))
         for jid, _ in children:
             _yz_jobs.submit_job(jid, do_volume_set, dict(pair_params))
+
+    def defer_original(self, job_id, identity):
+        """登记待批次收尾删除的外包原包身份；只有启用分卷配对且本次允许删除时生效。"""
+        if not self.delete_original or not self.pair:
+            return False
+        if not isinstance(identity, tuple) or not identity or not job_id:
+            return False
+        with self.lock:
+            self.deferred_sources[job_id] = identity
+        return True
+
+    def _finish_pairing(self, session):
+        with self.lock:
+            sources = dict(self.deferred_sources)
+            self.deferred_sources = {}
+            allowed = self.delete_original and not self.cleanup_blocked and bool(sources)
+        if not sources:
+            return
+        pair_ok = True
+        if session is not None:
+            with session.lock:
+                pair_ok = not session.cleanup_blocked
+        if not allowed or not pair_ok:
+            self._update_deferred_results(
+                sources, (), "批次或分卷配对未全部完整成功，已保留原始压缩包")
+            return
+        removed, error = _cleanup_original_sources(sources, int(self.owner))
+        self._update_deferred_results(sources, {jid for jid, _ in removed}, error)
+
+    def _update_deferred_results(self, sources, removed_ids, error):
+        with _yz_core.JOBS_LOCK:
+            for jid in sources:
+                job = _yz_core.JOBS.get(jid)
+                result = job.get("result") if job else None
+                if not isinstance(result, dict):
+                    continue
+                result.pop("originalDeferred", None)
+                if jid in removed_ids:
+                    result["originalDeleted"] = True
+                    result.pop("originalDeleteError", None)
+                    result["note"] = ((result.get("note") or "") +
+                                      " 批次完整成功后已删除原始压缩包").strip()
+                else:
+                    result["originalDeleted"] = False
+                    result["originalDeleteError"] = error or "原始压缩包清理未全部完成"
+                    result["note"] = ((result.get("note") or "") + " " +
+                                      result["originalDeleteError"]).strip()
 
 
 def _finish_batch_job(job):
@@ -189,6 +257,40 @@ def _check_volume_set(parts, uid):
                 or _yz_acl.acl_denied(path, uid, "read")):
             raise ValueError("分卷已改变或没有读取权限")
     return [i[0] for _, i in parts]
+
+
+def _defer_original_cleanup(job, original):
+    batch = job.get("_batch") if job else None
+    if not batch or not isinstance(original, tuple) or not original:
+        return False
+    return batch.defer_original(job.get("id"), original)
+
+
+def _cleanup_original_sources(sources, uid):
+    """批次收尾统一清理外包原压缩包：先整批校验身份与删除权限，任一异常全部保留。"""
+    items = list(sources.items())
+    if not items:
+        return [], ""
+    for _, identity in items:
+        path = identity[0] if isinstance(identity, tuple) and identity else ""
+        try:
+            if (not path or os.path.islink(path) or not os.path.isfile(path)
+                    or _yz_nested._original_identity(path) != identity
+                    or not _yz_acl.may_remove_original(path, uid)):
+                return [], "原始压缩包已改变或没有删除权限，已保留"
+        except (OSError, ValueError):
+            return [], "原始压缩包已改变或没有删除权限，已保留"
+    removed = []
+    for jid, identity in items:
+        path = identity[0]
+        try:
+            if os.path.islink(path) or _yz_nested._original_identity(path) != identity:
+                return removed, "原始压缩包清理前发生变化，已保留其余文件"
+            os.unlink(path)
+            removed.append((jid, identity))
+        except (OSError, ValueError) as exc:
+            return removed, "删除原始压缩包失败：%s" % exc
+    return removed, ""
 
 
 def _cleanup_volume_set(parts, uid):

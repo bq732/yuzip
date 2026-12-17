@@ -1380,15 +1380,20 @@ def _batch_parts():
              for i, body in [(2, whole[64:]), (1, whole[:64])]]
     with patch.object(server, "heavy_limit", return_value=1):
         ids = _batch_post(uid, paths, options={"recursiveExtract": True, "pairVolumes": True})
-        # 批次提交后修改设置页，不应影响已提交批次的外包、配对及分卷清理。
-        server.update_settings({"recursiveExtract": False, "pairVolumes": False, "cleanupNested": False}, uid)
+        # 批次提交后修改设置页，不应影响已提交批次的外包、配对及分卷/原包清理。
+        server.update_settings({"recursiveExtract": False, "pairVolumes": False,
+                                "cleanupNested": False, "deleteOriginal": False}, uid)
         results = _await_jobs(ids, uid, 1)
     assert all(j["ok"] for j in results), [(j["title"], j["error"]) for j in results]
     assert list((d / "part1").rglob("joined.txt"))
-    assert all(Path(p).exists() for p in paths)
-    # 开启中间包清理时，配对成功后原分卷自动删除；贡献外包仍保留。
+    # 配对及分包均完整成功：批次收尾按提交时快照删除外包原包与原分卷。
+    assert not any(Path(p).exists() for p in paths)
     assert not (d / "part1/joined.zip.001").exists()
     assert not (d / "part2/joined.zip.002").exists()
+    outer = [j for j in results if j["id"] in ids]
+    assert all(j["result"].get("originalDeleted") is True and
+               not j["result"].get("originalDeleteError") and
+               "已删除原始压缩包" in j["result"].get("note", "") for j in outer), outer
     pair = next(j for j in results if j["title"].startswith("分卷配对 "))
     assert "已删除原分卷" in pair["result"]["note"] and pair["result"]["sourceVolumesDeleted"] == 2
     assert not list(d.rglob(".yuzip-stage-*"))
@@ -1402,23 +1407,95 @@ check("pair volumes out of order and clean sources with cleanupNested", _batch_p
 
 def _batch_parts_cleanup_off():
     uid = 6021
+    # 全局保留原包且开启中间包清理；本次显式取消保留原包并关闭中间包清理。
     settings(uid, recursiveExtract=True, pairVolumes=True, cleanupNested=True, deleteOriginal=False)
     d = Path(fresh_dir(ROOT + "/batchpartskeep"))
     d.mkdir()
     whole = Path(make_zip(str(d / "joined.zip"), [("joined.txt", b"test payload")])).read_bytes()
     paths = [make_zip(str(d / ("part%d.zip" % i)), [("joined.zip.%03d" % i, body)])
              for i, body in [(2, whole[64:]), (1, whole[:64])]]
-    # 仅本次任务关闭中间包清理：覆盖全局开启，配对成功后仍保留原分卷。
     with patch.object(server, "heavy_limit", return_value=1):
         ids = _batch_post(uid, paths, options={"recursiveExtract": True, "pairVolumes": True,
-                                               "cleanupNested": False})
+                                               "cleanupNested": False, "keepOriginal": False})
         results = _await_jobs(ids, uid, 1)
     assert all(j["ok"] for j in results), [(j["title"], j["error"]) for j in results]
     assert list((d / "part1").rglob("joined.txt"))
+    # 中间包清理关闭：配对成功后保留原分卷；但本次取消保留原包仍会清理外包。
     assert (d / "part1/joined.zip.001").exists() and (d / "part2/joined.zip.002").exists()
+    assert not any(Path(p).exists() for p in paths)
     pair = next(j for j in results if j["title"].startswith("分卷配对 "))
     assert "保留来源文件" in pair["result"]["note"] and "sourceVolumesDeleted" not in pair["result"]
-check("per-task cleanupNested off retains paired split volumes", _batch_parts_cleanup_off)
+    outer = [j for j in results if j["id"] in ids]
+    assert all(j["result"].get("originalDeleted") is True for j in outer), outer
+check("per-task options control split volume and original archive cleanup", _batch_parts_cleanup_off)
+
+
+def _batch_parts_keep_original():
+    uid = 6024
+    settings(uid, recursiveExtract=True, pairVolumes=True, cleanupNested=False, deleteOriginal=True)
+    d = Path(fresh_dir(ROOT + "/batchpartskeeporig"))
+    d.mkdir()
+    whole = Path(make_zip(str(d / "joined.zip"), [("joined.txt", b"test payload")])).read_bytes()
+    paths = [make_zip(str(d / ("part%d.zip" % i)), [("joined.zip.%03d" % i, body)])
+             for i, body in [(2, whole[64:]), (1, whole[:64])]]
+    with patch.object(server, "heavy_limit", return_value=1):
+        ids = _batch_post(uid, paths, options={"recursiveExtract": True, "pairVolumes": True,
+                                               "cleanupNested": False, "keepOriginal": True})
+        results = _await_jobs(ids, uid, 1)
+    assert all(j["ok"] for j in results), [(j["title"], j["error"]) for j in results]
+    assert all(Path(p).exists() for p in paths), "本次保留原包时外包不应删除"
+    outer = [j for j in results if j["id"] in ids]
+    assert all(j["result"].get("originalDeleted") is not True and
+               not j["result"].get("originalDeleteError") and
+               not j["result"].get("originalDeferred") for j in outer), outer
+check("per-task keepOriginal retains outer archives", _batch_parts_keep_original)
+
+
+def _batch_parts_partial_failure():
+    uid = 6025
+    settings(uid, recursiveExtract=True, pairVolumes=True, cleanupNested=False, deleteOriginal=True)
+    d = Path(fresh_dir(ROOT + "/batchpartspartial"))
+    d.mkdir()
+    whole = Path(make_zip(str(d / "joined.zip"), [("joined.txt", b"test payload")])).read_bytes()
+    paths = [
+        make_zip(str(d / "part1.zip"), [("ok.zip.001", whole[:64])]),
+        make_zip(str(d / "part2.zip"), [("ok.zip.002", whole[64:]), ("bad.zip.001", b"broken")]),
+    ]
+    with patch.object(server, "heavy_limit", return_value=1):
+        ids = _batch_post(uid, paths, options={"recursiveExtract": True, "pairVolumes": True,
+                                               "cleanupNested": False})
+        results = _await_jobs(ids, uid, 2)
+    outer = [j for j in results if j["id"] in ids]
+    pairs = [j for j in results if j["title"].startswith("分卷配对 ")]
+    assert all(j["ok"] for j in outer), [(j["title"], j["error"]) for j in outer]
+    assert len(pairs) == 2 and any(not j["ok"] for j in pairs), pairs
+    assert all(Path(p).exists() for p in paths), "任一配对失败应保留全部外包原包"
+    assert all(j["result"].get("originalDeleted") is False and
+               "保留原始压缩包" in j["result"].get("originalDeleteError", "") for j in outer), outer
+check("one failed pairing group retains all deferred outer archives", _batch_parts_partial_failure)
+
+
+def _deferred_original_cleanup_guards():
+    from yuzip_server import batch as batch_mod, acl
+    uid = 6026
+    d = Path(fresh_dir(ROOT + "/deferred_cleanup"))
+    d.mkdir()
+    a, b = d / "a.zip", d / "b.zip"
+    a.write_bytes(b"a")
+    b.write_bytes(b"b")
+    sources = {"a": server._original_identity(str(a)), "b": server._original_identity(str(b))}
+    with patch.object(acl, "may_remove_original", return_value=False):
+        removed, err = batch_mod._cleanup_original_sources(sources, uid)
+    assert removed == [] and "删除权限" in err and a.exists() and b.exists(), (removed, err)
+    a.unlink()
+    a.write_bytes(b"replaced")
+    removed, err = batch_mod._cleanup_original_sources(sources, uid)
+    assert removed == [] and err and a.exists() and b.exists(), (removed, err)
+    fresh = {"a": server._original_identity(str(a)), "b": server._original_identity(str(b))}
+    removed, err = batch_mod._cleanup_original_sources(fresh, uid)
+    assert {jid for jid, _ in removed} == {"a", "b"} and not err
+    assert not a.exists() and not b.exists()
+check("deferred original cleanup guards permission and file replacement", _deferred_original_cleanup_guards)
 
 
 def _batch_parts_cleanup_failure():
@@ -1494,7 +1571,7 @@ check("mixed batch passwords, verified GBK candidate and no duplicate outputs", 
 
 def _batch_cancel_and_origin():
     uid = 6019
-    s = settings(uid, batchPassword=True, recursiveExtract=True, pairVolumes=True)
+    s = settings(uid, batchPassword=True, recursiveExtract=True, pairVolumes=True, deleteOriginal=True)
     d = Path(fresh_dir(ROOT + "/cancelparts"))
     d.mkdir()
     outer = make_zip(str(d / "first.zip"), [("data.zip.001", b"PK"), ("data.zip.002", b"data")])
@@ -1510,7 +1587,7 @@ def _batch_cancel_and_origin():
     jobs = _await_jobs(ids, uid, 1)
     assert not batch.pending and batch.incomplete and not batch.groups and not batch.passwords
     assert any("未完成" in (j["error"] or "") for j in jobs), jobs
-    assert (d / "first/data.zip.001").exists()
+    assert (d / "first/data.zip.001").exists() and (d / "first.zip").exists()
     j = job()
     j["_batch"] = server.ExtractionBatch(uid, [j["id"]], s)
     stats = {"root": str(d), "details": [], "total": 0, "skipped": [], "registered": 0}
