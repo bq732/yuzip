@@ -271,7 +271,7 @@ def vault_forget(uid, entry_id):
 
 def _record_vault_hit(uid, cand, settings):
     """只为选用排序的用户记录已命中的库条目，不添加密码、不调整保存顺序。"""
-    if (not _yz_core.valid_uid(uid) or settings.get("passwordOrder", "saved") == "saved"
+    if (not _yz_core.valid_uid(uid) or settings.get("passwordOrder", "smart") == "saved"
             or not settings.get("autoPassword")):
         return
     try:

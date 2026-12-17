@@ -25,10 +25,10 @@ _PREF_CHOICES = {
 FEATURE_DEFAULTS = {
     **{key: values[0] for key, values in _PREF_CHOICES.items()},
     "autoPassword": False,       # 自动尝试密码：当前输入按设定编码 + 密码库（UTF-8）
-    "autoPasswordCache": True,   # 缓存已匹配密码（仅内存，按压缩包；仅 autoPassword 开启时生效）
+    "autoPasswordCache": True,   # 记住已验证的密码（仅内存，按压缩包；仅 autoPassword 开启时生效）
     "autoPasswordCacheTtl": 60,  # 缓存有效期（分钟，1-1440）
-    "batchPassword": False,      # 同批次复用已验证的密码
-    "passwordOrder": "saved",
+    "batchPassword": False,      # 同一批解压共用已验证密码
+    "passwordOrder": "smart",    # 密码库尝试顺序：默认智能排序
     "foldedSettings": 24,  # 默认折叠压缩解压偏好与外观
     "nestedBudgetMiB": 0,       # 0 表示只保留原有的单包限制
     "protectResources": False,
@@ -200,7 +200,7 @@ def _password_sources(uid, password, settings):
     if settings.get("autoPassword") and _yz_core.valid_uid(uid):
         try:
             items = _yz_vault.vault_list(uid)
-            order = settings.get("passwordOrder", "saved")
+            order = settings.get("passwordOrder", "smart")
             if order in ("recent", "frequent", "smart"):
                 now = time.time()
                 def rank(item):
@@ -225,7 +225,7 @@ def _password_sources(uid, password, settings):
 def password_candidates(uid, password="", password_encoding="", settings=None):
     """生成自动尝试的候选密码（输入密码按设定编码，密码库条目统一 UTF-8；按真实字节去重）。
 
-    顺序：当前输入密码 → 密码库条目（按保存顺序）；最多 MAX_PASSWORD_CANDIDATES 个。
+    顺序：当前输入密码 → 密码库条目（按尝试顺序设置，默认智能排序）；最多 MAX_PASSWORD_CANDIDATES 个。
     关闭「自动尝试密码」或没有任何来源时返回空列表（此时仅尝试用户本次输入的密码）。
     密码库条目很多时逐个试解压会变慢，由前端提示用户精简密码库。
     """
@@ -383,7 +383,7 @@ def remember_verified_password(uid, path, password, encoding, settings=None, job
 def auto_password_cache_clear(uid=None):
     """清空自动匹配密码缓存（不动运行中任务自己的 _pwd_cache）。
 
-    仅在关闭「缓存已匹配密码」或「自动尝试密码」时由 update_settings 调用；
+    仅在关闭「记住已验证的密码」或「自动尝试密码」时由 update_settings 调用；
     密码库条目增删改不影响已缓存密码。
     """
     with _AUTO_PWD_CACHE_LOCK:

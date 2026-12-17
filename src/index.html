@@ -105,13 +105,13 @@
            <p class="hint" id="target-preview"></p>
            <label>遇到同名目录<select id="policy"><option value="rename">自动重命名整个文件夹</option><option value="skip">合并，跳过同名文件</option><option value="overwrite">合并，覆盖同名文件</option></select></label>
            <p class="warn hint" id="overwrite-warning" hidden>将替换同名文件。<button class="ghost" id="preview-files">查看覆盖清单</button></p>
-           <label class="check switch"><input id="once-recursive" type="checkbox">递归解压内层包</label>
+           <label class="check switch"><input id="once-recursive" type="checkbox">解压内层压缩包</label>
            <details id="once-nested"><summary>嵌套与清理选项</summary>
-             <label class="check"><input id="once-clean" type="checkbox">成功后清理中间包</label>
+             <label class="check"><input id="once-clean" type="checkbox">解压成功后删除中间包</label>
              <label class="check"><input id="once-protect-resources" type="checkbox">跳过程序资源目录</label>
-             <label class="check"><input id="once-pair-volumes" type="checkbox">配对批量解压得到的分卷</label>
-             <label class="check"><input id="once-hidden" type="checkbox">识别并解压内层隐写包</label>
-             <label class="check"><input id="once-carriers" type="checkbox">保留隐写载体</label>
+             <label class="check"><input id="once-pair-volumes" type="checkbox">自动配对并解压分卷</label>
+             <label class="check"><input id="once-hidden" type="checkbox">识别并解压隐藏压缩包（较慢）</label>
+             <label class="check"><input id="once-carriers" type="checkbox">保留隐藏压缩包载体</label>
              <p id="limit-summary" class="hint"></p>
            </details>
            <label class="check switch"><input id="once-keep" type="checkbox">本次保留原包</label>
@@ -249,32 +249,33 @@
       <section class="card">
         <div class="card-head">
           <div class="head-main"><h2>自动解压与密码</h2></div>
-          <small id="save-state" role="status">修改后自动保存，新任务立即生效</small>
+          <small id="save-state" role="status">修改后自动保存，不影响已提交任务</small>
         </div>
         <div class="settings-list">
-          <label class="check"><input type="checkbox" id="set-auto-start" autocomplete="off"> 从文件管理器打开后自动开始解压</label>
-          <p class="hint">确认格式并列出内容后开始解压。仅凭扩展名尝试打开时只预览。</p>
+          <label class="check"><input type="checkbox" id="set-auto-start" autocomplete="off"> 从文件管理器打开后自动解压</label>
+          <p class="hint">确认是压缩包并列出内容后直接开始解压；仅凭扩展名尝试打开时只显示预览。</p>
           <label class="check"><input type="checkbox" id="set-auto-password" autocomplete="off"> 自动尝试密码</label>
-          <p class="hint">优先使用当前输入和已验证的密码，再按所选顺序尝试密码库。全部失败后提示输入，可手动选择其他编码。</p>
-          <p class="hint warn">密码库条目按 UTF-8 尝试。密码越多，等待时间越长。</p>
+          <p class="hint">打开或解压加密压缩包时自动试密码：先试当前输入的密码，再试记住的密码和密码库；都不对再弹窗输入。</p>
+          <p class="hint warn">密码库里的密码按 UTF-8 尝试；条目越多，等待越久。</p>
           <div id="auto-password-cache-options" hidden>
             <label class="inline-field" for="set-password-order">密码库尝试顺序
               <select id="set-password-order">
-                <option value="saved">保存顺序</option><option value="recent">最近成功优先</option>
-                <option value="frequent">成功次数优先</option><option value="smart">综合次数与时间</option>
+                <option value="saved">按保存顺序</option><option value="recent">最近成功优先</option>
+                <option value="frequent">成功次数优先</option><option value="smart">智能排序（综合次数与时间）</option>
               </select>
             </label>
-            <p class="hint">选择其他顺序时记录命中次数和时间，密码库的显示顺序不变。</p>
-            <label class="check"><input type="checkbox" id="set-batch-password"> 同批次复用已验证的密码</label>
-            <p class="hint">同一批任务逐包验密，批次结束后清空共享列表。此项独立于下方的单包缓存。</p>
-            <label class="check"><input type="checkbox" id="set-auto-password-cache" autocomplete="off"> 缓存已匹配密码</label>
-            <p class="hint">开启后，匹配或手动验证成功的密码会在内存中按压缩包记住一段时间，再次打开或解压同一文件时优先尝试；关闭本开关或「自动尝试密码」时立即失效。关闭后不再按文件跨任务缓存，批次复用由上方开关控制。</p>
-            <label class="inline-field" for="set-auto-password-cache-ttl">缓存有效期
+            <p class="hint">只决定自动尝试时先用密码库里的哪一条，不改变密码库列表的显示顺序；选后三项时才会记录每条密码的成功次数和最近成功时间。</p>
+            <label class="check"><input type="checkbox" id="set-batch-password"> 同一批解压共用已验证密码</label>
+            <p class="hint">一次批量解压的多个压缩包算同一批。其中一个包试出正确密码后，会优先给同批其他包尝试；这一批结束就清空。</p>
+            <label class="check"><input type="checkbox" id="set-auto-password-cache" autocomplete="off"> 记住已验证的密码</label>
+            <p class="hint">应用运行期间按压缩包记住验证成功的密码，下次打开或解压同一文件时优先尝试；关闭本项或「自动尝试密码」后立即清空。</p>
+            <label class="inline-field" for="set-auto-password-cache-ttl">记住多久
               <select id="set-auto-password-cache-ttl">
                 <option value="5">5 分钟</option><option value="15">15 分钟</option><option value="30">30 分钟</option>
                 <option value="60">1 小时</option><option value="360">6 小时</option><option value="1440">24 小时</option>
               </select>
             </label>
+            <p class="hint">到期后不再自动带入，需要重新验证。</p>
           </div>
         </div>
       </section>
@@ -282,40 +283,41 @@
       <section class="card">
         <div class="card-head">
           <div class="head-main"><h2>清理与嵌套</h2></div>
-          <small>仅处理外层包里新解出的归档</small>
+          <small>只处理外层压缩包里新解出的压缩包</small>
         </div>
         <div class="settings-list">
-          <label class="check"><input type="checkbox" id="set-delete-original" autocomplete="off"> 全部成功后删除原始压缩包</label>
-          <p class="hint">只有外层和全部内层都成功、没有跳过文件、没有待确认/失败项时才删除原始文件；失败、取消或部分成功时始终保留原包。</p>
-          <label class="check"><input type="checkbox" id="set-recursive" autocomplete="off"> 自动递归解压内层压缩包</label>
-          <p class="hint">解出内层 zip/7z/rar/tar 等归档后继续解压；不会拆开 docx/xlsx/pptx/apk/jar 等 ZIP 容器。</p>
+          <label class="check"><input type="checkbox" id="set-delete-original" autocomplete="off"> 全部解压成功后删除原压缩包</label>
+          <p class="hint">原压缩包和里面所有内层包都完整解压成功才删除；失败、取消、有跳过内容或只解出部分成员时保留。</p>
+          <label class="check"><input type="checkbox" id="set-recursive" autocomplete="off"> 自动解压内层压缩包</label>
+          <p class="hint">压缩包里如果还套着 zip、7z、rar、tar 等压缩包，解出后继续自动解压；不会拆开 docx、xlsx、pptx、apk、jar 等文档或程序包。</p>
           <div id="recursive-options" hidden>
-            <label class="inline-field" for="set-recursive-depth">最大嵌套层数
+            <label class="inline-field" for="set-recursive-depth">最多解压层数
               <select id="set-recursive-depth">
                 <option value="1">1 层</option><option value="2">2 层</option><option value="3">3 层</option>
                 <option value="4">4 层</option><option value="5">5 层</option><option value="6">6 层</option>
                 <option value="7">7 层</option><option value="8">8 层</option>
               </select>
             </label>
-            <label class="inline-field" for="set-recursive-limit">最多处理的内层压缩包数
+            <p class="hint">默认 3 层，最多 8 层。最外层压缩包直接包含的内层包算第 1 层。</p>
+            <label class="inline-field" for="set-recursive-limit">最多解压内层包数
               <input type="number" id="set-recursive-limit" min="1" max="10000" step="1" value="200" required inputmode="numeric" autocomplete="off" aria-describedby="recursive-limit-hint">
             </label>
-          <p class="hint" id="recursive-limit-hint">各层合计最多 1–10000 个（默认 200），只算压缩包；超出的保留。</p>
-            <label class="inline-field" for="set-nested-budget">累计展开上限（MiB）
+            <p class="hint" id="recursive-limit-hint">每个任务各层合计最多处理多少个内层压缩包（默认 200 个），超出的保留原样。</p>
+            <label class="inline-field" for="set-nested-budget">解压总大小上限（MiB）
               <input type="number" id="set-nested-budget" value="0" min="0" max="1048576" step="1" required inputmode="numeric" autocomplete="off">
             </label>
-            <p class="hint">每个任务合计外层和各内层解出的文件大小，0 表示不额外限制。超限时保留未完成的包。</p>
-            <label class="check"><input type="checkbox" id="set-cleanup-nested" autocomplete="off"> 成功后清理中间压缩包</label>
-            <p class="hint">仅在该包及其所有内层包都解压成功后清理。失败、跳过或超限时保留。</p>
+            <p class="hint">每个任务所有解出文件合计的大小上限，0 表示不限制；超过后保留还没解完的压缩包。</p>
+            <label class="check"><input type="checkbox" id="set-cleanup-nested" autocomplete="off"> 解压成功后删除中间压缩包</label>
+            <p class="hint">这个压缩包及其所有内层包都成功解出后才删除；失败、跳过密码或超出上限时保留。</p>
             <label class="check"><input type="checkbox" id="set-protect-resources"> 跳过程序资源目录</label>
-            <p class="hint">发现普通 EXE、DLL、动态库或 macOS 应用标记时，保留该目录及子目录中的压缩包。</p>
-            <label class="check"><input type="checkbox" id="set-pair-volumes"> 配对批量解压得到的分卷</label>
-            <p class="hint">收集本批外包解出的 .001、.002 或 .part1.rar 等分卷，另建任务解到首卷旁。需额外暂存空间，保留来源包和分卷。</p>
-            <label class="check"><input type="checkbox" id="set-hidden-archives" autocomplete="off" aria-describedby="hidden-archives-hint"> 识别并解压内层隐写包</label>
-          <p class="hint" id="hidden-archives-hint">按内容识别图片、音视频、无后缀等文件里的压缩包；文件多时较慢。</p>
+            <p class="hint">解出的文件里有普通程序（EXE、DLL、macOS 应用等）时，该目录及子目录里的压缩包不再处理，其他目录照常解压。</p>
+            <label class="check"><input type="checkbox" id="set-pair-volumes"> 自动配对并解压分卷</label>
+            <p class="hint">一批压缩包处理完后，自动把解出的 .001、.002 或 .part1.rar 等分卷拼成完整包再解压，需要额外暂存空间。开启「解压成功后删除中间压缩包」时，配对成功后原分卷也会自动删除；关闭时保留原分卷。</p>
+            <label class="check"><input type="checkbox" id="set-hidden-archives" autocomplete="off" aria-describedby="hidden-archives-hint"> 识别并解压隐藏压缩包（较慢）</label>
+            <p class="hint" id="hidden-archives-hint">除普通压缩包外，还按内容检查图片、视频、无后缀等文件里是否藏着压缩包并解压。文件多时明显变慢，较耗性能，按需开启。</p>
             <div id="hidden-carrier-options" hidden>
-              <label class="check"><input type="checkbox" id="set-keep-carriers" autocomplete="off" aria-describedby="keep-carriers-hint"> 保留隐写载体</label>
-            <p class="hint" id="keep-carriers-hint">勾选后保留隐写载体（如图片原文件）；普通中间包照常清理。</p>
+              <label class="check"><input type="checkbox" id="set-keep-carriers" autocomplete="off" aria-describedby="keep-carriers-hint"> 保留隐藏压缩包载体</label>
+              <p class="hint" id="keep-carriers-hint">默认关闭，清理中间包时，带隐藏压缩包的原始图片、视频等文件也会一起删除；勾选后保留这些原始文件。</p>
             </div>
           </div>
         </div>

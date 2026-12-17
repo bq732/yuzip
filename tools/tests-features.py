@@ -149,15 +149,18 @@ server._AUTO_PWD_CACHE.clear()
 
 def _default_settings_off():
     s = server.get_settings()
-    for key in ("autoPassword", "autoStartFromOpen", "recursiveExtract",
-                "detectHiddenArchives", "keepHiddenCarriers", "deleteOriginal"):
+    # 外层开关默认关闭；耗性能或改变清理结果的选项保持关闭
+    for key in ("autoPassword", "autoStartFromOpen", "recursiveExtract", "deleteOriginal",
+                "batchPassword", "protectResources", "pairVolumes",
+                "detectHiddenArchives", "keepHiddenCarriers"):
         assert s[key] is False, (key, s)
+    # 密码库尝试顺序默认智能排序
+    assert s["passwordOrder"] == "smart", s
     # 下级行为选项默认开启，仅在上层开关开启时生效
     assert s["autoPasswordCache"] is True and s["autoPasswordCacheTtl"] == 60, s
     assert s["cleanupNested"] is True, s
-    assert s["recursiveDepth"] == 3, s
-    assert s["recursiveLimit"] == 200, s
-    return "main switches default off; cache/cleanup sub-options default on"
+    assert s["recursiveDepth"] == 3 and s["recursiveLimit"] == 200 and s["nestedBudgetMiB"] == 0, s
+    return "outer switches and costly/deleting options default off; smart order; cache/cleanup on"
 check("optional settings default off", _default_settings_off)
 
 
@@ -194,8 +197,13 @@ def _settings_ui_autosave_contract():
     for vault_id in ("vault-pass", "vault-label", "btn-vault-add", "vault-list"):
         assert panel.count('id="%s"' % vault_id) == 1, vault_id
     assert 'id="btn-save-settings"' not in html, "设置页不应保留手动保存按钮"
-    assert "识别并解压内层隐写包" in panel
-    assert "缓存已匹配密码" in panel
+    assert "识别并解压隐藏压缩包（较慢）" in panel
+    assert "记住已验证的密码" in panel
+    assert "同一批解压共用已验证密码" in panel
+    assert "一次批量解压的多个压缩包算同一批" in panel
+    assert "保留隐藏压缩包载体" in panel
+    assert "配对成功后原分卷也会自动删除" in panel
+    assert "隐写" not in panel and "递归解压" not in panel
     # 自动解压与密码：自动开始解压在自动尝试密码前面；缓存选项包裹在可隐藏容器内
     assert panel.index('id="set-auto-start"') < panel.index('id="set-auto-password"')
     assert 'id="auto-password-cache-options"' in panel
@@ -219,6 +227,8 @@ def _settings_ui_autosave_contract():
     assert "pairVolumes: $('once-pair-volumes').checked" in archive_js
     assert "onceEdited.has('once-protect-resources')" in workspace_js
     assert "onceEdited.has('once-pair-volumes')" in workspace_js
+    assert "识别并解压隐藏压缩包（较慢）" in extract_panel
+    assert "保留隐藏压缩包载体" in extract_panel
     assert "once-keep').disabled = !s.deleteOriginal" not in workspace_js
     assert "ensureExtractAccess([path], dest, false)" not in workspace_js
     assert "ensureAccess({files:[path]})" in workspace_js
@@ -488,6 +498,38 @@ def _nested_delete_original():
     assert any(f.endswith("leaf.txt") for f in list_files(out))
     return "original deleted after full success"
 check("delete original only after all layers succeed", _nested_delete_original)
+
+
+def _settings_snapshot_isolation():
+    uid = 6023
+    outer = _build_nested_fixture("snap")
+    settings(uid, recursiveExtract=True, recursiveDepth=3, cleanupNested=False, deleteOriginal=False)
+    snapshot = server.get_settings(uid)
+    # 运行中修改设置页：递归关闭且改为清理中间包，但已提交任务应沿用快照。
+    server.update_settings({"recursiveExtract": False, "cleanupNested": True}, uid)
+    out = fresh_dir(ROOT + "/out_snap")
+    j = job()
+    j.update(uid=uid, _settings_snapshot=dict(snapshot))
+    r = server.do_extract(j, {"path": outer, "dest": out, "uid": uid})
+    files = list_files(out)
+    assert r.get("nestedCount") == 3 and not r.get("nestedCleaned"), r.get("note")
+    assert any(f.endswith(".zip") for f in files), files
+    # 新提任务读取新设置：不再递归内层包。
+    out2 = fresh_dir(ROOT + "/out_snap2")
+    r2 = server.do_extract(job(), {"path": outer, "dest": out2, "uid": uid})
+    files2 = list_files(out2)
+    assert not r2.get("nestedCount") and any(f.endswith(".zip") for f in files2), r2.get("note")
+    # API 提交时也固定快照：作业登记后立即改设置页，作业仍按提交时配置运行。
+    server.update_settings({"recursiveExtract": True, "recursiveDepth": 3, "cleanupNested": False}, uid)
+    out3 = fresh_dir(ROOT + "/out_snap3")
+    req = _FakeHandler("/api/extract", {"path": outer, "dest": out3}, str(uid))
+    server.Handler.do_POST(req)
+    assert req.code == 202, req.response_json()
+    jid = req.response_json()["id"]
+    server.update_settings({"recursiveExtract": False, "cleanupNested": True}, uid)
+    view = _await_jobs([jid], uid)[0]
+    assert view["ok"] and view["result"].get("nestedCount") == 3 and not view["result"].get("nestedCleaned"), view
+check("submitted extract tasks keep submission-time settings snapshot", _settings_snapshot_isolation)
 
 
 def _nested_vault_test():
@@ -1338,16 +1380,67 @@ def _batch_parts():
              for i, body in [(2, whole[64:]), (1, whole[:64])]]
     with patch.object(server, "heavy_limit", return_value=1):
         ids = _batch_post(uid, paths, options={"recursiveExtract": True, "pairVolumes": True})
+        # 批次提交后修改设置页，不应影响已提交批次的外包、配对及分卷清理。
+        server.update_settings({"recursiveExtract": False, "pairVolumes": False, "cleanupNested": False}, uid)
         results = _await_jobs(ids, uid, 1)
     assert all(j["ok"] for j in results), [(j["title"], j["error"]) for j in results]
     assert list((d / "part1").rglob("joined.txt"))
     assert all(Path(p).exists() for p in paths)
-    assert (d / "part2/joined.zip.002").exists()
+    # 开启中间包清理时，配对成功后原分卷自动删除；贡献外包仍保留。
+    assert not (d / "part1/joined.zip.001").exists()
+    assert not (d / "part2/joined.zip.002").exists()
+    pair = next(j for j in results if j["title"].startswith("分卷配对 "))
+    assert "已删除原分卷" in pair["result"]["note"] and pair["result"]["sourceVolumesDeleted"] == 2
     assert not list(d.rglob(".yuzip-stage-*"))
-    first = server._original_identity(str(d / "part1/joined.zip.001"))
+    dummy = d / "dummy.7z.001"
+    dummy.write_bytes(b"x")
+    first = server._original_identity(str(dummy))
     raises(ValueError, lambda: server._check_volume_set([(1, first)], uid), "不完整")
     raises(ValueError, lambda: server._check_volume_set([(1, first), (1, first)], uid), "冲突")
-check("pair volumes out of order with a single worker and preserve sources", _batch_parts)
+check("pair volumes out of order and clean sources with cleanupNested", _batch_parts)
+
+
+def _batch_parts_cleanup_off():
+    uid = 6021
+    settings(uid, recursiveExtract=True, pairVolumes=True, cleanupNested=True, deleteOriginal=False)
+    d = Path(fresh_dir(ROOT + "/batchpartskeep"))
+    d.mkdir()
+    whole = Path(make_zip(str(d / "joined.zip"), [("joined.txt", b"test payload")])).read_bytes()
+    paths = [make_zip(str(d / ("part%d.zip" % i)), [("joined.zip.%03d" % i, body)])
+             for i, body in [(2, whole[64:]), (1, whole[:64])]]
+    # 仅本次任务关闭中间包清理：覆盖全局开启，配对成功后仍保留原分卷。
+    with patch.object(server, "heavy_limit", return_value=1):
+        ids = _batch_post(uid, paths, options={"recursiveExtract": True, "pairVolumes": True,
+                                               "cleanupNested": False})
+        results = _await_jobs(ids, uid, 1)
+    assert all(j["ok"] for j in results), [(j["title"], j["error"]) for j in results]
+    assert list((d / "part1").rglob("joined.txt"))
+    assert (d / "part1/joined.zip.001").exists() and (d / "part2/joined.zip.002").exists()
+    pair = next(j for j in results if j["title"].startswith("分卷配对 "))
+    assert "保留来源文件" in pair["result"]["note"] and "sourceVolumesDeleted" not in pair["result"]
+check("per-task cleanupNested off retains paired split volumes", _batch_parts_cleanup_off)
+
+
+def _batch_parts_cleanup_failure():
+    from yuzip_server import acl
+    uid = 6022
+    settings(uid, recursiveExtract=True, pairVolumes=True, cleanupNested=True, deleteOriginal=False)
+    d = Path(fresh_dir(ROOT + "/batchpartsfail"))
+    d.mkdir()
+    whole = Path(make_zip(str(d / "joined.zip"), [("joined.txt", b"test payload")])).read_bytes()
+    paths = [make_zip(str(d / ("part%d.zip" % i)), [("joined.zip.%03d" % i, body)])
+             for i, body in [(2, whole[64:]), (1, whole[:64])]]
+    with patch.object(server, "heavy_limit", return_value=1), \
+            patch.object(acl, "may_remove_original", return_value=False):
+        ids = _batch_post(uid, paths, options={"recursiveExtract": True, "pairVolumes": True,
+                                               "cleanupNested": True})
+        results = _await_jobs(ids, uid, 1)
+    assert all(j["ok"] for j in results), [(j["title"], j["error"]) for j in results]
+    assert (d / "part1/joined.zip.001").exists() and (d / "part2/joined.zip.002").exists()
+    pair = next(j for j in results if j["title"].startswith("分卷配对 "))
+    assert pair["result"].get("partial") and pair["result"]["sourceVolumesDeleted"] == 0
+    assert "原分卷清理未全部完成" in pair["result"]["note"]
+check("split volume cleanup permission failure keeps sources and reports partial", _batch_parts_cleanup_failure)
 
 def _encrypted_batch_parts():
     uid = 6020
@@ -1951,8 +2044,11 @@ def _file_grants():
         # fnOS 1.2+ 使用 system.trim_acl（无 POSIX ACL xattr）时按内核实际读权限放行
         with acl._FILE_LOCK:
             acl._FILE_GRANTS.clear()
-        attrs.side_effect = lambda p, name, follow_symlinks=False: (
-            OSError("no posix acl") if name == "system.posix_acl_access" else b"trim-acl")
+        def no_posix_trim_acl(path, name, follow_symlinks=False):
+            if name == "system.posix_acl_access":
+                raise OSError("no posix acl")
+            return b"trim-acl"
+        attrs.side_effect = no_posix_trim_acl
         assert verify() == [arc] and not acl.acl_denied(arc, 8022)
         attrs.side_effect = None
         assert acl.acl_denied(str(folder), 8022) and acl.acl_denied(str(sibling), 8022)
