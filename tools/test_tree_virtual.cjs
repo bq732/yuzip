@@ -10,6 +10,7 @@ class El {
     this.tagName = tag; this.doc = doc; this.children = []; this.parentEl = null;
     this._className = ''; this.dataset = {}; this.style = {}; this.attrs = {};
     this.scrollTop = 0; this.clientHeight = 300; this.checked = false; this.indeterminate = false;
+    this.value = '';
     this.disabled = false; this.textContent = ''; this._listeners = {};
     const self = this;
     this.classList = {
@@ -25,6 +26,7 @@ class El {
   set className(v) { this._setClasses(new Set(String(v).split(/\s+/).filter(Boolean))); }
   setAttribute(k, v) { this.attrs[k] = String(v); }
   addEventListener() {}
+  append(...nodes) { for (const node of nodes) this.appendChild(node); }
   appendChild(node) {
     if (node && node.isFragment) { for (const c of [...node.children]) this.appendChild(c); return node; }
     if (node) { node.parentEl = this; this.children.push(node); }
@@ -64,19 +66,13 @@ function setup() {
   mk('codepage'); mk('sel-all'); mk('sel-count'); mk('list-card', { hidden: false }); mk('list-summary');
   const ctx = vm.createContext({
     document: doc, window: { addEventListener() {} }, Intl, console, setTimeout, clearTimeout,
-    getComputedStyle: () => ({ getPropertyValue: () => '36px' }),
     requestAnimationFrame: cb => setTimeout(cb, 0),
     $: id => els[id] || mk(id),
-    listing: null, treeRoot: null, treeNodes: new Map(), treeFlat: [], treeVirtual: false,
-    treeWinStart: -1, treeWinEnd: -1, treeScrollRaf: 0,
-    toast() {}, syncExtractMode() {}, syncListCardMode() {}, humanSize: n => String(n),
-    refreshTreeChecks() {}, syncTreeHeader() {}, updateSelCount() {},
+    listing: null, treeRoot: null, treeNodes: new Map(),
+    toast() {}, syncExtractMode() {}, syncListCardMode() {}, updateDestination() {}, humanSize: n => String(n),
   });
-  // 真实分片自己会覆盖上面的占位函数；只需提供环境桩。
-  delete ctx.refreshTreeChecks; delete ctx.syncTreeHeader; delete ctx.updateSelCount;
   const file = path.join(__dirname, '../src/app_modules/08-tree.js');
   vm.runInContext(fs.readFileSync(file, 'utf8'), ctx, { filename: file });
-  for (const k of ['refreshTreeChecks', 'syncTreeHeader', 'updateSelCount']) ctx[k] = vm.runInContext(k, ctx);
   return { ctx, els, filelist };
 }
 
@@ -87,16 +83,15 @@ test('大目录只渲染视口窗口，上下占位块高度正确且滚动后�
   vm.runInContext('renderListing()', ctx);
   // >200 项时顶层目录默认折叠；展开后才进入虚拟列表。
   vm.runInContext('toggleTreeNode(treeRoot.children.get("dir"))', ctx);
-  assert.equal(vm.runInContext('treeVirtual', ctx), true);
+  assert.ok(filelist.children.some(c => c.classList.contains('tree-pad')));
   const rows = filelist.children.filter(c => c._classes().has('tree-row'));
   assert.ok(rows.length < 80, '只应挂载窗口附近的行，实际 ' + rows.length);
-  assert.equal(filelist._classes().has('tree-virtual'), true);
   const pads = filelist.children.filter(c => c._classes().has('tree-pad'));
   assert.ok(pads.length >= 1);
-  assert.equal(rows.length + pads.reduce((s, p) => s + parseInt(p.style.height, 10) / 36, 0), 1001);
+  assert.equal(rows.length + pads.reduce((s, p) => s + parseInt(p.style.height, 10) / vm.runInContext('ROW_HEIGHT', ctx), 0), 1001);
   // 滚到底部
   filelist.scrollTop = 100000;
-  vm.runInContext('renderTreeWindow(true)', ctx);
+  vm.runInContext('paintTree()', ctx);
   const rowsBottom = filelist.children.filter(c => c._classes().has('tree-row'));
   const last = rowsBottom[rowsBottom.length - 1];
   const padsBottom = filelist.children.filter(c => c._classes().has('tree-pad'));
@@ -120,13 +115,12 @@ test('折叠后回到普通渲染，展开后再进入虚拟列表', () => {
   const dir = vm.runInContext('treeRoot.children.get("dir")', ctx);
   vm.runInContext('toggleTreeNode(treeRoot.children.get("dir"))', ctx);
   assert.equal(dir._expanded, true);
-  assert.equal(vm.runInContext('treeVirtual', ctx), true);
+  assert.ok(filelist.children.some(c => c.classList.contains('tree-pad')));
   vm.runInContext('toggleTreeNode(treeRoot.children.get("dir"))', ctx);
   assert.equal(dir._expanded, false);
-  assert.equal(vm.runInContext('treeVirtual', ctx), false);
-  assert.equal(filelist._classes().has('tree-virtual'), false);
+  assert.ok(!filelist.children.some(c => c.classList.contains('tree-pad')));
   assert.equal(filelist.children.length, 1);
   vm.runInContext('toggleTreeNode(treeRoot.children.get("dir"))', ctx);
-  assert.equal(vm.runInContext('treeVirtual', ctx), true);
+  assert.ok(filelist.children.some(c => c.classList.contains('tree-pad')));
   assert.ok(filelist.children.filter(c => c._classes().has('tree-row')).length < 80);
 });

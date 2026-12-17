@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="light dark">
+<meta name="color-scheme" content="light">
 <title>雨压缩</title>
 <link rel="stylesheet" href="style.css">
 </head>
@@ -11,7 +11,7 @@
 <div class="app">
   <!-- 标题由 fnOS 窗口边框显示 -->
   <header class="topbar">
-    <h1 class="sr-only">雨压缩</h1>
+    <h1 class="wordmark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7l9-4 9 4v11l-9 4-9-4zM3 7l9 4 9-4M12 11v11M8 5l9 4v5"/></svg>雨压缩</h1>
     <nav class="tabs" role="tablist" aria-label="功能切换">
       <button class="tab active" data-tab="extract" id="tab-extract" role="tab" aria-controls="panel-extract" aria-selected="true">
         <svg class="tab-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v10m0 0 3.5-3.5M12 13 8.5 9.5"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
@@ -30,7 +30,12 @@
         <span>设置</span>
       </button>
     </nav>
-    <!-- 连接状态仅在任务页 -->
+    <button id="theme-toggle" class="ghost" type="button" aria-label="切换主题">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+        <path id="theme-icon"></path>
+        <path class="half-disc" fill="currentColor" stroke="none" d="M12 6.55a5.45 5.45 0 0 1 0 10.9Z"/>
+      </svg><span id="theme-label">跟随系统</span>
+    </button>
   </header>
 
   <main>
@@ -39,12 +44,12 @@
       <section class="card">
         <div class="card-head">
           <div class="head-main"><span class="step">1</span><h2>要解压的文件</h2></div>
-          <small id="path-hint">文件路径</small>
+          <small id="path-hint">文件路径</small><button class="ghost" id="source-toggle" hidden>更换或添加</button>
         </div>
         <div class="path-row">
-          <input id="open-path" type="text" placeholder="可多选：用逗号分隔压缩包" aria-label="要解压的文件路径，多个用逗号分隔">
-          <button id="btn-pick" class="ghost" type="button" title="选择压缩包">浏览…</button>
-          <button id="btn-list" class="primary" type="button" disabled>打开</button>
+          <textarea id="open-path" rows="1" placeholder="粘贴压缩包路径，每行一项" aria-label="压缩包路径，每行一项"></textarea>
+          <button id="btn-pick" class="primary" type="button" title="选择压缩包">选择压缩包</button>
+          <button id="btn-list" class="ghost" type="button" disabled>打开</button>
         </div>
         <div class="chips" id="extract-chips"></div>
         <div class="open-actions">
@@ -62,13 +67,28 @@
           <div class="head-main"><span class="step">2</span><h2>包内文件</h2></div>
           <small id="list-summary" aria-live="polite"></small>
         </div>
+        <p class="hint warn" id="fallback-note" hidden>仅根据后缀尝试打开，请核对文件后手动开始。</p>
+        <div class="tree-tools">
+          <input type="search" id="tree-search" placeholder="搜索包内路径" aria-label="搜索包内路径">
+          <select id="tree-sort" aria-label="排序"><option value="name">名称</option><option value="size">大小优先</option><option value="type">按类型</option></select>
+          <button class="ghost" id="tree-expand">展开全部</button>
+          <button class="ghost" id="tree-collapse">折叠全部</button>
+        </div>
         <div class="list-tools">
-          <label class="check"><input type="checkbox" id="sel-all"> 全选</label>
-          <span class="hint" id="sel-count" aria-live="polite">未选择时解压全部内容</span>
+          <label class="check"><input type="checkbox" id="sel-all"> <span id="select-label">全选</span></label>
+          <label class="check"><input type="checkbox" id="tree-only"> 只看已选</label>
+          <button class="ghost" id="check-archive">检测完整性</button>
+        </div>
+        <div class="tree-tools" id="pages" hidden>
+          <button class="ghost" id="page-prev">上一页</button>
+          <span class="hint" id="page-range" aria-live="polite"></span>
+          <button class="ghost" id="page-next">下一页</button>
+          <button class="ghost" id="page-toggle">选择本页</button>
         </div>
         <div class="filelist" id="filelist"></div>
 
        <div class="action-bar">
+         <div class="card-head"><h2>解压选项</h2><small>仅本次</small></div>
          <div class="action-fields">
            <div class="action-options">
              <label class="inline-field" for="ex-threads">线程数
@@ -82,17 +102,25 @@
                </span>
              </div>
            </div>
-           <span class="check-pair">
-              <label class="check"><input type="checkbox" id="overwrite" autocomplete="off"> 覆盖已有文件</label>
-              <label class="check" title="目标文件夹已存在时，整套内容另存为「文件夹_1」，不逐个文件改名"><input type="checkbox" id="auto-rename" autocomplete="off" checked> 自动重命名</label>
-            </span>
+           <p class="hint" id="target-preview"></p>
+           <label>遇到同名目录<select id="policy"><option value="rename">自动重命名整个文件夹</option><option value="skip">合并，跳过同名文件</option><option value="overwrite">合并，覆盖同名文件</option></select></label>
+           <p class="warn hint" id="overwrite-warning" hidden>将替换同名文件。<button class="ghost" id="preview-files">查看覆盖清单</button></p>
+           <label class="check switch"><input id="once-recursive" type="checkbox">递归解压内层包</label>
+           <details id="once-nested"><summary>嵌套与清理选项</summary>
+             <label class="check"><input id="once-clean" type="checkbox">成功后清理中间包</label>
+             <label class="check"><input id="once-hidden" type="checkbox">识别并解压内层隐写包</label>
+             <label class="check"><input id="once-carriers" type="checkbox">保留隐写载体</label>
+             <p id="limit-summary" class="hint"></p>
+           </details>
+           <label class="check switch"><input id="once-keep" type="checkbox">本次保留原包</label>
+           <p class="warn hint" id="delete-warning" hidden>全部成功后将删除原包。选择性解压仍会保留。</p>
           </div>
-          <button id="btn-extract" class="primary wide" disabled>开始解压</button>
+          <div class="run-bar"><button id="precheck-cancel" class="ghost" hidden>取消预检</button><span id="sel-count" aria-live="polite"></span><button id="btn-extract" class="primary" disabled>解压全部</button></div>
         </div>
       </section>
     </section>
 
-    <!-- 压缩 -->
+    <!-- 压缩 -->    <!-- 压缩 -->
     <section class="panel" id="panel-create" role="tabpanel" aria-labelledby="tab-create" hidden>
       <section class="card">
         <div class="card-head">
@@ -100,8 +128,9 @@
           <small>文件路径</small>
         </div>
         <div class="src-row">
-          <input id="src-path" type="text" placeholder="可多选：用逗号分隔文件或文件夹" aria-label="要压缩的文件路径，多个用逗号分隔">
-          <button id="btn-pick-src" class="ghost" type="button" title="多选文件">浏览…</button>
+          <textarea id="src-path" rows="1" placeholder="粘贴文件或文件夹路径，每行一项" aria-label="文件或文件夹路径，每行一项"></textarea>
+          <button id="btn-pick-src" class="ghost" type="button" title="多选文件">选文件</button>
+          <button id="btn-pick-src-dir" class="ghost" type="button" title="每次选择一个文件夹，可重复添加">选文件夹</button>
           <button id="btn-add-src" class="primary" type="button">添加</button>
         </div>
         <div class="chips" id="src-chips"></div>
@@ -113,9 +142,10 @@
         </div>
         <div class="grid">
           <label for="archive-fmt">格式 <select id="archive-fmt"></select></label>
-          <label for="level">压缩级别
-            <select id="level"><option value="1">1 最快</option><option value="3">3</option><option value="6" selected>6 标准</option><option value="9">9 最小</option></select>
+          <label for="level">压缩预设
+            <select id="level"><option value="1">1 快速打包</option><option value="3">3</option><option value="6" selected>6 日常压缩</option><option value="9">9 尽量缩小</option></select>
           </label>
+          <details class="advanced"><summary>分卷、线程与编码</summary><div class="grid">
           <div class="field">
             <label for="volume">分卷大小</label>
             <select id="volume"><option value="0" selected>不分卷</option><option value="10m">10 MB</option><option value="50m">50 MB</option><option value="100m">100 MB</option><option value="500m">500 MB</option><option value="1g">1 GB</option><option value="4g">4 GB (FAT32)</option><option value="custom">自定义…</option></select>
@@ -130,36 +160,40 @@
           </label>
           <hr class="ar-divider">
           <label for="archive-codepage" id="archive-codepage-wrap">文件名编码 <select id="archive-codepage"></select></label>
+          </div></details>
           <span class="pw-picker">
             <button id="btn-archive-pwd" class="ghost" type="button" title="提前设置压缩密码或选择密码库中的密码">设置密码…</button>
           </span>
           <div class="grow field">
             <label for="archive-out">输出文件</label>
             <span class="path-row">
-              <input id="archive-out" type="text" placeholder="留空则保存到第一个文件所在目录">
+              <input id="archive-out" type="text" placeholder="输出文件或以 / 结尾的目录，留空自动选择">
               <button id="btn-pick-out" class="ghost" type="button" title="选择保存目录">浏览…</button>
             </span>
           </div>
         </div>
         <div class="ar-options">
-          <span class="check-pair">
-            <label class="check"><input type="checkbox" id="ar-overwrite" autocomplete="off"> 覆盖已有文件</label>
-            <label class="check" title="输出文件已存在时，把新压缩包另存成「名字_1」，原有文件保持不变"><input type="checkbox" id="ar-auto-rename" autocomplete="off" checked> 自动重命名</label>
-          </span>
+          <label>同名压缩包<select id="ar-policy"><option value="rename">自动重命名</option><option value="skip">中止并提示</option><option value="overwrite">覆盖已有文件</option></select></label>
+          <p class="hint" id="pack-summary"></p>
         </div>
-        <button id="btn-archive" class="primary wide" disabled>开始压缩</button>
+                <button id="btn-archive" class="primary wide" disabled>开始压缩</button>
       </section>
     </section>
 
     <!-- 任务 -->
     <section class="panel" id="panel-tasks" role="tabpanel" aria-labelledby="tab-tasks" hidden>
+      <div class="card" id="recoveries" hidden>
+        <h2>待恢复的旧文件</h2>
+        <p class="hint">核对后再恢复。原位置已有文件时，旧文件会另存，保留当前版本。</p>
+        <div id="restore-list"></div>
+      </div>
       <section class="card">
         <div class="card-head">
           <div class="head-main"><h2>任务监测 <span class="hint" id="queue-info"></span></h2>
           <p class="conn-status" id="conn-status" role="status" aria-live="polite" hidden></p></div>
         </div>
         <div class="parallel-row">
-          <label class="inline-field" for="parallel-limit">并行任务数
+          <label class="inline-field" for="parallel-limit">全局并行任务数
             <select id="parallel-limit">
               <option>1</option><option>2</option><option>3</option><option>4</option>
               <option>5</option><option>6</option><option>7</option><option>8</option>
@@ -167,16 +201,18 @@
               <option>13</option><option>14</option><option>15</option><option>16</option>
             </select>
           </label>
-          <button id="btn-clear-tasks" class="ghost icon" type="button" title="清除已结束任务">清除已完成</button>
+          <button id="btn-clear-tasks" class="ghost icon" type="button" title="仅清除已成功且无需处理的记录">清除成功记录</button>
           <span class="hint" id="parallel-hint">超限排队，自动并行</span>
         </div>
         <p class="empty-note" id="tasks-empty">还没有任务。解压或压缩开始后，进度会显示在这里，可以随时停止。</p>
-        <div id="task-list" class="task-list"></div>
+        <div class="tree-tools"><select id="task-filter" aria-label="任务筛选"><option value="">全部任务</option><option value="attention">待处理</option><option value="retryable">可重试</option><option value="running">运行中与排队</option><option value="ended">已结束</option></select><span class="hint" id="task-totals"></span></div>
+        <div id="task-list" class="task-list"></div><button class="ghost" id="task-more" hidden>更多历史任务</button>
       </section>
     </section>
 
     <!-- ================= 设置 ================= -->
     <section class="panel" id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
+      <div id="save-retries" role="status" hidden></div>
       <section class="card">
         <div class="card-head">
           <div class="head-main"><h2>密码库</h2></div>
@@ -187,55 +223,135 @@
           <input id="vault-label" type="text" placeholder="备注（可选）" title="方便在密码弹窗里认出来" aria-label="备注">
           <button id="btn-vault-add" class="primary" type="button">保存</button>
         </div>
+        <div class="tree-tools"><input type="search" placeholder="搜索密码备注" id="vault-search" aria-label="搜索密码备注"><small id="vault-count"></small>
+        <button class="ghost" id="vault-export">导出</button><button class="ghost" id="vault-import">导入</button><input type="file" accept=".json" id="vault-file" hidden></div>
         <div class="vault-list" id="vault-list"></div>
+      </section>
+
+      <section class="card authorizations">
+        <div class="card-head">
+          <div class="head-main"><h2>授权管理</h2></div>
+          <small id="grant-count">当前账号的目录权限</small>
+        </div>
+        <div class="grant-tools">
+          <input id="grant-path" type="text" aria-label="待授权目录" placeholder="输入目录路径，或留空使用选择器">
+          <button class="primary" id="grant-add" type="button" disabled>添加个人目录</button>
+          <button class="ghost" id="grant-shared" type="button" hidden>添加共享目录</button>
+          <button class="ghost" id="grant-refresh" type="button">刷新</button>
+        </div>
+        <p class="hint">文件可多选，文件夹每次选择一个。单文件授权不列在这里。共享目录由管理员管理，每个账号仍受自身文件权限限制。</p>
+        <p id="grant-status" class="hint" role="status"></p>
+        <ul id="grant-list" aria-label="已授权目录"></ul>
       </section>
 
       <section class="card">
         <div class="card-head">
           <div class="head-main"><h2>自动解压与密码</h2></div>
-          <small>修改后自动保存，新任务立即生效</small>
+          <small id="save-state" role="status">修改后自动保存，新任务立即生效</small>
         </div>
         <div class="settings-list">
-          <label class="check"><input type="checkbox" id="set-auto-password" autocomplete="off"> 自动尝试密码</label>
-          <p class="hint">先试当前密码，再试密码库；都失败再弹窗询问。</p>
-          <p class="hint warn">自动尝试仅用 UTF-8；密码越多越慢。</p>
           <label class="check"><input type="checkbox" id="set-auto-start" autocomplete="off"> 从文件管理器打开后自动开始解压</label>
-          <p class="hint">列出内容后自动开始；仅凭扩展名识别时只预览。</p>
+          <p class="hint">确认格式并列出内容后开始解压。仅凭扩展名尝试打开时只预览。</p>
+          <label class="check"><input type="checkbox" id="set-auto-password" autocomplete="off"> 自动尝试密码</label>
+          <p class="hint">优先使用当前输入和已验证的密码，再按所选顺序尝试密码库。全部失败后提示输入，可手动选择其他编码。</p>
+          <p class="hint warn">密码库条目按 UTF-8 尝试。密码越多，等待时间越长。</p>
+          <div id="auto-password-cache-options" hidden>
+            <label class="inline-field" for="set-password-order">密码库尝试顺序
+              <select id="set-password-order">
+                <option value="saved">保存顺序</option><option value="recent">最近成功优先</option>
+                <option value="frequent">成功次数优先</option><option value="smart">综合次数与时间</option>
+              </select>
+            </label>
+            <p class="hint">选择其他顺序时记录命中次数和时间，密码库的显示顺序不变。</p>
+            <label class="check"><input type="checkbox" id="set-batch-password"> 同批次复用已验证的密码</label>
+            <p class="hint">同一批任务逐包验密，批次结束后清空共享列表。此项独立于下方的单包缓存。</p>
+            <label class="check"><input type="checkbox" id="set-auto-password-cache" autocomplete="off"> 缓存已匹配密码</label>
+            <p class="hint">开启后，匹配或手动验证成功的密码会在内存中按压缩包记住一段时间，再次打开或解压同一文件时优先尝试；关闭本开关或「自动尝试密码」时立即失效。关闭后不再按文件跨任务缓存，批次复用由上方开关控制。</p>
+            <label class="inline-field" for="set-auto-password-cache-ttl">缓存有效期
+              <select id="set-auto-password-cache-ttl">
+                <option value="5">5 分钟</option><option value="15">15 分钟</option><option value="30">30 分钟</option>
+                <option value="60">1 小时</option><option value="360">6 小时</option><option value="1440">24 小时</option>
+              </select>
+            </label>
+          </div>
         </div>
       </section>
 
       <section class="card">
         <div class="card-head">
-          <div class="head-main"><h2>嵌套与清理</h2></div>
+          <div class="head-main"><h2>清理与嵌套</h2></div>
           <small>仅处理外层包里新解出的归档</small>
         </div>
         <div class="settings-list">
-          <label class="check"><input type="checkbox" id="set-recursive" autocomplete="off"> 自动递归解压内层压缩包</label>
-          <p class="hint">继续解压内层 zip/7z/rar/tar 等归档；不拆 docx/xlsx/pptx/apk/jar。</p>
-          <label class="check"><input type="checkbox" id="set-hidden-archives" autocomplete="off" aria-describedby="hidden-archives-hint"> 识别并解压内层隐写包</label>
-          <p class="hint" id="hidden-archives-hint">按内容识别图片、音视频、无后缀等文件里的压缩包；文件多时较慢。</p>
-          <label class="inline-field" for="set-recursive-depth">最大嵌套层数
-            <select id="set-recursive-depth">
-              <option value="1">1 层</option><option value="2">2 层</option><option value="3">3 层</option>
-              <option value="4">4 层</option><option value="5">5 层</option><option value="6">6 层</option>
-              <option value="7">7 层</option><option value="8">8 层</option>
-            </select>
-          </label>
-          <label class="inline-field" for="set-recursive-limit">最多处理的内层压缩包数
-            <input type="number" id="set-recursive-limit" min="1" max="10000" step="1" value="200" required inputmode="numeric" autocomplete="off" aria-describedby="recursive-limit-hint">
-          </label>
-          <p class="hint" id="recursive-limit-hint">各层合计最多 1–10000 个（默认 200），只算压缩包；超出的保留。</p>
-          <label class="check"><input type="checkbox" id="set-cleanup-nested" autocomplete="off"> 成功后清理中间压缩包</label>
-          <p class="hint">该包及其内层全部成功后清理；失败、跳过或超限时保留。</p>
-          <div id="hidden-carrier-options" hidden>
-            <label class="check"><input type="checkbox" id="set-keep-carriers" autocomplete="off" aria-describedby="keep-carriers-hint"> 保留隐写载体</label>
-            <p class="hint" id="keep-carriers-hint">勾选后保留隐写载体（如图片原文件）；普通中间包照常清理。</p>
-          </div>
           <label class="check"><input type="checkbox" id="set-delete-original" autocomplete="off"> 全部成功后删除原始压缩包</label>
-          <p class="hint">外层和内层全部成功、无跳过或失败项时才删除原包；否则保留。</p>
+          <p class="hint">只有外层和全部内层都成功、没有跳过文件、没有待确认/失败项时才删除原始文件；失败、取消或部分成功时始终保留原包。</p>
+          <label class="check"><input type="checkbox" id="set-recursive" autocomplete="off"> 自动递归解压内层压缩包</label>
+          <p class="hint">解出内层 zip/7z/rar/tar 等归档后继续解压；不会拆开 docx/xlsx/pptx/apk/jar 等 ZIP 容器。</p>
+          <div id="recursive-options" hidden>
+            <label class="check"><input type="checkbox" id="set-cleanup-nested" autocomplete="off"> 成功后清理中间压缩包</label>
+            <p class="hint">仅在该包及其所有内层包都解压成功后清理。失败、跳过或超限时保留。</p>
+            <label class="inline-field" for="set-recursive-depth">最大嵌套层数
+              <select id="set-recursive-depth">
+                <option value="1">1 层</option><option value="2">2 层</option><option value="3">3 层</option>
+                <option value="4">4 层</option><option value="5">5 层</option><option value="6">6 层</option>
+                <option value="7">7 层</option><option value="8">8 层</option>
+              </select>
+            </label>
+            <label class="inline-field" for="set-recursive-limit">最多处理的内层压缩包数
+              <input type="number" id="set-recursive-limit" min="1" max="10000" step="1" value="200" required inputmode="numeric" autocomplete="off" aria-describedby="recursive-limit-hint">
+            </label>
+          <p class="hint" id="recursive-limit-hint">各层合计最多 1–10000 个（默认 200），只算压缩包；超出的保留。</p>
+            <label class="inline-field" for="set-nested-budget">累计展开上限（MiB）
+              <input type="number" id="set-nested-budget" value="0" min="0" max="1048576" step="1" required inputmode="numeric" autocomplete="off">
+            </label>
+            <p class="hint">每个任务合计外层和各内层解出的文件大小，0 表示不额外限制。超限时保留未完成的包。</p>
+            <label class="check"><input type="checkbox" id="set-protect-resources"> 跳过程序资源目录</label>
+            <p class="hint">发现普通 EXE、DLL、动态库或 macOS 应用标记时，保留该目录及子目录中的压缩包。</p>
+            <label class="check"><input type="checkbox" id="set-pair-volumes"> 配对批量解压得到的分卷</label>
+            <p class="hint">收集本批外包解出的 .001、.002 或 .part1.rar 等分卷，另建任务解到首卷旁。需额外暂存空间，保留来源包和分卷。</p>
+            <label class="check"><input type="checkbox" id="set-hidden-archives" autocomplete="off" aria-describedby="hidden-archives-hint"> 识别并解压内层隐写包</label>
+          <p class="hint" id="hidden-archives-hint">按内容识别图片、音视频、无后缀等文件里的压缩包；文件多时较慢。</p>
+            <div id="hidden-carrier-options" hidden>
+              <label class="check"><input type="checkbox" id="set-keep-carriers" autocomplete="off" aria-describedby="keep-carriers-hint"> 保留隐写载体</label>
+            <p class="hint" id="keep-carriers-hint">勾选后保留隐写载体（如图片原文件）；普通中间包照常清理。</p>
+            </div>
+          </div>
         </div>
       </section>
 
+      <section class="card defaults">
+        <div class="card-head">
+          <div class="head-main"><h2>默认压缩与解压行为</h2></div>
+          <small id="defaults-state" role="status">修改后自动保存，下次打开生效</small>
+        </div>
+        <div class="grid">
+          <label>压缩格式<select id="pref-defaultFormat"></select></label>
+          <label>压缩级别<select id="pref-defaultLevel"></select></label>
+          <label>解压同名处理<select id="pref-defaultPolicy"></select></label>
+          <label>默认线程数<select id="pref-defaultThreads"></select></label>
+        </div>
+      </section>
+
+      <section class="card appearance">
+        <div class="card-head">
+          <div class="head-main"><h2>外观</h2></div>
+          <small id="appearance-state" role="status">立即生效，按账号自动保存</small>
+        </div>
+        <div class="grid">
+          <label>导航栏风格
+            <select id="pref-navStyle" disabled>
+              <option value="flat">扁平化</option>
+              <option value="glass">液体玻璃</option>
+            </select>
+          </label>
+          <label>整体界面风格
+            <select id="pref-uiStyle" disabled>
+              <option value="flat">扁平化</option>
+              <option value="glass">液体玻璃</option>
+            </select>
+          </label>
+        </div>
+      </section>
     </section>
 
   </main>
@@ -310,8 +426,10 @@
   <div class="modal-box browse-box" role="dialog" aria-modal="true" aria-labelledby="browse-title">
     <h3 id="browse-title">选择路径</h3>
     <div class="browse-crumb" id="browse-crumb"></div>
+    <div id="browse-picked" aria-label="已选路径" hidden></div>
     <div class="browse-quick" id="browse-quick" hidden><span class="browse-quick-label">常用位置</span><div class="browse-quick-list" id="browse-quick-list"></div></div>
     <p class="hint browse-hint" id="browse-hint" hidden>点文件打勾，点文件夹进入；文件夹左侧的方框可整包勾选，也可进入后点「选择当前文件夹」。</p>
+    <input id="browse-search" type="search" placeholder="搜索当前目录" aria-label="搜索当前目录">
     <div class="browse-list" id="browse-list"></div>
     <div class="browse-current-folder" id="browse-current-folder" hidden>
       <button id="btn-browse-current-folder" class="ghost" type="button">选择当前文件夹</button>

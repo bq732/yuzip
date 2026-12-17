@@ -38,7 +38,7 @@ jobs:
       - name: 前端语法和自动解压测试（Node）
         run: |
           node --check src/app.js
-          node --test tools/test_auto_start.cjs
+          node --test tools/test_auto_start.cjs tools/test_tree_virtual.cjs
 
       # 校验合并契约：分片齐全、exec 符号完整、app.js 逐字节一致、build.sh 带 yuzip_server/。
       - name: 拆包完整性校验
@@ -116,7 +116,7 @@ jobs:
       - name: 解压性能基准（对比基线）
         run: |
           python3 tools/bench-extract.py --baseline tools/bench-baseline.json \
-            --size-mb 64 --max-regress 9
+            --size-mb 64 --runs 3 --max-regress 9
 
       - name: 定向测试
         env:
@@ -129,3 +129,32 @@ jobs:
           python3 tools/test_split_bigfile.py
           python3 tools/tests-uninstall.py
           python3 tools/test_trim_python.py
+
+      - name: x86 FPK 构建与包内服务启动验证
+        env:
+          YUZIP_ARCHS: x86
+          YUZIP_NOSIGN: '1'
+        run: |
+          set -euo pipefail
+          export FNPACK="$RUNNER_TEMP/fnpack"
+          curl -fsSL --retry 3 -o "$FNPACK" https://static2.fnnas.com/fnpack/fnpack-1.3.3-linux-amd64
+          echo "1464d6aa9b995ebecb263c5ec60f0f4a7cbf45e0ce887836755fd65abd647d1e  $FNPACK" | sha256sum -c -
+          chmod +x "$FNPACK"
+          bash build.sh
+          python3 tools/smoke_fpk.py dist/*-x86.fpk
+
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: 验证主题、文件选择、移动端操作与大目录反选
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/yuzip-ui" --no-save --ignore-scripts playwright@1.62.1
+          export NODE_PATH="$RUNNER_TEMP/yuzip-ui/node_modules"
+          "$NODE_PATH/.bin/playwright" install --with-deps chromium webkit
+          node tools/test_browser.cjs
+          YUZIP_WEBKIT=1 node tools/test_browser.cjs

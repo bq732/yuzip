@@ -12,7 +12,7 @@ from . import config as _yz_config
 
 def valid_uid(uid):
     """网关 uid 必须是纯数字（避免 isdigit 接受 unicode 数字）。"""
-    return bool(re.fullmatch(r"[0-9]+", str(uid or "")))
+    return bool(re.fullmatch(r"[0-9]+", str(uid if uid is not None else "")))
 JOBS = {}
 JOBS_LOCK = threading.Lock()
 # 同步重接口（列目录/预检/探测）共用的 7z 并发槽位；多包预检内部也逐包占用同一上限。
@@ -26,6 +26,16 @@ def _job_update(job, **fields):
     if job is None:
         return
     with JOBS_LOCK:
+        if ("stage" in fields and fields["stage"] != job.get("stage")) or fields.get("done"):
+            now = time.monotonic()
+            prev = job.get("_phase")
+            if prev:
+                timings = job.setdefault("_timings", {})
+                timings[prev] = round(timings.get(prev, 0) + now - job["_phase_at"], 3)
+            text = fields.get("stage", "")
+            job["_phase"] = next((k for k in ("等待", "密码", "检查", "合并", "提交", "暂存", "压缩", "解压")
+                                  if k in text), "其他")
+            job["_phase_at"] = now
         job.update(fields)
 
 
@@ -261,8 +271,8 @@ def parse_threads(value):
 def job_slot_kind(fn, params):
     """按格式/线程数判断槽位类别（heavy/light）；不嗅探文件。"""
     name = getattr(fn, "__name__", "")
-    if name == "do_extract":
-        # 仅显式 1 线程才可多开；自动/多线程随包限并发，防超订阅。
+    if name in ("do_extract", "do_volume_set"):
+        # -mmt 来自用户线程选择：显式 1 线程才可多开，自动/多线程会吃满核，必须随解压包一起限并发，否则多个 light 解压各占全核导致超订阅。
         return "light" if parse_threads(params.get("threads")) == 1 else "heavy"
     if name != "do_archive":
         return "light"

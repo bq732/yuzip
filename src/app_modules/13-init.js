@@ -1,7 +1,7 @@
 // —— 职责：事件绑定与初始化 ——
 $('open-path').addEventListener('input', invalidateListing);
 $('open-path').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); onExtractPrimary(); }
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); onExtractPrimary(); }
 });
 
 for (const id of ['alert-modal', 'browse-modal', 'vault-edit-modal', 'size-confirm-modal']) {
@@ -23,6 +23,10 @@ try {
 // 初始化须串行：先建下拉，否则 doList 设的代码页被冲掉
 loadConfig().then(() => {
   renderSettingsForm();
+  resetOnceOptions();
+  loadDefaults();
+  restoreFolds();
+  loadRecoveries(true);
   initFromUrl();
   resumeBackgroundJobs();
 });

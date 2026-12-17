@@ -4,8 +4,6 @@ function rememberJob(id) {
   if (seenJobs.size > SEEN_JOBS_MAX) seenJobs.delete(seenJobs.values().next().value);
 }
 const seenJobs = new Set();
-// 任务行长期复用：只增删变化项，避免每次轮询重建 Map。
-const taskRows = new Map();
 // 内层包密码提示去重：同一 promptId 只弹一次；用户取消=跳过该内层包
 const promptedJobPrompts = new Set();
 function handleActiveJobPrompt(j) {
@@ -18,18 +16,17 @@ function handleActiveJobPrompt(j) {
       id: j.id, promptId: prompt.id, password: pwd, passwordEncoding: encoding || ''
     }).catch(e => {
       promptedJobPrompts.delete(prompt.id);
-      toast('提交内层包密码失败: ' + e.message);
+      toast('提交压缩包密码失败: ' + e.message);
     });
   }, 'extract', () => {
     api('/api/job-password', 'POST', { id: j.id, promptId: prompt.id, action: 'skip' })
       .catch(e => {
         promptedJobPrompts.delete(prompt.id);
-        toast('跳过内层包失败: ' + e.message);
+        toast('跳过压缩包失败: ' + e.message);
       });
   });
 }
 let jobsInFlight = false;     // 上一个任务请求未回来时跳过本次轮询
-let jobsRequestFailed = false; // 上一次任务列表请求失败
 let monitorTimer = null;      // 面板打开时轮询任务列表（setTimeout 链，空闲退避）
 let monitorRunning = false;
 let monitorKick = false;
@@ -43,7 +40,7 @@ function describe(j) {
   // 进行中任务无 result，不能落到“完成”兜底，否则被误读为已结束
   
   if (!j.done) return j.stage || '';
-  const r = j.summary || j.result || {};
+  const r = j.result || {};
   if (j.cancelled) return '已停止';
   if (j.confirmResolved === 'continued') return '已确认继续解压，任务已重新提交';
   if (j.confirmResolved === 'cancelled') return '已取消解压';
@@ -62,14 +59,18 @@ function describe(j) {
     const main = parts.join('，');
     return r.note ? `${main}；${r.note}` : main;
   }
-  return '完成';
+  return r.note || '完成';
 }
 
 function jobStatus(j) {
+  if (j.state === 'interrupted') return { text: '已中断', cls: 'failed' };
+  if (j.state === 'committing') return { text: '提交中', cls: 'running' };
   if (j.queued && !j.done) return { text: '排队中', cls: 'queued' };
+  if (!j.done && j.passwordPrompt) return { text: '等待密码', cls: 'queued' };
   if (!j.done) return { text: '进行中', cls: 'running' };
   if (j.confirmResolved === 'continued') return { text: '已继续', cls: 'done' };
   if (j.confirmResolved === 'cancelled' || j.cancelled || (j.error && j.error.indexOf('已取消') >= 0)) return { text: '已停止', cls: 'cancelled' };
+  if (j.ok && (j.state === 'partial' || j.result?.originalDeleteError || j.result?.nestedPartial || j.result?.partial || j.result?.skipped)) return { text: '部分完成', cls: 'partial' };
   if (j.ok) return { text: '完成', cls: 'done' };
   if (j.needConfirm) return { text: '待确认', cls: 'queued' };
   if (j.needPassword) return { text: '需要密码', cls: 'failed' };
@@ -84,13 +85,76 @@ function fmtElapsed(sec) {
 }
 
 function taskMetaText(j) {
+  if (j.state === 'waiting' && j.expiresAt) {
+    return '请在 ' + new Date(j.expiresAt * 1000).toLocaleTimeString() + ' 前处理';
+  }
   const pct = Math.round(j.progress || 0);
   let s = '';
-  if (!j.done && j.stage) s += j.stage + ' · ';
+  if (j.result?.nestedPartial) return '已解开 ' + (j.result.nestedCount || 0) + ' / ' + (j.result.nestedTotal || '—') + ' 个内层包';
+  if (j.queued) return '等待执行名额';
   s += pct + '%';
   if (j.started) s += ' · 用时 ' + fmtElapsed(j.elapsed);
-  if (!j.done && !j.queued) s += ' · 正在处理，可随时停止';
+  if (j.batchId) s += ' · 批次 ' + j.batchId.slice(-5);
   return s;
+}
+
+function renderNestedDetails(row, j) {
+  const result = j.result;
+  if (!result?.nestedTotal || row.querySelector('.nested-details')) return;
+  if (!result.nestedDetails) {
+    if (row.querySelector('.load-details')) return;
+    const btn = document.createElement('button');
+    btn.className = 'ghost load-details';
+    btn.textContent = '内层明细 · 解开 ' + (result.nestedCount || 0) + ' / ' + result.nestedTotal + ' · 保留 ' + result.nestedKept;
+    btn.onclick = async () => {
+      try {
+        const r = await api('/api/job?id=' + encodeURIComponent(j.id));
+        btn.remove();
+        renderNestedDetails(row, r.job);
+        const details = row.querySelector('.nested-details');
+        if (details) details.open = true;
+      } catch (e) { toast(e.message); }
+    };
+    row.querySelector('.task-detail').after(btn);
+    return;
+  }
+  const details = document.createElement('details');
+  details.className = 'nested-details';
+  const summary = document.createElement('summary');
+  const total = result.nestedTotal;
+  const shown = result.nestedDetails.length;
+  const counts = '解开 ' + (result.nestedCount || 0) + '，保留 ' + (result.nestedKept || 0);
+  summary.textContent = '内层解压明细（' + counts + (shown < total ? '，显示 ' + shown + ' / ' + total : '') + '）';
+  details.appendChild(summary);
+  for (const item of result.nestedDetails) {
+    const line = document.createElement('div');
+    line.className = 'nested-row';
+    const text = document.createElement('span');
+    text.textContent = '第 ' + item.depth + ' 层 · ' + item.path + ' · ' + item.reason;
+    if (item.state !== 'done') text.className = 'nested-warning';
+    line.appendChild(text);
+    if (item.token) {
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'ghost';
+      retry.textContent = '单独重试';
+      retry.title = '新建任务，自动重命名并保留此压缩包';
+      retry.onclick = async () => {
+        retry.disabled = true;
+        try {
+          await api('/api/retry-nested', 'POST', { id: j.id, token: item.token });
+          retry.textContent = '已提交';
+          startMonitor();
+        } catch (e) {
+          retry.disabled = false;
+          toast('无法重试 ' + e.message);
+        }
+      };
+      line.appendChild(retry);
+    }
+    details.appendChild(line);
+  }
+  row.querySelector('.task-detail').after(details);
 }
 
 // 任务行操作按钮（重新输入密码 / 查看并确认 / 停止任务）：全量创建与增量更新共用同一份定义。
@@ -158,28 +222,28 @@ function taskRow(j, expanded) {
   const logToggle = document.createElement('button');
   logToggle.className = 'ghost'; logToggle.type = 'button';
   logToggle.textContent = row.classList.contains('expanded') ? '收起输出' : '查看输出';
-  logToggle.onclick = () => {
+  logToggle.onclick = async () => {
     const expanded = row.classList.toggle('expanded');
     logToggle.textContent = expanded ? '收起输出' : '查看输出';
-    if (expanded) {
-      const pre = row.querySelector('.task-console');
-      if (pre) pre.scrollTop = pre.scrollHeight;
-      loadTaskLog(row, j);
-    }
+    if (expanded) await loadTaskLog(row, j.id);
+    if (expanded) { const pre = row.querySelector('.task-console'); if (pre) pre.scrollTop = pre.scrollHeight; }
   };
   actions.appendChild(logToggle);
+  if (j.result?.dest || j.result?.output && j.kind === 'archive') {
+    const path = document.createElement('button');
+    path.className = 'ghost'; path.textContent = '复制路径';
+    path.onclick = () => copyText(j.result.dest || j.result.output).then(() => toast('已复制输出路径'), () => toast('复制失败'));
+    actions.appendChild(path);
+  }
   // 轮询只回末尾日志，复制时才取完整
   const copy = document.createElement('button');
-  copy.className = 'ghost'; copy.type = 'button';
+  copy.className = 'ghost copy-output'; copy.type = 'button';
   copy.textContent = '复制输出';
   copy.onclick = async () => {
     let text = '';
     try {
       const r = await api('/api/job/log?id=' + encodeURIComponent(j.id));
-      if (r && Array.isArray(r.log) && r.log.length) {
-        text = formatLogSizes(r.log.join('\n'));
-        row._logText = text;
-      }
+      if (r && Array.isArray(r.log) && r.log.length) text = formatLogSizes(r.log.join('\n'));
     } catch (e) {  }
     if (!text) {
       const pre = row.querySelector('.task-console');
@@ -192,6 +256,15 @@ function taskRow(j, expanded) {
   actions.appendChild(copy);
   if (j.done && j.needPassword && !j.ok) actions.appendChild(makeTaskAction('retry', j));
   if (j.done && j.needConfirm && !j.ok) actions.appendChild(makeTaskAction('confirm', j));
+  if (j.queued && !j.done) {
+    const first = document.createElement('button');
+    first.className = 'ghost task-first'; first.textContent = '优先执行';
+    first.onclick = async () => {
+      try { const r = await api('/api/prioritize','POST',{id:j.id}); toast(r.moved ? '已移至队首' : '任务已启动'); }
+      catch(e) { toast(e.message); }
+    };
+    actions.appendChild(first);
+  }
   if (!j.done) actions.appendChild(makeTaskAction('stop', j));
 
   const console_ = document.createElement('pre');
@@ -199,77 +272,34 @@ function taskRow(j, expanded) {
   console_.textContent = jobLogText(j);
 
   row.append(head, bar, meta, detail, actions, console_);
+  renderNestedDetails(row, j);
   return row;
 }
 
-// 列表接口不再携带日志；展开时按需取全文，并限制轮询频率。
-async function loadTaskLog(row, j) {
-  if (!j || !j.id || j.id === '-') return;
-  row._logAt = Date.now();
-  try {
-    const r = await api('/api/job/log?id=' + encodeURIComponent(j.id));
-    if (!row.isConnected) return;
-    const text = (r && Array.isArray(r.log) && r.log.length)
-      ? formatLogSizes(r.log.join('\n'))
-      : (j.error || '暂无输出');
-    row._logText = text;
-    const pre = row.querySelector('.task-console');
-    if (pre && row.classList.contains('expanded')) {
-      const follow = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
-      if (pre.textContent !== text) {
-        pre.textContent = text;
-        if (follow) pre.scrollTop = pre.scrollHeight;
-      }
-    }
-  } catch (e) {}
-}
-
 // 只更新变化部分，保留展开态/滚动位/焦点
-function rowEls(row) {
-  // 行内结构静态，缓存查询结果，避免每轮每行 6 次 querySelector。
-  if (!row._els) {
-    row._els = {
-      status: row.querySelector('.task-status'), fill: row.querySelector('.task-fill'),
-      meta: row.querySelector('.task-meta'), detail: row.querySelector('.task-detail'),
-      actions: row.querySelector('.task-actions'), pre: row.querySelector('.task-console'),
-    };
-  }
-  return row._els;
-}
-
-function cachedJobLogText(row, j) {
-  const log = j.log || [];
-  const sig = log.length + '|' + (log.length ? log[log.length - 1] : '') + '|' + (j.error || '');
-  if (row._rawLogSig !== sig) {
-    row._rawLogSig = sig;
-    row._rawLogText = jobLogText(j);
-  }
-  return row._rawLogText;
-}
-
 function updateTaskRow(row, j) {
   const st = jobStatus(j);
-  const nextCls = 'task-row ' + st.cls + (row.classList.contains('expanded') ? ' expanded' : '');
-  if (row.className !== nextCls) row.className = nextCls;
-  const els = rowEls(row);
-  const status = els.status;
+  row.className = 'task-row ' + st.cls + (row.classList.contains('expanded') ? ' expanded' : '');
+  const status = row.querySelector('.task-status');
   if (status && (status.className !== 'task-status ' + st.cls || status.textContent !== st.text)) {
     status.className = 'task-status ' + st.cls; status.textContent = st.text;
   }
-  const fill = els.fill;
+  const fill = row.querySelector('.task-fill');
   if (fill) {
     fill.className = 'task-fill' + (j.cancelled ? ' cancelled' : '');
     fill.style.width = (j.progress || 0) + '%';
   }
-  const meta = els.meta;
+  const meta = row.querySelector('.task-meta');
   if (meta) {
     const t = taskMetaText(j);
     if (meta.textContent !== t) meta.textContent = t;
   }
-  const detail = els.detail;
+  const detail = row.querySelector('.task-detail');
   if (detail) { const t = describe(j); if (detail.textContent !== t) detail.textContent = t; }
-  const actions = els.actions;
+  renderNestedDetails(row, j);
+  const actions = row.querySelector('.task-actions');
   if (actions) {
+    if (!j.queued) actions.querySelector('.task-first')?.remove();
     // 增量同步：按需增删按钮，插在「停止任务」之前
     for (const [kind, want] of [
       ['retry', !!(j.done && j.needPassword && !j.ok)],
@@ -287,18 +317,105 @@ function updateTaskRow(row, j) {
       }
     }
   }
-  const pre = els.pre;
-  if (pre) {
-    const expanded = row.classList.contains('expanded');
-    const text = (expanded && row._logText != null) ? row._logText : cachedJobLogText(row, j);
-    if (pre.textContent !== text) {
-      const follow = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
-      pre.textContent = text;
-      if (follow) pre.scrollTop = pre.scrollHeight;
-    }
-    if (expanded && (!row._logAt || Date.now() - row._logAt > 1500)) loadTaskLog(row, j);
-  }
+  if (!j.done && row.classList.contains('expanded')) loadTaskLog(row, j.id);
 }
+
+async function loadTaskLog(row, id) {
+  if (row.dataset.loading) return;
+  row.dataset.loading = '1';
+  try {
+    const r = await api('/api/job/log?id=' + encodeURIComponent(id));
+    const pre = row.querySelector('.task-console');
+    const follow = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
+    pre.textContent = jobLogText(r);
+    if (follow) pre.scrollTop = pre.scrollHeight;
+  } catch (e) { toast(e.message); }
+  finally { delete row.dataset.loading; }
+}
+
+const historyRows = new Map();
+let historyLimit = 40;
+let batchTotals = {};
+const collapsedBatches = new Set();
+function category(j) {
+  if (j.passwordPrompt || j.needPassword || j.needConfirm || j.state === 'partial' || j.result?.originalDeleteError || j.result?.nestedPartial ||
+      j.result?.partial || j.result?.skipped || (j.done && !j.ok && !j.cancelled && !j.confirmResolved)) return 'attention';
+  return j.done ? 'ended' : 'running';
+}
+function drawTaskList(list, jobs) {
+  const filter = $('task-filter').value;
+  const order = ['attention','running','ended'];
+  const totals = order.map(k => jobs.filter(j => category(j) === k).length);
+  $('task-totals').textContent = '待处理 ' + totals[0] + ' · 执行中与排队 ' + totals[1] + ' · 已结束 ' + totals[2];
+  const sorted = [...jobs].sort((a,b) => order.indexOf(category(a)) - order.indexOf(category(b)) || b.started - a.started);
+  const elements = new Map([...list.children].map(r => [r.dataset.id,r]));
+  const groups = new Map();
+  for (const j of sorted) {
+    if (filter === 'retryable' ? !j.retryable : filter && category(j) !== filter) continue;
+    const id = j.batchId || j.id;
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(j);
+  }
+  let anchor = list.firstChild;
+  function place(row,id) {
+    elements.delete(id);
+    row.dataset.id = id;
+    if (anchor !== row) list.insertBefore(row,anchor);
+    anchor = row.nextSibling;
+  }
+  for (const [id, rows] of groups) {
+    const total = batchTotals[id];
+    if (rows.length > 1 || total?.total > 1) {
+      const key = 'batch-' + id;
+      const btn = elements.get(key) || document.createElement('button');
+      btn.className = 'ghost batch-group';
+      btn.textContent = (collapsedBatches.has(id) ? '▸ ' : '▾ ') + '批次 ' + id.slice(-5) +
+        ' · 已结束 ' + (total?.done ?? rows.filter(j => j.done).length) + ' / ' + (total?.total ?? rows.length) + ' · 待处理 ' + rows.filter(j => category(j) === 'attention').length;
+      btn.onclick = () => {
+        if (collapsedBatches.has(id)) collapsedBatches.delete(id); else collapsedBatches.add(id);
+        drawTaskList(list,jobs);
+      };
+      place(btn,key);
+      const pending = rows.filter(j => !j.done);
+      if (pending.length) {
+        const stopKey = 'stop-' + id;
+        const stop = elements.get(stopKey) || document.createElement('button');
+        stop.className = 'ghost danger batch-stop';
+        stop.textContent = '停止本组 ' + pending.length + ' 项';
+        stop.onclick = async () => {
+          if (!confirm('停止当前组的 ' + pending.length + ' 个未结束任务？')) return;
+          stop.disabled = true;
+          let failed = 0;
+          for (const j of pending) {
+            try { await api('/api/cancel','POST',{id:j.id}); }
+            catch { failed++; }
+          }
+          stop.disabled = false;
+          if (failed) toast(failed + ' 个任务停止失败，请检查任务状态');
+          refreshTasks();
+        };
+        place(stop,stopKey);
+      }
+      if (collapsedBatches.has(id)) continue;
+    }
+    for (const j of rows) {
+      let row = elements.get(j.id);
+      if (!row) row = taskRow(j,false);
+      else if (row.dataset.done !== String(j.done)) {
+        const fresh = taskRow(j,row.classList.contains('expanded'));
+        row.replaceWith(fresh);
+        if (anchor === row) anchor = fresh;
+        row = fresh;
+        if (row.classList.contains('expanded')) loadTaskLog(row,j.id);
+      } else if (!j.clearable) updateTaskRow(row,j);
+      row.dataset.done = String(j.done);
+      place(row,j.id);
+    }
+  }
+  for (const row of elements.values()) row.remove();
+}
+$('task-filter').onchange = () => refreshTasks();
+$('task-more').onclick = () => { historyLimit += 40; refreshTasks(); };
 
 // 并发调用时返回 null（上一请求未回则跳过，避免乱序与重复处理），调用方需处理 null。
 async function refreshTasks() {
@@ -307,10 +424,15 @@ async function refreshTasks() {
   try {
     // 请求发出后才提交的新任务可能不在本次响应中，必须保留其密码重试参数。
     const tracked = [...jobParams.keys()];
-    const r = await api('/api/jobs', 'GET', null, 20000);
+    const since = [...historyRows.keys()].join(',');
+    const r = await api('/api/jobs?compact=1&limit=' + historyLimit + '&since=' + since, 'GET', null, 20000);
+    batchTotals = r.batches || {};
     setStatus(true, '', 'jobs');
-    const jobs = r.jobs || [];
-    jobsRequestFailed = false;
+    const changed = new Map((r.jobs || []).map(j => [j.id,j]));
+    const jobs = r.ids ? r.ids.map(id => changed.get(id) || historyRows.get(id)).filter(Boolean) : [...changed.values()];
+    historyRows.clear();
+    for (const j of jobs) if (j.clearable) historyRows.set(j.id,j);
+    $('task-more').hidden = !r.more;
     const active = jobs.filter(j => !j.done).length;
     const badge = $('task-badge');
     badge.hidden = active === 0;
@@ -320,8 +442,8 @@ async function refreshTasks() {
     if (qi) {
       
       const parts = [];
-      if (r.max) parts.push('任务 ' + r.max);
-      if (r.lightMax) parts.push('单任务线程 ' + r.lightMax);
+      if (r.max) parts.push('重任务上限 ' + r.max + ' · 当前生效 ' + (r.effectiveMax ?? r.max));
+      if (r.lightMax) parts.push('轻任务并发 ' + r.lightMax);
       qi.textContent = parts.length
         ? `· ${parts.join('/')}${r.queued ? ' · 排队 ' + r.queued : ''}`
         : '';
@@ -330,9 +452,14 @@ async function refreshTasks() {
     const ph = $('parallel-hint');
     if (ph) {
       const activeCount = (r.running || 0) + (r.lightRunning || 0);
-      ph.textContent = '超限排队，自动并行' + (activeCount ? ' · 当前运行 ' + activeCount : '');
+      const waiting = jobs.filter(j => j.passwordPrompt || j.needPassword || j.needConfirm).length;
+      ph.textContent = '全局运行 ' + activeCount + ' · 列表与预检 ' + (r.syncRunning || 0) + ' · 本账号等待输入 ' + waiting;
     }
     const pl = $('parallel-limit');
+    if (pl) {
+      pl.disabled = cfg?.canSetParallel === false;
+      pl.title = pl.disabled ? '只有获授权的管理员可以修改全局并发' : '';
+    }
     if (pl && r.max && Number(pl.value) !== r.max) {
       // 仅下拉存在该选项时赋值，否则空串被后端当成 0
       if ([...pl.options].some(o => Number(o.value) === r.max)) pl.value = String(r.max);
@@ -342,21 +469,7 @@ async function refreshTasks() {
     const liveIds = new Set(jobs.map(j => j.id));
     for (const key of tracked) if (!liveIds.has(key)) jobParams.delete(key);
 
-    // 按 id 复用行，避免每秒重建导致点击落空/掉帧
-    const keep = new Set();
-    for (const j of jobs) {
-      keep.add(j.id);
-      const row = taskRows.get(j.id);
-      if (row) updateTaskRow(row, j);
-      else {
-        const created = taskRow(j, false);
-        taskRows.set(j.id, created);
-        list.appendChild(created);
-      }
-    }
-    for (const [id, row] of taskRows) {
-      if (!keep.has(id)) { row.remove(); taskRows.delete(id); }
-    }
+    drawTaskList(list, jobs);
 
     for (const j of jobs) {
       if (!j.done) handleActiveJobPrompt(j);
@@ -365,25 +478,8 @@ async function refreshTasks() {
         
         if (firstTaskSync && !jobParams.has(j.id)) { rememberJob(j.id); continue; }
         if (j.needPassword && !j.ok && jobParams.has(j.id)) {
-          const params = jobParams.get(j.id);
-          const payload = params.payload;
-          // 进入即登记，避免弹框打开时每秒轮询重复排队
           rememberJob(j.id);
-          // 仅当缓存密码属于本任务包才清，否则会清空用户另一个包的密码
-          
-          const bindTarget = retryTarget(params);
-          const bindPath = (bindTarget.payload && bindTarget.payload.path) || '';
-          if (!sessionPasswordPath || sessionPasswordPath === bindPath) clearSessionPassword();
-          askPassword(j.error, (pwd, encoding) => {
-            // 重试只重提失败的那一个包，不重提整批 paths
-            const { endpoint, payload: retryPayload, title } = bindTarget;
-            const taskPath = (retryPayload && retryPayload.path) || currentExtractPath();
-            
-            if (!sessionPasswordPath || sessionPasswordPath === taskPath) setSessionPassword(pwd, encoding, taskPath);
-            if (endpoint && retryPayload) {
-              startJob(endpoint, withPassword(retryPayload, pwd, encoding), title);
-            }
-          }, passwordModeForEndpoint(params.endpoint));
+          retryPasswordJob(j.id, j.kind);
         } else if (j.needConfirm && !j.ok) {
           rememberJob(j.id);
           showConfirm(j.error,
@@ -393,14 +489,13 @@ async function refreshTasks() {
           rememberJob(j.id);
         } else {
           rememberJob(j.id);
-          toast(j.ok ? '任务完成: ' + (j.title || j.kind) : (j.cancelled ? '任务已停止' : '任务失败: ' + (j.error || '')));
+          toast(j.ok ? '任务' + jobStatus(j).text + ' · ' + (j.title || j.kind) : (j.cancelled ? '任务已停止' : '任务失败: ' + (j.error || '')));
         }
       }
     }
     firstTaskSync = false;   
     return jobs;
   } catch (e) {
-    jobsRequestFailed = true;
     setStatus(false, '任务监测连接失败: ' + e.message, 'jobs');
     return null;   
   } finally {
@@ -441,7 +536,7 @@ function retryPasswordJob(id, kind) {
       if (!sessionPasswordPath || !taskPath || sessionPasswordPath === taskPath) {
         setSessionPassword(pwd, encoding, taskPath);
       }
-      rememberJob(r.id);
+      jobParams.set(r.id, {endpoint: '/api/' + kind, payload: {path: taskPath}});
       startMonitor();
     } catch (e) { toast('重试失败: ' + e.message); }
   }, mode, null);
@@ -488,7 +583,7 @@ async function monitorTick() {
   let idle = false;
   try {
     const jobs = await refreshTasks();
-    idle = jobs === null ? jobsRequestFailed : !anyActiveJobs(jobs);
+    idle = !anyActiveJobs(jobs);
     // 请求在飞期间启动过新任务：即使旧响应显示空闲，也不能停轮询。
     if (idle && activeTab !== 'tasks' && !monitorKick) { stopMonitor(); return; }
     monitorKick = false;
@@ -512,17 +607,11 @@ function startMonitor(skipRefresh) {
   if (!skipRefresh) refreshTasks();
   scheduleMonitor(monitorDelay);
 }
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden || !monitorRunning) return;
-  monitorDelay = POLL_ACTIVE_MS;
-  refreshTasks();
-  scheduleMonitor(POLL_ACTIVE_MS);
-});
 
 async function startJob(endpoint, payload, title) {
   try {
     const r = await api(endpoint, 'POST', Object.assign({}, payload, { title }));
-    if (r.id) jobParams.set(r.id, { endpoint, payload, title });
+    if (r.id) jobParams.set(r.id, { endpoint, payload: {path: payload.path}, title });
     startMonitor();  // 内部会首次 refreshTasks，勿再重复轮询
     return r.id || null;
   } catch (e) {
@@ -543,20 +632,6 @@ async function startJob(endpoint, payload, title) {
 
 
 // webview 恢复勾选不触发 change，故主动复位：覆盖默认关，自动重命名默认开。
-// 两组（解压/压缩）覆盖与自动重命名互斥，同一套逻辑。
-for (const [overwriteId, renameId] of [
-  ['overwrite', 'auto-rename'], ['ar-overwrite', 'ar-auto-rename']
-]) {
-  $(overwriteId).checked = false;
-  $(renameId).checked = true;
-  $(overwriteId).addEventListener('change', (e) => {
-    if (e.target.checked) $(renameId).checked = false;
-  });
-  $(renameId).addEventListener('change', (e) => {
-    if (e.target.checked) $(overwriteId).checked = false;
-  });
-}
-
 $('btn-list').onclick = () => onExtractPrimary();
 $('codepage').onchange = () => {
   const paths = extractSelection();
@@ -564,3 +639,33 @@ $('codepage').onchange = () => {
   if (paths.length >= 2) { invalidateListing(); return; }
   if (paths.length === 1) doList();
 };
+
+
+let recoveryRequest;
+async function loadRecoveries(notify = false) {
+  const request = recoveryRequest = {};
+  try {
+    const {items = []} = await api('/api/recoveries');
+    if (request !== recoveryRequest) return;
+    $('recoveries').hidden = !items.length;
+    const list = $('restore-list');
+    list.replaceChildren();
+    for (const item of items) {
+      const btn = document.createElement('button');
+      btn.className = 'ghost';
+      btn.textContent = '核对 ' + item.count + ' 个旧文件 · ' + item.folder;
+      btn.onclick = () => showConfirm('原位置已有文件时将另存为“.恢复”副本。\n' +
+        (item.count > item.paths.length ? '仅列前 20 项，将恢复全部 ' + item.count + ' 项。\n' : '') +
+        item.paths.join('\n'), async () => {
+          btn.disabled = true;
+          try {
+            const r = await api('/api/recover','POST',{id:item.id},120000);
+            showAlert('已恢复 ' + r.paths.length + ' 个旧文件',r.paths.slice(0,100).join('\n'));
+          } catch (e) { showAlert('恢复未完成', e.message); }
+          finally { loadRecoveries(); }
+        },null,'核对恢复清单','恢复旧文件');
+      list.appendChild(btn);
+    }
+    if (items.length && notify) toast('发现待恢复的旧文件，请在任务页核对');
+  } catch (e) { if (!notify) toast('无法检查待恢复文件 ' + e.message); }
+}

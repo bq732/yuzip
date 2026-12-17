@@ -34,15 +34,35 @@ function renderChips(containerId, list, withStats, onRemove) {
   const c = $(containerId);
   if (!c) return;
   c.innerHTML = '';
+  const short = list.map(p => p.split('/').pop());
+  const duplicate = new Set(), seen = new Set();
+  for (const name of short) {
+    if (seen.has(name)) duplicate.add(name);
+    seen.add(name);
+  }
   list.forEach((s, i) => {
     const chip = document.createElement('span'); chip.className = 'chip';
     chip.dataset.path = s;   
     const name = document.createElement('span'); name.className = 'chip-name';
-    name.textContent = s.split('/').pop() || s;
+    name.title = s;
+    name.tabIndex = 0;
+    name.setAttribute('role','button');
+    name.onclick = () => showAlert('完整路径',s);
+    name.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); name.click(); } };
+    name.textContent = short[i] || s;
+    if (duplicate.has(short[i])) {
+      const parts = s.split('/');
+      for (let count = 2; count <= parts.length; count++) {
+        const suffix = parts.slice(-count).join('/');
+        name.textContent = suffix;
+        if (!list.some(p => p !== s && p.endsWith('/' + suffix))) break;
+      }
+    }
     chip.appendChild(name);
     if (withStats) {
       const st = sourceStats[s];
       const meta = document.createElement('span'); meta.className = 'chip-meta muted';
+      if (!st) meta.textContent = '大小未知';
       if (st && !st.error) {
         meta.textContent = humanSize(st.size) + (st.dir ? ' · ' + st.files + ' 个文件' : '');
       } else if (st && st.error) {
@@ -93,6 +113,7 @@ function renderSources() {
     sources.splice(i, 1); delete sourceStats[s]; renderSources();
   });
   syncArchiveButton();
+  packSummary();
   syncArchiveFormatOptions({ quiet: true });   
 }
 

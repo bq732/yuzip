@@ -6,7 +6,7 @@ const $ = (id) => document.getElementById(id);
 
 // —— 通用小工具：路径输入解析/合并、乱序回包守卫 ——
 function normalizePathList(value) {
-  return String(value || '').split(',').map(s => s.trim()).filter(Boolean);
+  return String(value || '').split(/\r?\n|,\s*(?=\/vol\d+\/)/).map(s => s.trim()).filter(Boolean);
 }
 function mergePaths(base, extra) {
   return [...new Set([...base, ...extra])];

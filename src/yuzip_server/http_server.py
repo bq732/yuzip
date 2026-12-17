@@ -14,8 +14,8 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import uuid
 from http.server import BaseHTTPRequestHandler
-
 from . import config as _yz_config
 
 # 静态资源按 (mtime_ns, size) 缓存内容，配 If-Modified-Since 回 304。
@@ -25,6 +25,16 @@ _STATIC_CACHE_MAX = 128
 # 同步重接口信号量由 core.HEAVY_SYNC 统一持有，导入后注入 _HEAVY_API。
 # 线程数上限：超过后新连接立即关闭，避免大量慢连接把进程拖进线程风暴。
 _REQUEST_SLOTS = threading.BoundedSemaphore(64)
+
+_prechecks = {}
+_precheck_lock = threading.Lock()
+
+def _can_set_parallel(uid):
+    # 网关提供的 UID 为准，不采信客户端提交的管理员标记。
+    admins = os.environ.get("YUZIP_PARALLEL_ADMINS", "")
+    return (_yz_acl._dev_no_acl() or str(uid) == "0" or
+            str(uid) in re.split(r"[,\s]+", admins.strip()))
+
 
 def _static_file(target):
     """返回 (mtime_ns, size, etag, mime, data) 或 None。"""
@@ -128,14 +138,23 @@ def _cancel_job_procs(procs):
 
 def _resubmit_job(job, params, uid, **overrides):
     """按任务种类重建并提交新任务，返回新任务 id。"""
-    kind = job["kind"].strip("/")
-    route_fn = {"extract": _yz_extract.do_extract, "archive": _yz_archive.do_archive}.get(kind)
+    kind = job["kind"].lstrip("/")
+    if kind.startswith("api/"):
+        kind = kind[4:]
+    route_fn = {"extract": _yz_extract.do_extract, "archive": _yz_archive.do_archive, "test": _yz_extract.do_test_archive}.get(kind)
     if route_fn is None:
         raise ValueError("该任务类型不支持重试")
     submit_params = dict(params)
     submit_params["uid"] = uid
     submit_params.update(overrides)
     new_id = _yz_jobs.new_job(job["kind"], job.get("title", ""), uid, submit_params)
+    if job.get("_retry_identity"):
+        with _yz_core.JOBS_LOCK:
+            _yz_core.JOBS[new_id].update(_retry_identity=job["_retry_identity"], _retry_nested=True)
+    if job.get("_volume_set"):
+        with _yz_core.JOBS_LOCK:
+            _yz_core.JOBS[new_id]["_volume_set"] = job["_volume_set"]
+        route_fn = _yz_batch.do_volume_set
     _yz_jobs.submit_job(new_id, route_fn, submit_params)
     return new_id
 
@@ -150,12 +169,24 @@ def retry_job_with_password(jid, uid, password, encoding):
         if not job or job.get("ok") or not job.get("needPassword") or params is None:
             job = None
         else:
-            job.update(needPassword=False, error="密码已提交，任务已重新提交")
+            job.update(needPassword=False, params=None, error="密码已提交，任务已重新提交")
     if job is None:
         raise ValueError("该任务当前不接受密码重试")
     return _resubmit_job(job, params, uid, password=password,
                          passwordEncoding=encoding if isinstance(encoding, str) else "")
 
+
+_admissions = {}
+_admission_lock = threading.Lock()
+
+
+def _reserve(uid, count):
+    with _admission_lock, _yz_core.JOBS_LOCK:
+        busy = sum(j.get("uid") == str(uid) and not j.get("done") for j in _yz_core.JOBS.values())
+        if busy + count + _admissions.get(uid, 0) > 200:
+            return False
+        _admissions[uid] = _admissions.get(uid, 0) + count
+        return True
 
 @_value_error_as_400
 def _post_settings(handler, data, uid):
@@ -202,18 +233,33 @@ def _post_job_password(handler, data, uid):
     return
 
 def _post_jobs_clear(handler, data, uid):
+    selected = data.get("ids")
+    if selected is not None and (not isinstance(selected, list) or
+                                 any(not isinstance(i, str) for i in selected)):
+        _yz_http_helpers.error(handler, 400, "无效的任务列表")
+        return
     with _yz_core.JOBS_LOCK:
-        for jid in [j for j, v in _yz_core.JOBS.items()
-                    if v.get("done") and str(v.get("uid")) == str(uid)]:
-            _yz_core.JOBS.pop(jid, None)
-    _yz_http_helpers.json_response(handler, 200, {"ok": True})
+        ids = [j for j, v in _yz_core.JOBS.items() if _yz_jobs._clearable(v) and str(v.get("uid")) == str(uid)
+               and (selected is None or j in selected)]
+        if not data.get("preview"):
+            for jid in ids:
+                _yz_core.JOBS.pop(jid, None)
+    _yz_http_helpers.json_response(handler, 200, {"ok": True, "ids": ids})
     return
 
 @_value_error_as_400
 def _post_parallel(handler, data, uid):
     action = data.get("action") or "get"
     if action == "set":
-        n = _yz_core.set_parallel(data.get("max"))
+        if not _can_set_parallel(uid):
+            _yz_http_helpers.error(handler, 403, "只有获授权的管理员可以修改全局并发")
+            return
+        try:
+            n = _yz_core.set_parallel(data.get("max"))
+        except ValueError as exc:
+            # 已回 400 须立刻 return，否则 n 未绑定抛错并重复写响应。
+            _yz_http_helpers.error(handler, 400, str(exc))
+            return
         _yz_jobs.pump_jobs()
         _yz_http_helpers.json_response(handler, 200, {"ok": True, "max": n, **_yz_jobs.job_queue_info()})
         return
@@ -226,31 +272,63 @@ def _post_batch_precheck(handler, data, uid):
     if not isinstance(paths, list) or not paths:
         _yz_http_helpers.error(handler, 400, "paths 必须是非空数组")
         return
-    # 并发预算由 precheck_batch 内逐包 HEAVY_SYNC 控制，外层不再占槽。
-    result = _yz_extract.precheck_batch(
-        paths, password=data.get("password") or "",
-        password_encoding=data.get("passwordEncoding") or "",
-        codepage=data.get("codepage") or "", uid=uid)
+    key = (str(uid), data.get("id") or uuid.uuid4().hex)
+    event = threading.Event()
+    with _precheck_lock:
+        if key in _prechecks:
+            _yz_http_helpers.error(handler, 409, "重复预检")
+            return
+        _prechecks[key] = event
+    try:
+        # precheck_batch 逐包占用 HEAVY_SYNC，避免外层重复占槽。
+        result = _yz_extract.precheck_batch(
+            paths, password=data.get("password") or "",
+            password_encoding=data.get("passwordEncoding") or "",
+            codepage=data.get("codepage") or "", uid=uid, cancel=event)
+    except Exception as exc:
+        _yz_http_helpers.error(handler, 400, str(exc))
+        return
+    finally:
+        with _precheck_lock:
+            _prechecks.pop(key, None)
     _yz_http_helpers.json_response(handler, 200, result)
     return
 
 def _post_batch_extract(handler, data, uid):
+    if data.get("members") is not None or "selection" in data:
+        _yz_http_helpers.error(handler, 400, "批量解压不接受成员选择，请逐包选择")
+        return
     paths = data.get("paths")
     if not isinstance(paths, list) or not paths:
         _yz_http_helpers.error(handler, 400, "paths 必须是非空数组")
         return
-    ids = []
+    if not all(isinstance(p, str) and p for p in paths):
+        _yz_http_helpers.error(handler, 400, "批次路径不能为空")
+        return
+    ids, requests = [], []
     for path_item in paths:
         params = dict(data)
+        params.pop("paths", None)
         params["path"] = path_item
         params["uid"] = data["uid"]  # 保持与通用 /api/extract 一致的 int uid
         # autoRename 以用户勾选为准；未传时保持旧的批量默认（自动重命名）。
         params["autoRename"] = bool(data.get("autoRename", True))
-        # 每个子任务用各自压缩包文件名作标题，与单个解压一致。
+        # 每个子任务用各自压缩包文件名作标题，与单个解压「解压 xxx.zip」一致，队列里一眼看出是哪一包。
         file_title = "解压 " + os.path.basename(str(path_item))
         jid = _yz_jobs.new_job("extract", file_title, uid, params)
-        _yz_jobs.submit_job(jid, _yz_extract.do_extract, params)
         ids.append(jid)
+        requests.append(params)
+    prefs = _yz_settings.get_settings(uid)
+    opts = data.get("options")
+    if isinstance(opts, dict) and type(opts.get("recursiveExtract")) is bool:
+        prefs["recursiveExtract"] = opts["recursiveExtract"]
+    batch = _yz_batch.ExtractionBatch(uid, ids, prefs)
+    with _yz_core.JOBS_LOCK:
+        for jid in ids:
+            _yz_core.JOBS[jid]["_batch"] = batch
+            _yz_core.JOBS[jid]["batchId"] = ids[0]
+    for jid, params in zip(ids, requests):
+        _yz_jobs.submit_job(jid, _yz_extract.do_extract, params)
     _yz_http_helpers.json_response(handler, 202, {"ok": True, "ids": ids, "count": len(ids)})
     return
 
@@ -280,23 +358,29 @@ def _post_cancel(handler, data, uid):
         return
     # 排队中直接摘除，并同步收尾状态，避免永久留在队列中无法回收。
     with _yz_core.PARALLEL_LOCK:
+        removed = False
         for queued in [item for item in _yz_core._JOB_QUEUE if item[0] == jid]:
             try:
                 _yz_core._JOB_QUEUE.remove(queued)
+                removed = True
             except ValueError:
                 pass
-        if job and job.get("queued"):
+        if removed:
             _yz_core._job_update(job, done=True, finished=time.time(),
                         error="任务已取消", queued=False)
+    if removed:
+        _yz_jobs._activity.set()
+        _yz_core._job_pop(job, "params")
+        _yz_batch._finish_batch_job(job)
     if proc and proc not in procs:
         procs.append(proc)
     stopped = _cancel_job_procs(procs)
-    _yz_http_helpers.json_response(handler, 200, {"ok": True, "cancelled": bool(job), "stopped": stopped})
+    _yz_http_helpers.json_response(handler, 200, {"ok": True, "cancelled": True, "stopped": stopped})
     return
 
 @_value_error_as_400
 def _post_resolve_confirm(handler, data, uid):
-    # 体积超限处置：continue 带 sizeConfirmed 重提，cancel 标记取消。
+    # 体积超限任务的处置：continue=带 sizeConfirmed 重提原任务，cancel=标记已取消；参数取自服务端 job["params"]，前端刷新后仍可处理。
     jid = data.get("id", "")
     action = data.get("action") or "continue"
     with _yz_core.JOBS_LOCK:
@@ -306,8 +390,8 @@ def _post_resolve_confirm(handler, data, uid):
         if not job or not is_pending or params is None:
             job = None
         elif action in ("cancel", "cancelled"):
-            # 兼容 cancelled 与 cancel 两种写法。
-            job.update(confirmResolved="cancelled", cancelled=True,
+            # 兼容两种写法：前端发 "cancelled"、历史接口/测试用 "cancel"，二者都表示取消。
+            job.update(confirmResolved="cancelled", cancelled=True, params=None,
                        error="任务已取消", done=True, finished=time.time(),
                        needConfirm=False)
         else:
@@ -320,7 +404,12 @@ def _post_resolve_confirm(handler, data, uid):
         _yz_http_helpers.json_response(handler, 200, {"ok": True, "action": "cancelled"})
         return
     # continue：待确认标记已在锁内消费，重复请求不会再重提。
-    new_id = _resubmit_job(job, params, uid, sizeConfirmed=True)
+    try:
+        new_id = _resubmit_job(job, params, uid, sizeConfirmed=True)
+    except ValueError as exc:
+        _yz_http_helpers.error(handler, 400, str(exc))
+        return
+    _yz_core._job_pop(job, "params")
     _yz_http_helpers.json_response(handler, 200, {"ok": True, "action": "continued", "id": new_id})
     return
 
@@ -337,13 +426,17 @@ def _post_list(handler, data, uid):
     # 列目录很快，直接返回结果而非任务 ID。
     job = _yz_jobs.ephemeral_job("list")
     try:
-        with _HEAVY_API:
+        with _yz_jobs.sync_slot():
             result, _auto_src = _yz_settings.auto_list_with_password(job, data)
+            if handler._path() == "/api/preview":
+                result = _yz_extract.preview_overwrite(data, result["entries"], uid)
+            else:
+                _yz_listing._compact_listing(result, uid, data.get("paged"))
     except _yz_http_helpers.PasswordRequired as exc:
         _yz_http_helpers.error(handler, 401, str(exc), needPassword=True)
         return
     except Exception as exc:
-        _bad_request(handler, exc)
+        _yz_http_helpers.error(handler, 400, str(exc))
         return
     finally:
         # /api/list 不经过 worker()，临时 SFX 切片在这里清理。
@@ -354,15 +447,25 @@ def _post_list(handler, data, uid):
 
 @_exception_as_400
 def _post_probe(handler, data, uid):
-    with _HEAVY_API:
-        result = _yz_extract.probe_archive(data.get("path"), uid)
+    try:
+        with _yz_jobs.sync_slot():
+            result = _yz_extract.probe_archive(data.get("path"), uid)
+    except Exception as exc:
+        _yz_http_helpers.error(handler, 400, str(exc))
+        return
     result["ok"] = True
     _yz_http_helpers.json_response(handler, 200, result)
     return
 
 @_exception_as_400
 def _post_browse(handler, data, uid):
-    result = _yz_pathutil.browse_dirs(data.get("path") or "", uid)
+    try:
+        result = _yz_pathutil.browse_dirs(data.get("path") or "", uid, offset=data.get("offset", 0),
+                             limit=data.get("limit", 0), query=str(data.get("query") or ""),
+                             dirs_only=bool(data.get("dirsOnly")))
+    except Exception as exc:
+        _yz_http_helpers.error(handler, 400, str(exc))
+        return
     result["ok"] = True
     _yz_http_helpers.json_response(handler, 200, result)
     return
@@ -379,6 +482,31 @@ def _post_vault(handler, data, uid):
         existed = False
         if action == "list":
             items = _yz_vault.vault_list(uid)
+        elif action == "import":
+            incoming = data.get("items")
+            if not isinstance(incoming, list) or not (0 < len(incoming) <= _yz_vault.VAULT_MAX):
+                raise ValueError("无效的密码库或条目数量")
+            with _yz_vault.VAULT_LOCK:
+                db = _yz_vault._vault_load()
+                items = db.setdefault(_yz_vault._vault_key(uid), [])
+                seen = {it["password"] for it in items}
+                for row in incoming:
+                    if (not isinstance(row, dict) or not isinstance(row.get("password"), str)
+                            or not row["password"] or not isinstance(row.get("label"), str)):
+                        raise ValueError("条目格式错误")
+                    if row["password"] not in seen:
+                        items.append(dict(id=uuid.uuid4().hex[:10], label=row["label"], password=row["password"]))
+                        seen.add(row["password"])
+                if len(items) > _yz_vault.VAULT_MAX:
+                    raise ValueError("导入后超过容量，未保存")
+                _yz_vault._vault_save(db)
+        elif action == "reveal":
+            item = next((it for it in _yz_vault.vault_list(uid) if it["id"] == data.get("id")), None)
+            if not item:
+                _yz_http_helpers.error(handler, 404, "密码条目已失效")
+            else:
+                _yz_http_helpers.json_response(handler, 200, {"ok": True, "password": item["password"]})
+            return
         elif action == "save":
             pwd = data.get("password")
             # API 边界校验类型：非字符串会让 _vault_enc 原样返回而明文落盘。
@@ -394,7 +522,7 @@ def _post_vault(handler, data, uid):
                 _yz_http_helpers.error(handler, 400, "密码必须是非空字符串")
                 return
             if not _yz_vault.vault_update(uid, data.get("id"), pwd,
-                                data.get("label")):
+                                data.get("label"), merge=False):
                 _yz_http_helpers.error(handler, 400, "没有找到要修改的密码条目")
                 return
             items = _yz_vault.vault_list(uid)
@@ -405,20 +533,114 @@ def _post_vault(handler, data, uid):
             _yz_http_helpers.error(handler, 400, "未知操作: %s" % action)
             return
     except Exception as exc:
-        _yz_http_helpers.error(handler, 500, "密码库操作失败: %s" % exc)
+        _yz_http_helpers.error(handler, 400 if isinstance(exc, ValueError) else 500, "密码库操作失败: %s" % exc)
         return
-    # 密码只会回传给拥有该密码的网关用户。
-    safe = [{"id": it.get("id"), "label": it.get("label"),
-             "password": it.get("password")}
-            for it in items]
-    _yz_http_helpers.json_response(handler, 200, {"ok": True, "items": safe,
+    safe = [{"id": it.get("id"), "label": it.get("label")} for it in items]
+    _yz_http_helpers.json_response(handler, 200, {"ok": True, "items": safe, "capacity": _yz_vault.VAULT_MAX,
                               "existed": existed})
     return
+
+def _post_recover(handler, data, uid):
+    try:
+        restored = _yz_commit.restore(uid, data.get("id", ""))
+        _yz_http_helpers.json_response(handler, 200, {"ok": True, "paths": restored})
+    except (ValueError, OSError, RuntimeError) as exc:
+        _yz_http_helpers.error(handler, 400, "恢复未完成，请核对恢复目录：" + str(exc))
+    return
+
+
+def _post_cancel_precheck(handler, data, uid):
+    with _precheck_lock:
+        event = _prechecks.get((str(uid), data.get("id")))
+        if event:
+            event.set()
+    _yz_http_helpers.json_response(handler, 200, {"ok": True})
+    return
+
+
+def _post_prioritize(handler, data, uid):
+    jid = data.get("id")
+    with _yz_core.JOBS_LOCK:
+        job = _yz_core.JOBS.get(jid) if isinstance(jid, str) else None
+        own = job and job.get("uid") == str(uid)
+    moved = False
+    if own:
+        with _yz_core.PARALLEL_LOCK:
+            queued = next((v for v in _yz_core._JOB_QUEUE if v[0] == jid), None)
+            if queued:
+                _yz_core._JOB_QUEUE.remove(queued)
+                _yz_core._JOB_QUEUE.appendleft(queued)
+                moved = True
+    _yz_http_helpers.json_response(handler, 200, {"ok": True, "moved": moved})
+    return
+
+
+def _post_retry_nested(handler, data, uid):
+    try:
+        jid = _yz_nested.retry_nested(data.get("id"), data.get("token"), uid)
+    except (OSError, ValueError) as exc:
+        _yz_http_helpers.error(handler, 400, str(exc))
+        return
+    _yz_http_helpers.json_response(handler, 200, {"ok": True, "id": jid})
+    return
+
+
+def _post_list_page(handler, data, uid):
+    try:
+        data["path"] = _yz_pathutil.safe_path(data["path"], must_exist=True)
+        if _yz_acl.acl_denied(data["path"], uid):
+            raise ValueError("没有归档读取权限")
+        result = _yz_listing.list_page(data, uid)
+        _yz_http_helpers.json_response(handler, 200, {"ok": True, **result})
+    except (TypeError, ValueError, KeyError, OSError) as exc:
+        _yz_http_helpers.error(handler, 400, str(exc))
+    return
+
+
+@_value_error_as_400
+def _post_authorizations(handler, data, uid):
+    action = data.get("action", "list")
+    admin = handler.headers.get("X-Trim-Isadmin", "").lower() == "true"
+    if action != "list" and handler.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
+        raise ValueError("请使用 JSON 请求")
+    if action in ("verify", "check-files", "check-delete"):
+        paths = data.get("paths")
+        if not isinstance(paths, list) or not 1 <= len(paths) <= 200:
+            raise ValueError("一次请检查 1–200 项路径")
+        verified = []
+        for raw in paths:
+            path = _yz_pathutil.safe_path(raw)
+            if path != raw or "\0" in path:
+                raise ValueError("请使用规范路径，不要使用符号链接")
+            if action == "check-delete":
+                if not _yz_acl.may_remove_original(path, uid):
+                    raise ValueError("没有原包写入、删除或所在目录写入权限，请选择「本次保留原包」并重试")
+            elif _yz_acl._single_file(path, uid, verify=action == "verify"):
+                verified.append(path)
+        _yz_http_helpers.json_response(handler, 200, {"ok": True, "files": verified})
+        return
+    if action not in ("list", "revoke", "revoke-shared"):
+        raise ValueError("未知的授权操作")
+    shared = action == "revoke-shared"
+    if shared and not admin:
+        _yz_http_helpers.error(handler, 403, "只有飞牛管理员能撤销共享授权")
+        return
+    path = None if action == "list" else data.get("path")
+    if action != "list" and (not isinstance(path, str) or not path):
+        raise ValueError("请指定要撤销的授权目录")
+    result = _yz_acl.authorizations(uid, path, admin=admin, shared=shared)
+    _yz_http_helpers.json_response(handler, 200, result)
+
 
 # do_POST 路由表：path → 处理函数(handler, data, uid)。
 # 公共部分（/api/ 前缀、JSON 解析、网关校验、未知接口 404）在 do_POST 统一处理，
 # 各处理函数只负责参数校验与业务；/api/extract、/api/archive 留在末尾。
 _POST_ROUTES = {
+    "/api/list-page": _post_list_page,
+    "/api/retry-nested": _post_retry_nested,
+    "/api/prioritize": _post_prioritize,
+    "/api/cancel-precheck": _post_cancel_precheck,
+    "/api/recover": _post_recover,
     "/api/settings": _post_settings,
     "/api/job-password": _post_job_password,
     "/api/jobs/clear": _post_jobs_clear,
@@ -429,15 +651,16 @@ _POST_ROUTES = {
     "/api/resolve-confirm": _post_resolve_confirm,
     "/api/job-retry": _post_job_retry,
     "/api/list": _post_list,
+    "/api/preview": _post_list,
     "/api/probe": _post_probe,
     "/api/browse": _post_browse,
     "/api/stat": _post_stat,
     "/api/vault": _post_vault,
+    "/api/authorizations": _post_authorizations,
 }
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    timeout = 60  # 空闲 keep-alive / 读请求超时，避免慢连接长期占用线程
 
     def log_message(self, fmt, *args):
         # UnixStreamServer 的 client_address 是字符串，address_string() 不能用。
@@ -465,6 +688,13 @@ class Handler(BaseHTTPRequestHandler):
             # 界面探活用，不起子进程，可频繁调用。
             _yz_http_helpers.json_response(self, 200, {"ok": True, "app": _yz_config.APP_NAME})
             return
+        if path == "/api/recoveries":
+            uid = self._uid()
+            if not _yz_core.valid_uid(uid):
+                _yz_http_helpers.error(self, 401, "无效账号")
+                return
+            _yz_http_helpers.json_response(self, 200, {"ok": True, "items": _yz_commit.recoveries(uid)})
+            return
         if path == "/api/config":
             uid = self._uid()
             if not _yz_core.valid_uid(uid):
@@ -482,20 +712,48 @@ class Handler(BaseHTTPRequestHandler):
                 "formats": formats,
                 "archiveCapabilities": {f: _yz_archive.archive_format_capabilities(f) for f in formats},
                 "extractOnly": ["rar", "rar5", "arj", "lzh", "iso", "cab", "wim"],
-                "home": home,
+                "home": home, "canSetParallel": _can_set_parallel(uid),
+                "canRequestAccess": bool(os.environ.get("TRIM_API_TOKEN")),
                 "browseRoots": _yz_pathutil.authorized_roots(uid),
                 "settings": _yz_settings.get_settings(uid),
             })
             return
-        if path in ("/api/jobs", "/api/job/log"):
+        if path in ("/api/jobs", "/api/job", "/api/job/log"):
             uid = self._uid()
             if not _yz_core.valid_uid(uid):
                 _yz_http_helpers.error(self, 401, "缺少有效的网关用户身份")
                 return
         if path == "/api/jobs":
-            r = {"ok": True, "jobs": _yz_jobs.list_jobs(uid)}
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            compact = query.get("compact") == ["1"]
+            rows = _yz_jobs.list_jobs(uid, compact)
+            batches = {}
+            for j in rows:
+                if j.get("batchId"):
+                    b = batches.setdefault(j["batchId"], {"total": 0, "done": 0})
+                    b["total"] += 1
+                    b["done"] += int(bool(j["done"]))
+            r = {"ok": True, "jobs": rows, "batches": batches}
+            if compact:
+                limit = min(200, int(query.get("limit", ["40"])[0][:3])) if query.get("limit", [""])[0].isdigit() else 40
+                active = [j for j in rows if not j["done"] or not j["clearable"]]
+                history = [j for j in rows if j["clearable"]]
+                r.update(jobs=active + history[:limit], more=len(history) > limit)
+                if query.get("since"):
+                    r["ids"] = [j["id"] for j in r["jobs"]]
+                    r["jobs"] = [j for j in r["jobs"] if not j["clearable"]
+                                 or j["id"] not in query["since"][0].split(",")]
             r.update(_yz_jobs.job_queue_info())
             _yz_http_helpers.json_response(self, 200, r)
+            return
+        if path == "/api/job":
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            jid = q.get("id", [""])[0]
+            view = _yz_jobs.job_view(jid, uid)
+            if not view:
+                _yz_http_helpers.error(self, 404, "任务不存在")
+            else:
+                _yz_http_helpers.json_response(self, 200, {"ok": True, "job": view})
             return
         if path == "/api/job/log":
             # 按需取完整日志（轮询只回末尾 60 行）。
@@ -562,13 +820,54 @@ class Handler(BaseHTTPRequestHandler):
         if not _yz_core.valid_uid(uid):
             _yz_http_helpers.error(self, 401, "缺少有效的网关用户身份")
             return
+        if not isinstance(data, dict):
+            _yz_http_helpers.error(self, 400, "请求必须为对象")
+            return
+        if "id" in data and not isinstance(data["id"], str):
+            _yz_http_helpers.error(self, 400, "无效的编号")
+            return
         data["uid"] = int(uid)
+        # 禁止客户端提供内部的身份、临时文件或重试标记。
+        data = {k: v for k, v in data.items() if not k.startswith("_")}
+        if path not in ("/api/extract", "/api/test", "/api/archive", "/api/batch-extract"):
+            return Handler._dispatch(self, path, data, uid)
+        paths = data.get("paths")
+        count = len(paths) if path == "/api/batch-extract" and isinstance(paths, list) else 1
+        if not _reserve(uid, count):
+            _yz_http_helpers.error(self, 429, "账号最多同时提交 200 项，请等待部分任务完成后再试")
+            return
+        try:
+            return Handler._dispatch(self, path, data, uid)
+        finally:
+            with _admission_lock:
+                _admissions[uid] -= count
+                if not _admissions[uid]:
+                    del _admissions[uid]
+
+    def _dispatch(self, path, data, uid):
+        if isinstance(data.get("password"), dict):
+            ref = data["password"].get("vaultId")
+            item = next((it for it in _yz_vault.vault_list(uid) if it.get("id") == ref and ref), None)
+            if not item:
+                _yz_http_helpers.error(self, 400, "密码条目已失效，请重新选择")
+                return
+            data["password"] = item["password"]
+        data.pop("_selection_identity", None)
+        if path in ("/api/extract", "/api/preview"):
+            try:
+                _yz_listing._resolve_selection(data, uid)
+            except (OSError, TypeError, KeyError, ValueError) as exc:
+                _yz_http_helpers.error(self, 400, str(exc))
+                return
+
+        if path in ("/api/batch-precheck", "/api/batch-extract") and isinstance(data.get("paths"), list) and len(data["paths"]) > 200:
+            _yz_http_helpers.error(self, 400, "单批最多 200 个外包，请分批提交")
+            return
         handler = _POST_ROUTES.get(path)
         if handler is not None:
-            handler(self, data, uid)
-            return
+            return handler(self, data, uid)
 
-        routes = {"/api/extract": _yz_extract.do_extract, "/api/archive": _yz_archive.do_archive}
+        routes = {"/api/extract": _yz_extract.do_extract, "/api/archive": _yz_archive.do_archive, "/api/test": _yz_extract.do_test_archive}
         fn = routes.get(path)
         if not fn:
             _yz_http_helpers.error(self, 404, "未知接口")
@@ -690,6 +989,9 @@ def main():
     if os.path.exists(_yz_config.SOCKET_PATH):
         os.unlink(_yz_config.SOCKET_PATH)
     server = UnixServer(_yz_config.SOCKET_PATH, Handler)
+    _yz_jobs._restore_interrupted()
+    threading.Thread(target=_yz_jobs._activity_writer, daemon=True).start()
+    threading.Thread(target=_yz_jobs._history_maintenance, daemon=True).start()
     os.chmod(_yz_config.SOCKET_PATH, _yz_config.SOCKET_MODE)
     _yz_http_helpers.log("serving %s on %s (www=%s, socket mode=%o)" % (_yz_config.GATEWAY_PREFIX, _yz_config.SOCKET_PATH, _yz_config.WWW_DIR, _yz_config.SOCKET_MODE))
     # SIGTERM 转 KeyboardInterrupt 走优雅退出，给任务几秒收尾。
@@ -701,6 +1003,8 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        _yz_jobs._checkpoint()
+        _yz_vault._flush_vault_hits()
         _terminate_job_procs()
         server.server_close()
         if os.path.exists(_yz_config.SOCKET_PATH):

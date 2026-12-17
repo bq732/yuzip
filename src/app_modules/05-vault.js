@@ -10,8 +10,10 @@ function loadVault() {
   vaultPromise = api('/api/vault', 'POST', { action: 'list' }).then((r) => {
     if (!vaultGuard.isCurrent(seq)) return;
     vault = r.items || [];
+    $('vault-count').textContent = vault.length + " / " + (r.capacity || 200);
     renderVault();
     vaultLoaded = true;
+    updateFoldSummaries();
   }).catch((e) => {
     if (!vaultGuard.isCurrent(seq)) return;
     vaultLoaded = false;
@@ -31,7 +33,9 @@ function renderVault() {
     box.innerHTML = '<p class="muted empty">还没有保存的密码。保存后可在密码弹窗中选用。</p>';
     return;
   }
+  const query = $('vault-search').value.trim().toLowerCase();
   for (const v of vault) {
+    if (!(v.label || '未命名').toLowerCase().includes(query)) continue;
     const row = document.createElement('div');
     row.className = 'vault-row';
     const name = document.createElement('span');
@@ -42,13 +46,22 @@ function renderVault() {
     pw.textContent = '••••••';
     const eye = document.createElement('button');
     eye.className = 'ghost icon'; eye.textContent = '👁'; eye.title = '显示/隐藏';
-    eye.onclick = () => { pw.textContent = pw.textContent === '••••••' ? v.password : '••••••'; };
+    eye.onclick = async () => {
+      if (pw.textContent !== '••••••') { pw.textContent = '••••••'; return; }
+      try {
+        const r = await api('/api/vault', 'POST', {action:'reveal', id:v.id});
+        if (activeTab !== 'settings' || document.hidden) return;
+        pw.textContent = r.password;
+        setTimeout(() => { pw.textContent = '••••••'; }, 15000);
+      } catch (e) { toast(e.message); }
+    };
     const edit = document.createElement('button');
     edit.className = 'ghost icon'; edit.textContent = '✎'; edit.title = '修改';
     edit.onclick = () => openVaultEdit(v);
     const del = document.createElement('button');
     del.className = 'ghost icon'; del.textContent = '✕'; del.title = '删除';
     del.onclick = async () => {
+      if (!confirm('删除「' + name.textContent + '」？删除后不可恢复。')) return;
       try { await api('/api/vault', 'POST', { action: 'delete', id: v.id }); await reloadVault(); toast('已删除'); }
       catch (e) { toast('删除失败: ' + e.message); }
     };
@@ -80,9 +93,13 @@ async function savePassword(password, label) {
   }
 }
 let editingVaultId = null;
-function openVaultEdit(v) {
+async function openVaultEdit(v) {
   editingVaultId = v.id;
-  $('vault-edit-pass').value = v.password || '';
+  try {
+    const r = await api('/api/vault', 'POST', {action:'reveal', id:v.id});
+    if (editingVaultId !== v.id || activeTab !== 'settings' || document.hidden) return;
+    $('vault-edit-pass').value = r.password;
+  } catch (e) { toast(e.message); return; }
   $('vault-edit-label').value = v.label || '';
   openModal('vault-edit-modal', '#vault-edit-pass');
 }
@@ -114,4 +131,69 @@ $('btn-vault-add').onclick = async () => {
     
     $('vault-pass').value = ''; $('vault-label').value = '';
   }
+};
+
+$('vault-search').oninput = renderVault;
+document.addEventListener('visibilitychange', () => { if (document.hidden) maskVaultPasswords(); });
+
+// 备份只在浏览器中加解密。文件中保留格式版本、盐及随机 IV。
+async function vaultBackup(file) {
+  if (!window.crypto?.subtle) return toast('请通过 HTTPS 使用加密备份');
+  if (!file && !vault.length) return toast('密码库为空');
+  if (file && file.size > 4 * 1024 * 1024) return toast('备份文件过大');
+  const password = await backupPassphrase(!file);
+  if (!password) return;
+  const utf = new TextEncoder();
+  const encode = bytes => {
+    let s = '';
+    for (const b of new Uint8Array(bytes)) s += String.fromCharCode(b);
+    return btoa(s);
+  };
+  const decode = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
+  try {
+    const backup = file ? JSON.parse(await file.text()) : null;
+    if (file && backup?.format !== 'YuZip-1') throw Error('备份格式不匹配');
+    const salt = file ? decode(backup.salt) : crypto.getRandomValues(new Uint8Array(16));
+    const iv = file ? decode(backup.iv) : crypto.getRandomValues(new Uint8Array(12));
+    const base = await crypto.subtle.importKey('raw', utf.encode(password), 'PBKDF2', false, ['deriveKey']);
+    const key = await crypto.subtle.deriveKey({name:'PBKDF2', salt, iterations:600000, hash:'SHA-256'},
+      base, {name:'AES-GCM', length:256}, false, ['encrypt','decrypt']);
+    const params = {name:'AES-GCM', iv};
+    if (file) {
+      const data = await crypto.subtle.decrypt(params, key, decode(backup.data));
+      const items = JSON.parse(new TextDecoder().decode(data));
+      if (!confirm('合并导入 ' + items.length + ' 条记录？相同密码保留当前备注。')) return;
+      await api('/api/vault','POST',{action:'import',items});
+      await reloadVault();
+      toast('导入完成');
+    } else {
+      const items = [];
+      for (const v of vault) {
+        const r = await api('/api/vault','POST',{action:'reveal',id:v.id});
+        items.push({label:v.label,password:r.password});
+      }
+      const data = await crypto.subtle.encrypt(params,key,utf.encode(JSON.stringify(items)));
+      const blob = new Blob([JSON.stringify({format:'YuZip-1',salt:encode(salt),iv:encode(iv),data:encode(data)})]);
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob); a.download = 'YuZip-vault.json'; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+    }
+  } catch(e) { toast('备份操作失败，请核对密码和文件。' + e.message); }
+}
+function backupPassphrase(saving) {
+  return new Promise(resolve => {
+    const dialog = document.createElement('dialog');
+    dialog.innerHTML = '<form method="dialog"><label>备份密码<input type="password" required minlength="10" autocomplete="off"></label><p class="hint">至少 10 个字符，请妥善保存。</p><button formnovalidate value="cancel">取消</button> <button class="primary" value="ok">确定</button></form>';
+    if (saving) dialog.querySelector('label').firstChild.textContent = '设置独立的备份密码';
+    document.body.append(dialog);
+    dialog.onclose = () => { resolve(dialog.returnValue === 'ok' ? dialog.querySelector('input').value : ''); dialog.remove(); };
+    dialog.showModal();
+  });
+}
+$('vault-export').onclick = () => vaultBackup();
+$('vault-import').onclick = () => $('vault-file').click();
+$('vault-file').onchange = e => {
+  const file = e.target.files[0];
+  if (file) vaultBackup(file);
+  e.target.value = '';
 };

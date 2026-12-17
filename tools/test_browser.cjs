@@ -1,0 +1,412 @@
+// 从仓库根目录运行。依赖 Playwright 与 Chromium，可用 YUZIP_CHANNEL=chrome 选择已安装的浏览器。
+const {chromium, webkit} = require('playwright');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+
+(async () => {
+  const browser = process.env.YUZIP_WEBKIT ? await webkit.launch() : await chromium.launch({channel:process.env.YUZIP_CHANNEL || undefined});
+  try {
+    const page = await browser.newPage({viewport:{width:390,height:844},colorScheme:'light'});
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    let paged = false, recovered = false;
+    let submitted, browsed = 0, rejectStyle = false;
+    const settings = {deleteOriginal:true,defaultFormat:'7z'};
+    const grants = new Set(), files = new Set(), shared = new Set(['/vol1/shared']), asked = [];
+    let admin = false, denyDelete = false, deleteChecks = 0;
+    await page.exposeFunction('authorize', (p, explicit, kind) => {
+      if (!explicit) asked.push(p);
+      if (p.includes('/拒绝')) return false;
+      if (!p.includes('/未确认')) {
+        const target = kind === 'shared' ? shared : kind === 'file' || (!kind && /\.(zip|7z|txt)$/.test(p)) ? files : grants;
+        target.add(p);
+      }
+      return true;
+    });
+    page.on('pageerror', e => errors.push(e.message));
+    await page.route('**/*', r => {
+      const url = new URL(r.request().url());
+      const name = url.pathname.slice(1);
+      if (url.host !== 'yuzip.test') return r.abort();
+      if (name.startsWith('api/')) {
+        const obj = {ok:true};
+        if (name === 'api/config') Object.assign(obj, {
+          canRequestAccess:true,settings,codepages:[{label:'自动',value:''}],formats:['7z','zip'],extractOnly:[]
+        });
+        if (name === 'api/authorizations') {
+          const body = r.request().postDataJSON();
+          if (body.action === 'revoke') grants.delete(body.path);
+          if (body.action === 'revoke-shared' && admin) shared.delete(body.path);
+          if (body.action === 'verify' || body.action === 'check-files') obj.files = body.paths.filter(p => files.has(p));
+          if (body.action === 'check-delete') {
+            deleteChecks++;
+            if (denyDelete) return r.fulfill({status:400,json:{ok:false,error:'原包不可写，请选择「本次保留原包」'}});
+          }
+          Object.assign(obj,{available:true,admin,sharedAvailable:true,
+            items:[...[...grants].map(path=>({path,personal:true})),...[...shared].map(path=>({path,personal:false}))]});
+        }
+        if (name === 'api/jobs') obj.jobs = [];
+        if (name === 'api/browse') browsed++;
+        if (name === 'api/vault') obj.items = [{id:'ref',label:'常用'}];
+        if (name === 'api/settings') {
+          if (rejectStyle) return r.fulfill({status:400,json:{ok:false,error:'拒绝修改'}});
+          Object.assign(settings,r.request().postDataJSON());
+          obj.settings = settings;
+        }
+        if (paged && (name === 'api/list' || name === 'api/list-page')) {
+          const args = r.request().postDataJSON();
+          const offset = args.offset || 0;
+          const query = args.query;
+          const entries = Array.from({length:query ? 1 : 200},(_,i) => {
+            const id = query ? 3100 : offset+i;
+            return {Path:'folder/' + id + '.txt',Size:1,memberId:id};
+          });
+          Object.assign(obj,{paged:true,listingId:'page-ref',count:3200,matched:query?1:3200,
+            fileCount:3200,outputRoot:'folder',totalBytes:3200,offset,entries});
+        } else if (name === 'api/list') Object.assign(obj, {
+          count:30000,listingId:'test-ref',format:'zip',
+          entries:Array.from({length:30000},(_,i) => ({
+            Path:'./' + String(i).padStart(6,'0') + '-长文件名'.repeat(8) + '.txt',Size:1024
+          }))
+        });
+        if (name === 'api/preview') Object.assign(obj,{target:'/vol1/1000/folder',count:1,paths:['folder/file.txt']});
+        if (name === 'api/recoveries' && paged && !recovered) obj.items = [
+          {id:'old',count:1,folder:'backup',paths:['before.txt']}];
+        if (name === 'api/recover') { recovered = true; obj.paths = ['before.txt.恢复']; }
+        if (name === 'api/extract') {
+          submitted = r.request().postDataJSON();
+          obj.id = 'pick';
+        }
+        return r.fulfill({json:obj});
+      }
+      if (name === 'vendor/trimjs.js') return r.fulfill({
+        contentType:'application/javascript',
+        body:`export class TrimApp {
+          isWeb = !location.search.includes('mobileHost');
+          getPlatformConfig(){ window.themeReads = (window.themeReads || 0)+1; return {theme:window.mode||'dark'} }
+          $on(e,f){ if(!this.isWeb) throw Error('mobile'); if(e==='os/theme') window.change=f }
+          async pickFile(opts){
+            if (!window.pick) throw {msg:'Cancelled'};
+            window.options = opts;
+            return window.pick;
+          }
+          async authorizeUserFile(path){
+            const ok = await window.authorize(path,false);
+            return {code:0,data:ok ? (window.legacy ? true : [path]) : false};
+          }
+          async authorizeSharedFile(path){
+            await window.authorize(path,false,'shared');
+            return {code:0,data:[path]};
+          }
+          async pickSharedFile(opts){
+            if ('directory' in opts) throw Error('host decides directory');
+            for (const p of window.pick) await window.authorize(p,true,'shared');
+            return {code:0,data:window.pick};
+          }
+          async pickUserFile(opts){
+            if (window.legacy) throw Error('pickUserFile requires appApi >= v1.0');
+            if (!window.pick) throw {msg:'Cancelled'};
+            window.options = opts;
+            for (const p of window.pick) {
+              if (!await window.authorize(p,true,opts.directory ? 'dir':'file')) return {code:1,msg:'拒绝'};
+            }
+            return {code:0,data:window.pick};
+          }
+        }`
+      });
+      if (['index.html','app.js','style.css'].includes(name)) return r.fulfill({path:path.resolve('src',name)});
+      return r.abort();
+    });
+    await page.goto('http://yuzip.test/index.html',{waitUntil:'networkidle'});
+    const mode = () => page.locator('html').getAttribute('data-theme');
+    assert.equal(await mode(),'dark');
+    await page.evaluate(() => window.change(window.mode='light'));
+    assert.equal(await mode(),'light');
+    await page.click('#theme-toggle');
+    assert.equal(await mode(),'dark');
+    await page.click('#theme-toggle');
+    await page.reload({waitUntil:'networkidle'});
+    assert.equal(await mode(),'light');
+    await page.click('#theme-toggle');
+    assert.equal(await mode(),'dark');
+    await page.click('#btn-pick');
+    assert(await page.isHidden('#browse-modal'));
+    assert.equal(browsed,0);
+    assert.equal(await page.textContent('#theme-label'),'跟随系统');
+    assert(await page.isVisible('#theme-toggle .half-disc'));
+    await page.click('#btn-set-password');
+    await page.selectOption('#pwd-saved','ref');
+    assert(await page.isVisible('#pwd-clear'));
+    await page.click('#pwd-ok');
+    await page.click('#btn-set-password');
+    await page.click('#pwd-clear');
+    assert.equal(await page.inputValue('#pwd-saved'),'');
+    await page.click('#pwd-ok');
+    await page.click('#tab-settings');
+    assert.equal(await page.locator('#panel-settings .fold').count(),6);
+    assert.equal(await page.locator('.card.folded').count(),2);
+    await page.click('.defaults .fold');
+    await page.click('.appearance .fold');
+    const themeButton = new Map();
+    const appearance = () => page.evaluate(() => {
+      const nav = getComputedStyle(document.querySelector('.tabs'), '::before');
+      const card = getComputedStyle(document.querySelector('.appearance'));
+      return [nav.content !== 'none', card.backgroundImage !== 'none'];
+    });
+    assert.deepEqual(await appearance(), [false,false]);
+    for (const [nav,ui] of [['glass','flat'],['glass','glass'],['flat','glass'],['flat','flat']]) {
+      await page.selectOption('#pref-navStyle',nav);
+      await page.selectOption('#pref-uiStyle',ui);
+      await page.waitForFunction(() => document.querySelector('#appearance-state').textContent === '已保存');
+      for (const theme of ['light','dark']) {
+        await page.mouse.move(1,1);
+        await page.evaluate(theme => window.change(theme),theme);
+        for (const width of [320,390,640,641,768,1366]) {
+          await page.setViewportSize({width,height:800});
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+          assert.deepEqual(await appearance(),[nav === 'glass',ui === 'glass']);
+          const button = await page.evaluate(() => {
+            const style = getComputedStyle(document.querySelector('#theme-toggle'));
+            return [style.borderRadius,style.color,style.backgroundColor,style.backgroundImage,
+              getComputedStyle(document.querySelector('#theme-toggle svg')).color];
+          });
+          const key = ui + theme + width;
+          if (themeButton.has(key)) assert.deepEqual(button,themeButton.get(key),'导航风格不应改变主题按钮');
+          themeButton.set(key,button);
+          assert.equal(button[0],ui === 'glass' ? '28px' : '8px');
+          if (theme === 'dark' && ui === 'glass') {
+            assert.equal(button[1],'rgb(240, 246, 255)');
+            assert.equal(button[4],'rgb(179, 215, 255)');
+          }
+          const geom = await page.evaluate(() => {
+            const bar = document.querySelector('.tabs').getBoundingClientRect();
+            const toggle = document.querySelector('#theme-toggle').getBoundingClientRect();
+            return [document.documentElement.scrollWidth <= innerWidth,
+              innerWidth <= 640 ? bar.top > toggle.bottom : bar.right <= toggle.left,
+              innerWidth > 640 || bar.width === innerWidth];
+          });
+          assert.deepEqual(geom,[true,true,width > 640 || nav === 'flat'],[width,theme,nav,ui].join(' '));
+        }
+      }
+    }
+    await page.selectOption('#pref-navStyle','glass');
+    await page.waitForFunction(() => document.querySelector('#appearance-state').textContent === '已保存');
+    await page.reload({waitUntil:'networkidle'});
+    assert.deepEqual(await appearance(),[true,false]);
+    await page.click('#tab-settings');
+    rejectStyle = true;
+    await page.selectOption('#pref-uiStyle','glass');
+    await page.waitForFunction(() => document.querySelector('#appearance-state').textContent.includes('失败'));
+    assert.deepEqual(await appearance(),[true,false]);
+    rejectStyle = false;
+    await page.click('.appearance .fold');
+    assert(await page.isVisible('#retry-uiStyle'));
+    await page.click('#retry-uiStyle');
+    await page.click('.appearance .fold');
+    await page.waitForFunction(() => document.querySelector('#appearance-state').textContent === '已保存');
+    await page.selectOption('#pref-defaultFormat','zip');
+    await page.waitForFunction(() => document.querySelector('#defaults-state').textContent.includes('已保存'));
+    await page.locator('#panel-settings .fold').evaluateAll(buttons => buttons.forEach(b=>b.click()));
+    assert.match(await page.textContent('.defaults .fold-summary'),/ZIP/);
+    assert.match(await page.textContent('.appearance .fold-summary'),/导航栏 液体玻璃 · 界面 液体玻璃/);
+    assert(await page.isHidden('#pref-defaultPolicy'));
+    for (const width of [320,360,390,430,640,641,768,1024,1366]) {
+      await page.setViewportSize({width,height:800});
+      const geometry = await page.evaluate(() => ({
+        overflow:document.documentElement.scrollWidth-innerWidth,
+        rows:new Set([...document.querySelectorAll('.tab')].map(t=>t.offsetTop)).size,
+        hints:[...document.querySelectorAll('#panel-settings .card-head small')].filter(el=>el.offsetHeight).length
+      }));
+      assert.deepEqual(geometry,{overflow:0,rows:1,hints:6},'folded settings at '+width+' '+JSON.stringify(geometry));
+    }
+    await page.click('.defaults .fold');
+    assert(await page.isVisible('#pref-defaultPolicy'));
+    assert(await page.isHidden('.defaults .fold-summary'));
+    await page.setViewportSize({width:390,height:844});
+    await page.goto('http://yuzip.test/index.html?path=/vol1/1000/pick.zip',{waitUntil:'networkidle'});
+    await page.waitForSelector('.tree-row');
+    assert(await page.locator('.tree-row').count() < 100);
+    assert.equal(await page.inputValue('#archive-fmt'),'zip');
+    await page.check('#once-keep');
+    await page.click('#tab-settings');
+    assert.equal(await page.locator('.card.folded').count(),5);
+    await page.click('.card:has(#set-auto-password) .fold');
+    await page.check('#set-auto-password');
+    await page.waitForFunction(() => document.querySelector('#save-state').textContent==='已保存');
+    await page.click('#tab-extract');
+    assert(await page.isChecked('#once-keep'));
+    await page.uncheck('#sel-all');
+    assert(await page.isDisabled('#btn-extract'));
+    await page.check('#sel-all');
+    await page.fill('#tree-search','029999');
+    await page.uncheck('#sel-all');
+    await page.fill('#tree-search','');
+    assert.match(await page.textContent('#sel-count'),/29999/);
+    const cta = await page.locator('#btn-extract').boundingBox();
+    assert(cta.y + cta.height <= (await page.locator('#tab-extract').boundingBox()).y);
+    await page.setViewportSize({width:1366,height:768});
+    await Promise.all([page.waitForResponse('**/api/extract'), page.waitForResponse('**/api/jobs?**'),
+      page.click('#btn-extract')]);
+    assert.equal(submitted.options.keepOriginal,true);
+    assert.deepEqual(submitted.selection,{id:'test-ref',ids:[29999],exclude:true});
+    assert(!('members' in submitted));
+    paged = true;
+    await page.setViewportSize({width:390,height:844});
+    await page.goto('http://yuzip.test/index.html?path=/vol1/1000/big.zip',{waitUntil:'networkidle'});
+    await page.click('#page-next');
+    await page.waitForFunction(() => document.querySelector('#page-range').textContent.startsWith('201'));
+    await page.locator('.tree-row input').first().uncheck();
+    await page.fill('#tree-search','3100');
+    await page.waitForFunction(() => document.querySelectorAll('.tree-row').length === 1);
+    await page.click('.path-details');
+    assert.match(await page.textContent('#alert-message'),/3100/);
+    await page.click('#alert-ok');
+    await page.uncheck('.tree-row input');
+    assert.match(await page.textContent('#sel-count'),/3198/);
+    await page.selectOption('#policy','overwrite');
+    await page.click('#preview-files');
+    await page.waitForSelector('#alert-modal:not([hidden])');
+    assert.match(await page.textContent('#alert-message'),/file.txt/);
+    await page.click('#alert-ok');
+    await Promise.all([page.waitForResponse('**/api/extract'), page.waitForResponse('**/api/jobs?**'),
+      page.click('#btn-extract')]);
+    assert.deepEqual(submitted.selection,{id:'page-ref',ids:[200,3100],exclude:true});
+    await page.click('#tab-tasks');
+    await page.click('#restore-list button');
+    assert.equal(recovered,false);
+    await page.click('#size-confirm-ok');
+    await page.waitForSelector('#alert-modal:not([hidden])');
+    assert.match(await page.textContent('#alert-message'),/before.txt.恢复/);
+    assert.equal(recovered,true);
+    await page.click('#alert-ok');
+    await page.click('#tab-extract');
+    await page.waitForLoadState('networkidle');
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator,'userAgent',{value:'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148'});
+    });
+    await page.goto('http://yuzip.test/index.html?mobileHost=1',{waitUntil:'networkidle'});
+    assert.equal(await mode(),'dark');
+    await page.evaluate(() => { window.mode='light'; });
+    await page.emulateMedia({colorScheme:'dark'});
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
+    await page.emulateMedia({colorScheme:'light'});
+    await page.emulateMedia({colorScheme:'dark'});
+    await page.waitForTimeout(450);
+    assert.equal(await mode(),'light','固定的飞牛浅色不受设备深色影响');
+    await page.evaluate(() => { window.mode='dark'; window.dispatchEvent(new Event('pageshow')); });
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
+    await page.click('#theme-toggle');
+    await page.evaluate(() => { window.mode='light'; document.dispatchEvent(new Event('resume')); });
+    await page.waitForTimeout(400);
+    assert.equal(await mode(),'dark','固定深色不受恢复事件影响');
+    await page.click('#theme-toggle');
+    await page.click('#theme-toggle');
+    assert.equal(await mode(),'light');
+    const reads = await page.evaluate(() => { window.mode='dark'; return window.themeReads; });
+    await page.waitForTimeout(600);
+    assert.equal(await page.evaluate(() => window.themeReads),reads,'前台空闲时不轮询');
+    assert.equal(await mode(),'light');
+    await page.evaluate(() => document.dispatchEvent(new Event('resume')));
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
+    asked.length = 0;
+    grants.clear();
+    const pick = async (selector, files) => {
+      await page.evaluate(files => { window.pick = files; }, files);
+      await page.click(selector);
+      await page.waitForSelector(selector+':enabled');
+    };
+    await page.setViewportSize({width:360,height:750});
+    await pick('#btn-pick',['/vol1/u/abc/a.zip','/vol1/u/abc/b.7z','/vol1/shared/c.zip']);
+    assert.deepEqual(asked,[]);
+    assert.match(await page.textContent('#extract-chips'),/b.7z/);
+    await pick('#btn-pick',[]);
+    await pick('#btn-pick',['/vol1/u/拒绝/no.zip']);
+    await pick('#btn-pick',['/vol1/u/未确认/no.zip']);
+    assert.deepEqual(asked,['/vol1/u/未确认']);
+    assert.doesNotMatch(await page.textContent('#extract-chips'),/no.zip/);
+    assert(await page.isHidden('#browse-modal'));
+    await page.evaluate(()=>{window.legacy=true});
+    await pick('#btn-pick',['/vol1/u/abc/a.zip','/vol1/u/abc/b.7z']);
+    await pick('#btn-pick',['/vol1/u/abc/sub/d.zip']);
+    assert.deepEqual(asked,['/vol1/u/未确认','/vol1/u/abc']);
+    await page.evaluate(()=>{window.legacy=false});
+    await pick('#btn-pick',['/vol1/u/split/media.7z.001']);
+    assert.equal(asked.at(-1),'/vol1/u/split');
+    await page.click('#tab-create');
+    await pick('#btn-pick-src-dir',['/vol1/u/abcd']);
+    assert.deepEqual(await page.evaluate(()=>[window.options.multiple,window.options.directory]),[false,true]);
+    await pick('#btn-pick-out',['/vol1/u/拒绝']);
+    assert.equal(await page.inputValue('#archive-out'),'');
+    await pick('#btn-pick-out',['/vol1/u/out']);
+    assert.equal(await page.inputValue('#archive-out'),'/vol1/u/out');
+    assert.equal(asked.length,3);
+    await page.fill('#src-path','/vol1/u/手输目录\n/vol1/u/文件.txt');
+    await page.click('#btn-add-src');
+    await page.waitForFunction(()=>document.querySelector('#src-path').value==='');
+    assert(grants.has('/vol1/u/手输目录') && files.has('/vol1/u/文件.txt'));
+    await page.click('#tab-settings');
+    assert.equal(await page.locator('#panel-settings .card h2').nth(1).textContent(),'授权管理');
+    await page.click('.authorizations.folded .fold');
+    const longPath = '/vol1/u/<a>'+'长目录'.repeat(40);
+    await pick('#grant-add',[longPath]);
+    assert((await page.textContent('#grant-list')).includes(longPath));
+    assert.equal(await page.locator('#grant-list a').count(),0);
+    assert.equal(await page.locator('#grant-list button').count(),grants.size);
+    assert(await page.isHidden('#grant-shared'));
+    admin = true;
+    await page.click('#grant-refresh');
+    await page.waitForSelector('#grant-shared:visible');
+    await pick('#grant-shared',['/vol1/公共']);
+    assert(shared.has('/vol1/公共'));
+    await page.fill('#grant-path','/vol1/手动共享');
+    await page.click('#grant-shared');
+    await page.getByRole('button',{name:'撤销共享授权 /vol1/手动共享',exact:true}).click();
+    await page.click('#size-confirm-ok');
+    await page.waitForSelector('#grant-refresh:enabled');
+    assert(!shared.has('/vol1/手动共享') && shared.has('/vol1/公共'));
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
+    const revoke = page.getByRole('button',{name:'撤销授权 /vol1/u/abc',exact:true});
+    await revoke.click();
+    await page.click('#size-confirm-cancel');
+    assert(grants.has('/vol1/u/abc'));
+    await revoke.click();
+    await page.click('#size-confirm-ok');
+    await revoke.waitFor({state:'detached'});
+    assert(!grants.has('/vol1/u/abc'));
+    assert(grants.has('/vol1/u/abcd'));
+    grants.clear(); admin = false;
+    await page.click('#grant-refresh');
+    await page.waitForSelector('#grant-list button',{state:'detached'});
+    await page.goto('http://yuzip.test/index.html?path=/vol1/u/来自文件管理器/doc.zip',{waitUntil:'networkidle'});
+    assert.equal(asked.at(-1),'/vol1/u/来自文件管理器/doc.zip');
+    assert.match(await page.textContent('#extract-chips'),/doc.zip/);
+    await page.goto('http://yuzip.test/index.html?path=/vol1/u/拒绝/doc.zip',{waitUntil:'networkidle'});
+    assert.equal(await page.textContent('#extract-chips'),'');
+    await page.fill('#open-path','/vol1/手输/in.zip');
+    await page.click('#btn-list');
+    await page.waitForSelector('#btn-extract:enabled');
+    assert(files.has('/vol1/手输/in.zip'));
+    await page.fill('#extract-dest','/vol1/指定输出');
+    if (await page.isChecked('#once-keep')) await page.uncheck('#once-keep');
+    const before = deleteChecks;
+    submitted = null;
+    denyDelete = true;
+    await page.click('#btn-extract');
+    await page.waitForSelector('#alert-modal:not([hidden])');
+    assert.match(await page.textContent('#alert-message'),/保留原包/);
+    assert.equal(deleteChecks,before + 1);
+    assert.equal(submitted,null);
+    assert(grants.has('/vol1/指定输出') && grants.has('/vol1/手输'));
+    await page.click('#alert-ok');
+    await page.check('#once-keep');
+    await Promise.all([page.waitForResponse('**/api/extract'), page.waitForResponse('**/api/jobs?**'),
+      page.click('#btn-extract')]);
+    assert.equal(deleteChecks,before + 1);
+    assert(submitted.options.keepOriginal);
+    console.log('PASS direct file and folder grants, manual input, old host, shared administration, revoke and delete preflight');
+    assert.deepEqual(errors,[]);
+    console.log('PASS four appearance combinations, reload, failed save, fnOS theme, cancel, vault, settings, 9 widths, keep original, 30k tree, paged search, selection, overwrite preview, recovery and mobile theme without event bus');
+  } finally {
+    await browser.close();
+  }
+})().catch(e => {console.error(e);process.exitCode = 1;});

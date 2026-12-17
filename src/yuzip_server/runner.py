@@ -1,11 +1,9 @@
 # —— 职责：子进程执行：进度累计、run7z、管道泵 ——
-
 import os
 import queue as _queue
 import subprocess
 import threading
 import time
-
 from . import config as _yz_config
 
 # 单次 7z 调用允许的最长无输出时间（停滞超时，非墙钟超时）。
@@ -61,10 +59,10 @@ class _ProgressLogAccumulator:
             return [line]
         return []
 
-def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progress_span=100, stdin_data=None):
+def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progress_span=100, listing=None, stdin_data=None):
     # -y 必须紧跟命令，否则 -- 之后会被当成文件名。
     cmd = [_yz_config.SEVENZ, args[0], "-y"] + args[1:]
-    _yz_http_helpers.log("run: %s" % _yz_vault.mask_secrets(cmd))
+    _yz_http_helpers.log("7z job=%s action=%s" % ((job or {}).get("id", "preview"), args[0] if args else "-"))
     timeout = timeout if timeout is not None else RUN7Z_TIMEOUT
     # 统一二进制块读取：capture_log=False 时不解析进度、整块累积；
     # capture_log=True 时用累加器解析 -bsp1 进度并还原日志行。
@@ -109,8 +107,8 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
             remaining = last[0] + timeout - time.monotonic()
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(cmd, timeout)
-            # 取消自检：兜底轮询保证 cancelled 置位后至多 0.5 秒内杀掉子进程。
-            if job is not None and job.get("cancelled"):
+            # 取消自检：/api/cancel 读进程表与这里写 job["proc"] 之间有窄竞态，轮询兜底保证 cancelled 置位后至多 0.5 秒内杀掉子进程。
+            if _cancelled(job):
                 proc.kill()
                 proc.wait()
                 raise RuntimeError("任务已取消")
@@ -125,6 +123,8 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
                 # 进度解析 + 退格日志行 + 尾巴防截断 + logbuf 封顶统一在累加器里。
                 for line in acc.feed(chunk):
                     _flush_line(line)
+            elif listing is not None:
+                listing.feed(chunk)
             else:
                 chunks.append(chunk)
         if acc is not None:
@@ -137,10 +137,12 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
         raise RuntimeError("7-Zip 处理停滞超时（超过 %d 秒没有任何输出）" % timeout)
     finally:
         _yz_core._job_update(job, proc=None, procs=[])
-    if job is not None and job.get("cancelled"):
+    if _cancelled(job):
         raise RuntimeError("任务已取消")
     if acc is not None:
         return proc.returncode, "\n".join(lines)
+    if listing is not None:
+        return proc.returncode, listing.finish()
     # text=True 模式默认转换换行符，这里保持同样输出口径。
     text = b"".join(chunks).decode("utf-8", "surrogateescape")
     return proc.returncode, text.replace("\r\n", "\n").replace("\r", "\n")
@@ -219,7 +221,7 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
                 remaining = _remaining()
                 if remaining <= 0:
                     _expired()
-                if job is not None and job.get("cancelled"):
+                if _cancelled(job):
                     _kill_all()
                     raise RuntimeError("任务已取消")
                 try:
@@ -253,3 +255,12 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
     finally:
         _yz_core._job_update(job, proc=None, procs=[])
     return "\n".join(lines)
+
+
+def _cancelled(job):
+    if job is None:
+        return False
+    event = job.get("_cancel_event")
+    if event and event.is_set():
+        job["cancelled"] = True
+    return job.get("cancelled")

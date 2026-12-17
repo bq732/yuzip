@@ -96,11 +96,17 @@ test('勾选目录后取消内层包，只提交剩余文件，重新勾选后�
   vm.runInContext(fs.readFileSync(file, 'utf8'), app, { filename: file });
   app.$('filelist').querySelectorAll = () => [];
   app.listing = { path: app.$('open-path').value, selected: [],
-    entries: [{ Path: 'dir/sub/a.zip' }, { Path: 'dir/sub/b.7z' }, { Path: 'other.txt' }] };
+    entries: [{ Path: 'dir/sub/a.zip' }, { Path: 'dir/sub/b.7z' }, { Path: 'other.txt' },
+      { Path: 'empty', Folder: true }] };
+  app.document.createElement = () => ({ dataset: {}, style: {}, appendChild() {}, setAttribute() {} });
   vm.runInContext(`
     treeRoot = buildEntryTree(listing.entries);
     const dir = treeRoot.children.get('dir');
     const child = dir.children.get('sub').children.get('b.7z');
+  `, app);
+  assert.equal(vm.runInContext("makeTreeRow(dir, 0)._sel.disabled", app), false);
+  assert.equal(vm.runInContext("makeTreeRow(treeRoot.children.get('empty'), 0)._sel.disabled", app), true);
+  vm.runInContext(`
     setNodeChecked(dir, true);
     setNodeChecked(child, false);
   `, app);
@@ -180,11 +186,82 @@ test('单包预览后可手动解压，探测期间增加第二个包不自动�
   const calls = [];
   app.api = async (url, method, data) => { calls.push({ url, data }); return {}; };
   app.startMonitor = () => {};
-  app.$('overwrite').checked = true;
-  app.$('auto-rename').checked = false;
+  app.$('policy').value = 'overwrite';
   await app.$('btn-extract').onclick();
   assert.deepEqual(calls.map(c => c.url), ['/api/batch-precheck', '/api/batch-extract']);
   assert.deepEqual([...calls[1].data.paths], ['/vol1/test.7z', '/vol1/another.zip']);
   assert.equal(calls[1].data.overwrite, true);
   assert.equal(calls[1].data.autoRename, false);
+});
+
+test('批次复用启用后由后台逐包验密，默认仍在预检时询问', async () => {
+  for (const share of [false, true]) {
+    const ctx = setup();
+    ctx.cfg.settings = { autoPassword: true, batchPassword: share };
+    ctx.extractSelection = () => ['/one.zip', '/two.zip'];
+    ctx.syncExtractMode = ctx.startMonitor = () => {};
+    const sent = [];
+    ctx.api = async (url, data, payload) => {
+      if (url === '/api/batch-precheck') return { needPassword: true };
+      assert.equal(url, '/api/batch-extract');
+      sent.push(payload);
+      return { ids: [] };
+    };
+    const pending = ctx.onBatchExtract();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ctx.asks.length, share ? 0 : 1);
+    if (!share) ctx.asks[0].ok('legacy', '');
+    await pending;
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].password, share ? '' : 'legacy');
+  }
+});
+
+test('任务列表区分等待密码、部分完成和完成', () => {
+  const ctx = setup();
+  const file = path.join(__dirname, '../src/app_modules/10-tasks.js');
+  vm.runInContext(fs.readFileSync(file, 'utf8'), ctx, { filename: file });
+  assert.equal(ctx.jobStatus({ passwordPrompt: {} }).text, '等待密码');
+  assert.equal(ctx.jobStatus({ done: true, ok: true, result: { nestedPartial: true } }).text, '部分完成');
+  assert.equal(ctx.jobStatus({ done: true, ok: true }).text, '完成');
+});
+
+test('主题跟随飞牛，手动固定时忽略宿主变化', async () => {
+  const ctx = setup();
+  let change;
+  ctx.app = { getPlatformConfig: async () => ({ theme: 'dark' }), $on: (event, fn) => {
+    assert.equal(event, 'os/theme'); change = fn;
+  } };
+  Object.assign(ctx, {setTimeout, clearTimeout});
+  ctx.window = ctx.document;
+  ctx.document.addEventListener = () => {};
+  ctx.document.documentElement = { dataset: {} };
+  for (const id of ['theme-icon', 'theme-toggle']) ctx.$(id).setAttribute = () => {};
+  const file = path.join(__dirname, '../src/app_modules/02-theme.js');
+  vm.runInContext(fs.readFileSync(file, 'utf8'), ctx);
+  await new Promise(resolve => setImmediate(resolve));
+  const state = ctx.document.documentElement.dataset;
+  assert.equal(state.theme, 'dark');
+  change('light'); assert.equal(state.theme, 'light');
+  ctx.$('theme-toggle').onclick(); change('light'); assert.equal(state.theme, 'dark');
+  ctx.$('theme-toggle').onclick(); change('dark'); assert.equal(state.theme, 'light');
+  ctx.$('theme-toggle').onclick(); assert.equal(state.theme, 'dark');
+});
+
+test('飞牛取消选择不补弹，接口失败仍可使用内置浏览器', async () => {
+  const ctx = setup();
+  ctx.grantBusy = false;
+  ctx.app = { pickFile: async () => [] };
+  const file = path.join(__dirname, '../src/app_modules/12-browser.js');
+  vm.runInContext(fs.readFileSync(file, 'utf8'), ctx);
+  let fallback = 0;
+  ctx.openBrowser = () => { fallback++; };
+  for (const cancel of [undefined, [], null, {code:-1}, 'cancel', {name:'AbortError'}, new Error('用户取消')]) {
+    ctx.app.pickFile = async () => { if (Array.isArray(cancel)) return cancel; throw cancel; };
+    await ctx.$('btn-pick').onclick();
+  }
+  assert.equal(fallback, 0);
+  ctx.app.pickFile = async () => { throw new Error('unsupported'); };
+  await ctx.$('btn-pick').onclick();
+  assert.equal(fallback, 1);
 });

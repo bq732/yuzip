@@ -1,14 +1,15 @@
 # —— 职责：列表解析与体积守卫：7z 列表、缓存、压缩比与预合并检查 ——
-
 import bisect
 import collections
 import hashlib
 import os
+import re
 import struct
 import subprocess
+import tempfile
 import threading
 import time
-
+import uuid
 from . import config as _yz_config
 
 def _pwd_arg(password):
@@ -16,36 +17,65 @@ def _pwd_arg(password):
     return _yz_settings.sevenz_password_arg(password or "")
 
 
-# 分片共用同一命名空间，sevenz_password_arg 直接用 settings 的定义。
-
 def _zip_listing_entries(zf):
     """把 zipfile 成员转换为统一的列表条目结构。"""
     return [{"Path": zi.filename, "Size": str(zi.file_size),
+             "Encrypted": "+" if zi.flag_bits & 1 else "-",
              "Folder": zi.is_dir(), "Attributes": "D" if zi.is_dir() else ""}
             for zi in zf.infolist()]
 
-def parse_7z_listing(out):
-    """解析 l -slt 的输出为成员条目，只取分隔行之后的分块。"""
-    entries, cur, started = [], {}, False
-    for line in out.splitlines():
+class _ListingParser:
+    """逐块处理 7-Zip 的 -slt 输出。保留未完的行、条目和有限错误上下文。"""
+    def __init__(self):
+        self.entries = []
+        self.current = {}
+        self.started = False
+        self.pending = self.head = self.tail = b""
+
+    def feed(self, data):
+        self.head = (self.head + data)[:8192]
+        self.tail = (self.tail + data)[-8192:]
+        lines = (self.pending + data).split(b"\n")
+        self.pending = lines.pop()
+        for line in lines:
+            self.line(line.decode("utf-8", "surrogateescape"))
+
+    def line(self, line):
         stripped = line.strip()
         if stripped.startswith("----------"):
-            started = True
-            cur = {}
-            continue
-        if not started:
-            continue
-        if not stripped:
-            if cur.get("Path"):
-                entries.append(cur)
-            cur = {}
-            continue
-        if "=" in line:
-            k, v = line.split("=", 1)
-            cur[k.strip()] = v.strip()
-    if cur.get("Path"):
-        entries.append(cur)
-    # Folder 字段在 24.x 输出 +/-、旧版输出 True/False，需显式解析。
+            self.started = True
+            self.current = {}
+        elif self.started:
+            if not stripped:
+                if self.current.get("Path"):
+                    self.entries.append(self.current)
+                self.current = {}
+            elif "=" in line:
+                key, value = line.split("=", 1)
+                self.current[key.strip()] = value.strip()
+
+    def finish(self):
+        self.line(self.pending.decode("utf-8", "surrogateescape"))
+        self.line("")
+        return (self.head + b"\n" + self.tail).decode("utf-8", "surrogateescape")
+
+
+def _stream_listing(args, job, stdin_data=None):
+    parser = _ListingParser()
+    rc, output = _yz_runner.run7z(args, job=job, capture_log=False, listing=parser, stdin_data=stdin_data)
+    return rc, output, _finish_listing(parser.entries)
+
+
+def parse_7z_listing(out):
+    parser = _ListingParser()
+    for line in out.splitlines():
+        parser.line(line)
+    parser.line("")
+    return _finish_listing(parser.entries)
+
+
+def _finish_listing(entries):
+    # 识别目录：-slt 的 Folder 字段在 24.x 输出 +/-，旧版输出 True/False；直接 bool("−") 会把所有文件误判为目录，导致体积守卫漏算、冲突统计为 0，故显式解析。
     for e in entries:
         attrs = e.get("Attributes", "") or ""
         folder = e.get("Folder")
@@ -85,10 +115,17 @@ def _list_cache_key(path, password="", forced_type=""):
         st = os.stat(path)
     except OSError:
         return None
+    parts = ()
+    if re.search(r"\.\d{3}$", path):
+        try:
+            parts = tuple(_yz_nested._original_identity(p) for p in _yz_splitstream.split_volume_parts(path) or ())
+        except (OSError, ValueError):
+            return None
     pwd = ""
     if password:
         pwd = hashlib.sha256(password.encode("utf-8", "surrogateescape")).hexdigest()[:16]
-    return (os.path.realpath(path), st.st_size, st.st_mtime_ns, pwd, forced_type or "")
+    return (os.path.realpath(path), st.st_size, st.st_mtime_ns, pwd, forced_type or "",
+            st.st_dev, st.st_ino, st.st_ctime_ns, parts)
 
 def _list_cache_get(key):
     if not key:
@@ -110,15 +147,19 @@ def _list_cache_put(key, entries):
     if not key or not entries or len(entries) > _LIST_CACHE_MAX_ENTRIES:
         return
     now = time.monotonic()
+    # 估计包含字段和路径的内存，限制超长文件名带来的缓存常驻量。
+    estimate = sum(512 + len(e.get("Path", "")) * 4 + len(e) * 64 for e in entries)
+    if estimate > 96 * 1024 * 1024:
+        return
     with _LIST_CACHE_LOCK:
-        _LIST_CACHE[key] = (now, [dict(e) for e in entries])
+        _LIST_CACHE[key] = (now, [dict(e) for e in entries], estimate)
         _LIST_CACHE.move_to_end(key)
         while len(_LIST_CACHE) > _LIST_CACHE_MAX_KEYS:
             _LIST_CACHE.popitem(last=False)
         total = sum(len(v[1]) for v in _LIST_CACHE.values())
-        while total > _LIST_CACHE_MAX_ENTRIES and _LIST_CACHE:
-            _oldest, _item = _LIST_CACHE.popitem(last=False)
-            total -= len(_item[1])
+        while _LIST_CACHE and (total > _LIST_CACHE_MAX_ENTRIES or sum(v[2] for v in _LIST_CACHE.values()) > 96 * 1024 * 1024):
+            _, evicted = _LIST_CACHE.popitem(last=False)
+            total -= len(evicted[1])
 
 # 解压前安全/体积判定缓存，超大归档免再整包解一遍。
 _LIST_VERDICTS = collections.OrderedDict()
@@ -136,6 +177,7 @@ def _verdict_get(key):
         if now - item[0] > _LIST_VERDICT_TTL:
             _LIST_VERDICTS.pop(key, None)
             return None
+        _LIST_VERDICTS.move_to_end(key)
         return item[1]
 
 def _verdict_put(key, total):
@@ -230,8 +272,7 @@ def _load_entries(path, job=None, password_arg="", forced_type=""):
             raise ValueError("密码不支持包含换行符或回车，请修改密码后重试")
         stdin_data = raw + b"\n"
     args += ["--", path]
-    _rc, out = _yz_runner.run7z(args, job=job, capture_log=False, stdin_data=stdin_data)
-    entries = parse_7z_listing(out)
+    _rc, out, entries = _stream_listing(args, job, stdin_data)
     if not entries and _yz_format.is_zip(path):
         try:
             with _yz_splitstream.zip_open(path) as zf:
@@ -321,8 +362,8 @@ def _split_direct_ok(path, job, password=None):
     """探测 7-Zip 能否从分卷首卷直接列出成员，以决定能否跳过合并。"""
     password_arg = _pwd_arg(password)
     cache = job.setdefault("_split_direct_cache", {}) if job is not None else None
-    cache_key = (path, password_arg)
-    if cache is not None and cache_key in cache:
+    cache_key = _list_cache_key(path, password_arg)
+    if cache is not None and cache_key is not None and cache_key in cache:
         return cache[cache_key]
     if _yz_format.tar_wrapper(path):
         return True
@@ -332,7 +373,7 @@ def _split_direct_ok(path, job, password=None):
         ok = bool(_load_entries(path, job, password_arg))
     except Exception:
         ok = False
-    if cache is not None:
+    if cache is not None and cache_key is not None:
         cache[cache_key] = ok
     return ok
 
@@ -391,10 +432,161 @@ def _tar_stream_size_guard(path, job=None, size_confirmed=False, members=None, s
             or "L" in (e.get("Attributes", "") or "").split()),
             size_confirmed=size_confirmed, members=members, fallback_size=fallback)
     except _yz_extract.SizeConfirmRequired as exc:
-        # 体积已知且安全时先记判定，确认后重跑免再解。
-        if not members and entries and len(entries) > 80000:
+        # 体积已知且安全，先记判定；用户确认后重跑不必再解一遍；仅在条目没进列表缓存时留判定，供超大归档免重复解包。
+        if not members and entries and len(entries) > _LIST_CACHE_MAX_ENTRIES:
             _verdict_put(key, exc.size_bytes)
         raise
-    if not members and entries and len(entries) > 80000:
+    if not members and entries and len(entries) > _LIST_CACHE_MAX_ENTRIES:
         _verdict_put(key, total)
     return total, entries
+
+
+# 目录引用仅保存已展示的成员路径。过期、文件替换或账号切换时拒绝提交。
+_SELECTIONS = collections.OrderedDict()
+_SELECTION_LOCK = threading.Lock()
+
+
+def _compact_listing(result, uid, paged=False):
+    entries = []
+    names = []
+    for e in result["entries"]:
+        row = {k: e[k] for k in ("Path", "Size") if k in e}
+        if _yz_extract._entry_is_folder(e):
+            row["Folder"] = True
+        if e.get("Garbled"):
+            row["Garbled"] = True
+        if e.get("FixedPath") and e["FixedPath"] != e.get("Path"):
+            row["FixedPath"] = e["FixedPath"]
+        names.append(None if row.get("Folder") else _normalize_member_path(row.get("FixedPath") or row.get("Path", "")))
+        entries.append(row)
+    result["entries"] = entries
+    result.pop("output", None)
+    if len(entries) < 1000:
+        return
+    token = uuid.uuid4().hex
+    identity = selection_identity(result["path"])
+    now = time.monotonic()
+    pages = None
+    if paged and len(entries) > 3000 and any(names):
+        indices = [i for i, name in enumerate(names) if name]
+        sizes = {i: int(entries[i].get("Size") or 0) for i in indices}
+        pages = (sizes, sorted(indices, key=lambda i: names[i].casefold()))
+        root, single = _yz_extract._top_folders(entries)
+        result.update(paged=True, fileCount=len(indices), totalBytes=sum(sizes.values()),
+                      outputRoot=root if single else _yz_extract._archive_stem(result["path"]))
+        result.update(_page(names, pages, {}))
+    with _SELECTION_LOCK:
+        estimate = sum(96 + 4 * len(name or "") for name in names) + (112 * len(indices) if pages else 0)
+        if estimate > 96 * 1024 * 1024:
+            raise ValueError("目录索引超过 96 MiB，请拆分归档")
+        _SELECTIONS[token] = (str(uid), identity, names, now + 1800, pages, estimate)
+        while len(_SELECTIONS) > 1 and (len(_SELECTIONS) > 24 or
+                sum(len(v[2]) for v in _SELECTIONS.values()) > 300000 or
+                sum(v[5] for v in _SELECTIONS.values()) > 96 * 1024 * 1024):
+            _SELECTIONS.popitem(last=False)
+    result["listingId"] = token
+
+
+def _resolve_selection(data, uid):
+    members = data.get("members")
+    if members is not None and (not isinstance(members, list) or
+                                any(not isinstance(x, str) or not x for x in members)):
+        raise ValueError("无效的成员选择")
+    if members == []:
+        raise ValueError("未选择解压成员")
+    if "listingId" in data:
+        data["_selection_identity"] = _selection_row(data, uid, data["listingId"])[1]
+    if "selection" not in data:
+        return
+    spec = data.pop("selection")
+    if (members is not None or not isinstance(spec, dict) or not isinstance(spec.get("ids"), list)
+            or type(spec.get("exclude", False)) is not bool):
+        raise ValueError("无效的成员选择")
+    row = _selection_row(data, uid, spec.get("id"))
+    ids, names = spec["ids"], row[2]
+    if any(type(i) is not int or not 0 <= i < len(names) or not names[i] for i in ids):
+        raise ValueError("无效的成员编号")
+    chosen = set(ids)
+    data["members"] = [name for i, name in enumerate(names)
+                       if name and ((i in chosen) != bool(spec.get("exclude")))]
+    if not data["members"]:
+        raise ValueError("未选择解压成员")
+    data["_selection_identity"] = row[1]
+
+
+def _filter_args(job, members, codec):
+    names = _yz_extract.member_filters(members, codec)
+    if sum(len(os.fsencode(x)) + 10 for x in names) < 96000:
+        return [], names
+    if any(isinstance(x, bytes) or "\n" in x or "\r" in x for x in names):
+        raise ValueError("选择过大且包含特殊编码或换行，请分批解压")
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="YuZip-members-",
+                                     delete=False) as out:
+        job.setdefault("tempfiles", []).append(out.name)
+        for name in names:
+            out.write(name + "\n")
+    return ["-scsUTF-8", "-i@" + out.name], []
+
+
+def check_targets(entries, members=None, job=None):
+    """先核对成员身份，再允许解压。按路径过滤的引擎无法区分同名成员。"""
+    wanted = {_normalize_member_path(n) for n in members} if members else None
+    seen = {}
+    for index, row in enumerate(entries or (), 1):
+        if _yz_extract._entry_is_folder(row):
+            continue
+        path = _normalize_member_path(row.get("FixedPath") or row.get("Path") or "")
+        if not path:
+            continue
+        if wanted is not None and path not in wanted:
+            parts = path.split("/")
+            if not any("/".join(parts[:i]) in wanted for i in range(1, len(parts))):
+                continue
+        if path in seen:
+            raise ValueError("包内路径重复（第 %d、%d 项）：%s。已停止并保留原包，请排除冲突项后再解压。" %
+                             (seen[path], index, path))
+        seen[path] = index
+    if job is not None and seen:
+        job["_expected_paths"] = set(seen)
+    return len(seen)
+
+
+def selection_identity(path):
+    identity = _yz_nested._original_identity(path)
+    if re.search(r"\.\d{3}$", path):
+        return (identity, tuple(_yz_nested._original_identity(p)
+                                for p in _yz_splitstream.split_volume_parts(path) or ()))
+    return identity
+
+
+def _selection_row(data, uid, key):
+    with _SELECTION_LOCK:
+        row = _SELECTIONS.get(str(key))
+    if (not row or row[0] != str(uid) or row[3] <= time.monotonic()
+            or row[1] is None or row[1] != selection_identity(data["path"])):
+        raise ValueError("归档已变化或目录已过期，请重新打开")
+    return row
+
+
+def _page(names, pages, data):
+    sizes, order = pages
+    term = str(data.get("query", "")).strip().casefold()
+    if term:
+        order = [i for i in order if term in names[i].casefold()]
+    if data.get("only"):
+        selected = set(data["ids"])
+        order = [i for i in order if (i in selected) != bool(data.get("exclude"))]
+    if data.get("sort") == "size":
+        order = sorted(order, key=sizes.get, reverse=True)
+    elif data.get("sort") == "type":
+        order = sorted(order, key=lambda i: os.path.splitext(names[i])[1].casefold())
+    offset = min(max(0, int(data.get("offset", 0))), max(0, (len(order)-1)//200*200))
+    return {"matched": len(order), "offset": offset, "entries": [
+        {"Path": names[i], "Size": sizes[i], "memberId": i} for i in order[offset:offset+200]]}
+
+
+def list_page(data, uid):
+    row = _selection_row(data, uid, data["listingId"])
+    if not row[4]:
+        raise ValueError("该归档无需分页")
+    return _page(row[2], row[4], data)

@@ -12,6 +12,7 @@ function invalidateListing() {
   if (listing) { listing = null; renderListing(); }
   
   renderExtractChips();
+  if (typeof resetOnceOptions === 'function') resetOnceOptions();
 }
 
 
@@ -28,7 +29,7 @@ async function doList(password, passwordEncoding) {
   const seq = listGuard.next();
   try {
     const result = await api('/api/list', 'POST', {
-      path, codepage: $('codepage').value,
+      path, paged: true, codepage: $('codepage').value,
       password: usePwd, passwordEncoding: useEnc
     }, 60000);
     // 丢弃迟到请求，避免覆盖新包列表
@@ -36,6 +37,7 @@ async function doList(password, passwordEncoding) {
     // 用输入框原值绑定（后端返回的是规范化路径）
     result.path = path;
     listing = result;
+    listing.selectAll = true;
     renderListing();
     // 后缀兜底需告知用户，避免误认为已确认
     if (listing.notice) toast(listing.notice);

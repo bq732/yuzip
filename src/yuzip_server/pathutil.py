@@ -1,9 +1,7 @@
 # —— 职责：路径校验与浏览：safe_path、recheck_path、stat_sources、browse_dirs、safe_join ——
-
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
-
 from . import config as _yz_config
 
 _IO_POOL = None
@@ -111,8 +109,8 @@ def authorized_roots(uid):
             add(home, "卷 %d · 用户目录" % number)
     return roots
 
-def browse_dirs(path, uid):
-    """列出 /volN/... 下的文件或文件夹供路径选择器使用。"""
+def browse_dirs(path, uid, *, offset=0, limit=0, query="", dirs_only=False):
+    """列出 /volN/... 下的文件或文件夹供路径选择器使用；允许卷根与用户主目录根本身。"""
     if not path:
         for vol in range(1, 10):
             guess = "/vol%d/%d" % (vol, int(uid)) if _yz_core.valid_uid(uid) else "/vol%d/1000" % vol
@@ -127,6 +125,8 @@ def browse_dirs(path, uid):
     real = os.path.realpath(path)
     if not _yz_config.VOL_RE.match(real) and not _yz_config.VOL_ROOT_RE.match(real):
         raise ValueError("路径指向存储区域之外")
+    if _yz_acl.acl_denied(real, uid, "read"):
+        raise ValueError("无权浏览此目录，请先在设置中添加授权")
     if not os.path.isdir(real):
         raise ValueError("不是目录: %s" % path)
     entries = []
@@ -135,11 +135,11 @@ def browse_dirs(path, uid):
         with os.scandir(real) as it:
             scanned = []
             for entry in it:
-                if entry.name.startswith("."):
+                if entry.name.startswith(".") or (query and query.casefold() not in entry.name.casefold()):
                     continue
                 try:
                     is_dir = entry.is_dir()
-                    if not (is_dir or entry.is_file()):
+                    if not (is_dir or (not dirs_only and entry.is_file())):
                         continue
                 except OSError:
                     continue
@@ -155,12 +155,17 @@ def browse_dirs(path, uid):
         return {"name": name, "path": child, "dir": is_dir}
 
     # ACL 查询是网络往返，大目录首次浏览串行会拖到数秒；小并发池摊平延迟。
-    todo = scanned
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 0 <= limit <= 200:
+        raise ValueError("无效的目录分页参数")
+    todo = scanned[offset:offset+limit] if limit else scanned
     if len(todo) > 1:
         entries = [e for e in _io_pool().map(_visible, todo) if e]
     else:
         entries = [e for e in (_visible(t) for t in todo) if e]
-    return {"path": real, "entries": entries}
+    result = {"path": real, "entries": entries}
+    if limit and offset + limit < len(scanned):
+        result["next"] = offset + limit
+    return result
 
 def safe_join(base, member, base_real=None):
     """把成员名拼接到 base 下，拒绝目录穿越/绝对路径；base_real 可由调用方预传入。"""
@@ -180,3 +185,16 @@ def safe_join(base, member, base_real=None):
         raise ValueError("压缩包包含越界路径: %s" % member)
     return target_real
 
+
+def unique_target(path, reserved=None):
+    """被占用时按 7-Zip 规则造不冲突的新名字；序号插在最后一个扩展名前（a.tar.gz → a.tar_1.gz），无扩展名或点开头时接末尾。"""
+    if (reserved is None or path not in reserved) and not os.path.exists(path):
+        return path
+    folder, name = os.path.split(path)
+    stem, ext = os.path.splitext(name)
+    number = 1
+    while True:
+        candidate = os.path.join(folder, "%s_%d%s" % (stem, number, ext))
+        if (reserved is None or candidate not in reserved) and not os.path.exists(candidate):
+            return candidate
+        number += 1

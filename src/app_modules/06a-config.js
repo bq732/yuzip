@@ -71,9 +71,15 @@ async function loadConfig() {
   syncArchiveFormatOptions();
 }
 
-function initFromUrl() {
+async function initFromUrl() {
   const p = new URLSearchParams(location.search).get('path');
   if (!p) return;
+  // 先申请再读取文件统计。等待时若用户改选，不启动来源于旧链接的任务。
+  if (cfg?.canRequestAccess) {
+    const seq = listGuard.next();
+    if (!await ensureAccess({files:[p]}) || !listGuard.isCurrent(seq) ||
+        extractSelection().length || $('panel-extract').hidden) return;
+  }
   // 只进 chip，输入框留空，避免把长路径摊在界面上
   addExtractPicked([p]);
   showTab('extract');
@@ -126,11 +132,14 @@ $('alert-ok').onclick = () => {
 
 // 按到达顺序排队，避免后到者覆盖回调导致串任务
 const confirmQueue = createCallbackQueue((item) => {
+  $('size-confirm-title').textContent = item.title || '体积超限提醒';
+  $('size-confirm-ok').textContent = item.action || '继续解压';
+  $('size-confirm-cancel').textContent = item.title ? '取消' : '取消解压';
   $('size-confirm-message').textContent = item.message;
   openModal('size-confirm-modal', '#size-confirm-ok');
 });
-function showConfirm(message, onOk, onCancel) {
-  confirmQueue.push({ message: message || '', onOk: onOk || null, onCancel: onCancel || null });
+function showConfirm(message, onOk, onCancel, title, action) {
+  confirmQueue.push({ title, action, message: message || '', onOk: onOk || null, onCancel: onCancel || null });
 }
 
 function settleConfirm(which) {
