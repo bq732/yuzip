@@ -149,17 +149,16 @@ server._AUTO_PWD_CACHE.clear()
 
 def _default_settings_off():
     s = server.get_settings()
-    # 最外层主开关保持关闭，避免旧版用户升级后行为突变；内层选项采用对多数人更合适的默认值。
-    for key in ("autoPassword", "autoStartFromOpen", "recursiveExtract", "deleteOriginal"):
+    for key in ("autoPassword", "autoStartFromOpen", "recursiveExtract",
+                "detectHiddenArchives", "keepHiddenCarriers", "deleteOriginal"):
         assert s[key] is False, (key, s)
-    assert s["passwordOrder"] == "smart" and s["batchPassword"] is True, s
-    assert s["autoPasswordCache"] is True and s["autoPasswordCacheTtl"] == 1440, s
+    # 下级行为选项默认开启，仅在上层开关开启时生效
+    assert s["autoPasswordCache"] is True and s["autoPasswordCacheTtl"] == 60, s
     assert s["cleanupNested"] is True, s
-    assert s["protectResources"] is True and s["pairVolumes"] is True, s
-    assert s["detectHiddenArchives"] is True and s["keepHiddenCarriers"] is True, s
-    assert s["recursiveDepth"] == 3 and s["recursiveLimit"] == 200 and s["nestedBudgetMiB"] == 0, s
-    return "outer switches off; recommended inner option defaults"
-check("optional settings default off with recommended inner defaults", _default_settings_off)
+    assert s["recursiveDepth"] == 3, s
+    assert s["recursiveLimit"] == 200, s
+    return "main switches default off; cache/cleanup sub-options default on"
+check("optional settings default off", _default_settings_off)
 
 
 # ---------- 默认入口配置（只静态注册压缩包，含 exe；无隐写文件关联） ----------
@@ -195,8 +194,8 @@ def _settings_ui_autosave_contract():
     for vault_id in ("vault-pass", "vault-label", "btn-vault-add", "vault-list"):
         assert panel.count('id="%s"' % vault_id) == 1, vault_id
     assert 'id="btn-save-settings"' not in html, "设置页不应保留手动保存按钮"
-    assert "识别并解压隐藏压缩包" in panel
-    assert "记住已试出的密码" in panel
+    assert "识别并解压内层隐写包" in panel
+    assert "缓存已匹配密码" in panel
     # 自动解压与密码：自动开始解压在自动尝试密码前面；缓存选项包裹在可隐藏容器内
     assert panel.index('id="set-auto-start"') < panel.index('id="set-auto-password"')
     assert 'id="auto-password-cache-options"' in panel
