@@ -36,7 +36,7 @@ def _resubmit_job(job, params, uid, **overrides):
     kind = job["kind"].lstrip("/")
     if kind.startswith("api/"):
         kind = kind[4:]
-    route_fn = {"extract": do_extract, "archive": do_archive}.get(kind)
+    route_fn = {"extract": do_extract, "archive": do_archive, "test": do_test_archive}.get(kind)
     if route_fn is None:
         raise ValueError("该任务类型不支持重试")
     submit_params = dict(params)
@@ -46,6 +46,10 @@ def _resubmit_job(job, params, uid, **overrides):
     if job.get("_retry_identity"):
         with JOBS_LOCK:
             JOBS[new_id].update(_retry_identity=job["_retry_identity"], _retry_nested=True)
+    if job.get("_volume_set"):
+        with JOBS_LOCK:
+            JOBS[new_id]["_volume_set"] = job["_volume_set"]
+        route_fn = do_volume_set
     submit_job(new_id, route_fn, submit_params)
     return new_id
 
@@ -62,7 +66,7 @@ def retry_job_with_password(jid, uid, password, encoding):
         if not job or job.get("ok") or not job.get("needPassword") or params is None:
             job = None
         else:
-            job.update(needPassword=False, error="密码已提交，任务已重新提交")
+            job.update(needPassword=False, params=None, error="密码已提交，任务已重新提交")
     if job is None:
         raise ValueError("该任务当前不接受密码重试")
     return _resubmit_job(job, params, uid, password=password,
@@ -126,7 +130,19 @@ class Handler(BaseHTTPRequestHandler):
                 error(self, 401, "缺少有效的网关用户身份")
                 return
         if path == "/api/jobs":
-            r = {"ok": True, "jobs": list_jobs(uid)}
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            compact = query.get("compact") == ["1"]
+            rows = list_jobs(uid, compact)
+            r = {"ok": True, "jobs": rows}
+            if compact:
+                limit = min(200, int(query.get("limit", ["40"])[0][:3])) if query.get("limit", [""])[0].isdigit() else 40
+                active = [j for j in rows if not j["done"] or not j["clearable"]]
+                history = [j for j in rows if j["clearable"]]
+                r.update(jobs=active + history[:limit], more=len(history) > limit)
+                if query.get("since"):
+                    r["ids"] = [j["id"] for j in r["jobs"]]
+                    r["jobs"] = [j for j in r["jobs"] if not j["clearable"]
+                                 or j["id"] not in query["since"][0].split(",")]
             r.update(job_queue_info())
             json_response(self, 200, r)
             return
@@ -205,7 +221,36 @@ class Handler(BaseHTTPRequestHandler):
         if not valid_uid(uid):
             error(self, 401, "缺少有效的网关用户身份")
             return
+        if not isinstance(data, dict):
+            error(self, 400, "请求必须为对象")
+            return
+        if "id" in data and not isinstance(data["id"], str):
+            error(self, 400, "无效的编号")
+            return
         data["uid"] = int(uid)
+        if path in ("/api/extract", "/api/test", "/api/archive", "/api/batch-extract"):
+            paths = data.get("paths")
+            count = len(paths) if path == "/api/batch-extract" and isinstance(paths, list) else 1
+            with JOBS_LOCK:
+                busy = sum(j.get("uid") == str(uid) and not j.get("done") for j in JOBS.values())
+            if busy + count > 200:
+                error(self, 429, "账号最多同时提交 200 项，请等待部分任务完成后再试")
+                return
+
+        if isinstance(data.get("password"), dict):
+            ref = data["password"].get("vaultId")
+            item = next((it for it in vault_list(uid) if it.get("id") == ref and ref), None)
+            if not item:
+                error(self, 400, "密码条目已失效，请重新选择")
+                return
+            data["password"] = item["password"]
+        data.pop("_selection_identity", None)
+        if path == "/api/extract":
+            try:
+                _resolve_selection(data, uid)
+            except (OSError, TypeError, KeyError, ValueError) as exc:
+                error(self, 400, str(exc))
+                return
 
         if path == "/api/settings":
             patch = {key: data[key] for key in FEATURE_DEFAULTS if key in data}
@@ -254,11 +299,18 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/jobs/clear":
+            selected = data.get("ids")
+            if selected is not None and (not isinstance(selected, list) or
+                                         any(not isinstance(i, str) for i in selected)):
+                error(self, 400, "无效的任务列表")
+                return
             with JOBS_LOCK:
-                for jid in [j for j, v in JOBS.items()
-                            if v.get("done") and str(v.get("uid")) == str(uid)]:
-                    JOBS.pop(jid, None)
-            json_response(self, 200, {"ok": True})
+                ids = [j for j, v in JOBS.items() if _clearable(v) and str(v.get("uid")) == str(uid)
+                       and (selected is None or j in selected)]
+                if not data.get("preview"):
+                    for jid in ids:
+                        JOBS.pop(jid, None)
+            json_response(self, 200, {"ok": True, "ids": ids})
             return
 
         if path == "/api/parallel":
@@ -276,6 +328,9 @@ class Handler(BaseHTTPRequestHandler):
             json_response(self, 200, {"ok": True, **job_queue_info()})
             return
 
+        if path in ("/api/batch-precheck", "/api/batch-extract") and isinstance(data.get("paths"), list) and len(data["paths"]) > 200:
+            error(self, 400, "单批最多 200 个外包，请分批提交")
+            return
         if path == "/api/batch-precheck":
             paths = data.get("paths")
             if not isinstance(paths, list) or not paths:
@@ -294,6 +349,9 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/batch-extract":
+            if data.get("members") is not None or "selection" in data:
+                error(self, 400, "批量解压不接受成员选择，请逐包选择")
+                return
             paths = data.get("paths")
             if not isinstance(paths, list) or not paths:
                 error(self, 400, "paths 必须是非空数组")
@@ -314,24 +372,46 @@ class Handler(BaseHTTPRequestHandler):
                 jid = new_job("extract", file_title, uid, params)
                 ids.append(jid)
                 requests.append(params)
-            batch = ExtractionBatch(uid, ids, get_settings(uid))
+            prefs = get_settings(uid)
+            opts = data.get("options")
+            if isinstance(opts, dict) and type(opts.get("recursiveExtract")) is bool:
+                prefs["recursiveExtract"] = opts["recursiveExtract"]
+            batch = ExtractionBatch(uid, ids, prefs)
             with JOBS_LOCK:
                 for jid in ids:
                     JOBS[jid]["_batch"] = batch
+                    JOBS[jid]["batchId"] = ids[0]
             for jid, params in zip(ids, requests):
                 submit_job(jid, do_extract, params)
             json_response(self, 202, {"ok": True, "ids": ids, "count": len(ids)})
+            return
+
+        if path == "/api/prioritize":
+            jid = data.get("id")
+            with JOBS_LOCK:
+                job = JOBS.get(jid) if isinstance(jid, str) else None
+                own = job and job.get("uid") == str(uid)
+            moved = False
+            if own:
+                with PARALLEL_LOCK:
+                    queued = next((v for v in _JOB_QUEUE if v[0] == jid), None)
+                    if queued:
+                        _JOB_QUEUE.remove(queued)
+                        _JOB_QUEUE.appendleft(queued)
+                        moved = True
+            json_response(self, 200, {"ok": True, "moved": moved})
             return
 
         if path == "/api/cancel":
             jid = data.get("id", "")
             with JOBS_LOCK:
                 job = JOBS.get(jid)
-                if job and job.get("uid") is not None and str(job["uid"]) != str(uid):
+                if job and (job.get("done") or (job.get("uid") is not None and str(job["uid"]) != str(uid))):
                     job = None
+                if job:
+                    job["cancelled"] = True
                 procs = list(job.get("procs") or []) if job else []
                 proc = job.get("proc") if job else None
-            _job_update(job, cancelled=True)
             wait = job.get("_pwd_wait") if job else None
             if wait is not None and wait.get("event") is not None:
                 try:
@@ -351,6 +431,8 @@ class Handler(BaseHTTPRequestHandler):
                     _job_update(job, done=True, finished=time.time(),
                                 error="任务已取消", queued=False)
             if removed:
+                _activity.set()
+                _job_pop(job, "params")
                 _finish_batch_job(job)
             if proc and proc not in procs:
                 procs.append(proc)
@@ -388,7 +470,7 @@ class Handler(BaseHTTPRequestHandler):
                     job = None
                 elif action in ("cancel", "cancelled"):
                     # 兼容两种写法：前端发 "cancelled"、历史接口/测试用 "cancel"，二者都表示取消。
-                    job.update(confirmResolved="cancelled", cancelled=True,
+                    job.update(confirmResolved="cancelled", cancelled=True, params=None,
                                error="任务已取消", done=True, finished=time.time(),
                                needConfirm=False)
                 else:
@@ -406,6 +488,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 error(self, 400, str(exc))
                 return
+            _job_pop(job, "params")
             json_response(self, 200, {"ok": True, "action": "continued", "id": new_id})
             return
 
@@ -437,6 +520,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 with _HEAVY_API:
                     result, _auto_src = auto_list_with_password(job, data)
+                    _compact_listing(result, uid)
             except PasswordRequired as exc:
                 error(self, 401, str(exc), needPassword=True)
                 return
@@ -464,7 +548,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/browse":
             try:
-                result = browse_dirs(data.get("path") or "", uid)
+                result = browse_dirs(data.get("path") or "", uid, offset=data.get("offset", 0),
+                                     limit=data.get("limit", 0), query=str(data.get("query") or ""),
+                                     dirs_only=bool(data.get("dirsOnly")))
             except Exception as exc:
                 error(self, 400, str(exc))
                 return
@@ -487,6 +573,31 @@ class Handler(BaseHTTPRequestHandler):
                 existed = False
                 if action == "list":
                     items = vault_list(uid)
+                elif action == "import":
+                    incoming = data.get("items")
+                    if not isinstance(incoming, list) or not (0 < len(incoming) <= VAULT_MAX):
+                        raise ValueError("无效的密码库或条目数量")
+                    with VAULT_LOCK:
+                        db = _vault_load()
+                        items = db.setdefault(_vault_key(uid), [])
+                        seen = {it["password"] for it in items}
+                        for row in incoming:
+                            if (not isinstance(row, dict) or not isinstance(row.get("password"), str)
+                                    or not row["password"] or not isinstance(row.get("label"), str)):
+                                raise ValueError("条目格式错误")
+                            if row["password"] not in seen:
+                                items.append(dict(id=uuid.uuid4().hex[:10], label=row["label"], password=row["password"]))
+                                seen.add(row["password"])
+                        if len(items) > VAULT_MAX:
+                            raise ValueError("导入后超过容量，未保存")
+                        _vault_save(db)
+                elif action == "reveal":
+                    item = next((it for it in vault_list(uid) if it["id"] == data.get("id")), None)
+                    if not item:
+                        error(self, 404, "密码条目已失效")
+                    else:
+                        json_response(self, 200, {"ok": True, "password": item["password"]})
+                    return
                 elif action == "save":
                     pwd = data.get("password")
                     # API 边界校验类型：非字符串会让 _vault_enc 原样返回而明文落盘。
@@ -502,7 +613,7 @@ class Handler(BaseHTTPRequestHandler):
                         error(self, 400, "密码必须是非空字符串")
                         return
                     if not vault_update(uid, data.get("id"), pwd,
-                                        data.get("label")):
+                                        data.get("label"), merge=False):
                         error(self, 400, "没有找到要修改的密码条目")
                         return
                     items = vault_list(uid)
@@ -513,17 +624,14 @@ class Handler(BaseHTTPRequestHandler):
                     error(self, 400, "未知操作: %s" % action)
                     return
             except Exception as exc:
-                error(self, 500, "密码库操作失败: %s" % exc)
+                error(self, 400 if isinstance(exc, ValueError) else 500, "密码库操作失败: %s" % exc)
                 return
-            # 密码只会回传给拥有该密码的网关用户。
-            safe = [{"id": it.get("id"), "label": it.get("label"),
-                     "password": it.get("password")}
-                    for it in items]
-            json_response(self, 200, {"ok": True, "items": safe,
+            safe = [{"id": it.get("id"), "label": it.get("label")} for it in items]
+            json_response(self, 200, {"ok": True, "items": safe, "capacity": VAULT_MAX,
                                       "existed": existed})
             return
 
-        routes = {"/api/extract": do_extract, "/api/archive": do_archive}
+        routes = {"/api/extract": do_extract, "/api/archive": do_archive, "/api/test": do_test_archive}
         fn = routes.get(path)
         if not fn:
             error(self, 404, "未知接口")
@@ -630,6 +738,9 @@ def main():
         os.unlink(SOCKET_PATH)
     os.makedirs(os.path.dirname(SOCKET_PATH), exist_ok=True)
     server = UnixServer(SOCKET_PATH, Handler)
+    _restore_interrupted()
+    threading.Thread(target=_activity_writer, daemon=True).start()
+    threading.Thread(target=_history_maintenance, daemon=True).start()
     os.chmod(SOCKET_PATH, SOCKET_MODE)
     log("serving %s on %s (www=%s, socket mode=%o)" % (GATEWAY_PREFIX, SOCKET_PATH, WWW_DIR, SOCKET_MODE))
     # fnOS stop 发 SIGTERM（cmd-main 等 5 秒才 SIGKILL）：转成 KeyboardInterrupt 走既有优雅退出，给运行中任务几秒收尾。
@@ -641,6 +752,8 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        _checkpoint()
+        _flush_vault_hits()
         _terminate_job_procs()
         server.server_close()
         if os.path.exists(SOCKET_PATH):

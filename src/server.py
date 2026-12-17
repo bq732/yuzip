@@ -76,6 +76,7 @@ _FRAGMENTS = (
     "listing.py",
     "jobs.py",
     "splitstream.py",
+    "commit.py",
     "extract.py",
     "batch.py",
     "nested.py",

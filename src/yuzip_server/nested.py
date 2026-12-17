@@ -101,10 +101,12 @@ def _cleanup_nested_archive(arc, allowed_new_files):
             if p != arc and re.match(
                     r"^" + re.escape(base) + r"\.part\d+\.rar$", p, re.I):
                 targets.append(p)
+    if not all(_still_owned(p, allowed) for p in targets):
+        return 0
     removed = 0
     for p in targets:
         try:
-            if os.path.isfile(p) and not os.path.islink(p):
+            if _still_owned(p, allowed) and os.path.isfile(p):
                 os.unlink(p)
                 removed += 1
         except OSError:
@@ -285,6 +287,8 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
         ok = cycle = False
         try:
             try:
+                if not _still_owned(arc, parent_new_files):
+                    raise RuntimeError("文件已改变，保留并跳过")
                 cycle = _nested_cycle(job, arc, stats["ancestors"])
                 if cycle:
                     raise RuntimeError("检测到与祖先相同的压缩包，已停止递归")
@@ -315,7 +319,7 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
             failed = bool(stats["failed"] and stats["failed"][-1][0] == arc)
             reason = stats["failed" if failed else "skipped"][-1][1]
             _nested_detail(job, stats, arc, depth, "failed" if failed else "skipped",
-                           reason, retry=not cycle)
+                           reason, retry=not cycle and _still_owned(arc, parent_new_files))
             _job_log(job, "内层压缩包未解开，保持原样：%s" % rel)
             continue
         if sub_result.get("partial") or sub_result.get("skipped") or not sub_result.get("files"):
@@ -346,7 +350,7 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
                 stats["ancestors"].append(arc)
                 try:
                     child_ok = _run_nested_level(job, eff_params, next_candidates, depth + 1,
-                                                 settings, stats, set(sub_new or ()))
+                                                 settings, stats, sub_new)
                 finally:
                     stats["ancestors"].pop()
         if job.get("cancelled"):
@@ -355,6 +359,9 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
         outcome = "已解压，保留载体" if keep_carrier else "已解压，保留中间包"
         if child_ok and settings.get("cleanupNested") and not keep_carrier:
             removed = _cleanup_nested_archive(arc, parent_new_files)
+            if not removed:
+                child_ok = False
+                stats["skipped"].append((arc, "文件已改变或清理失败"))
             if removed:
                 outcome = "已解压并清理"
                 stats["cleaned"].append(arc)
@@ -392,7 +399,7 @@ def _apply_post_extract_options(job, params, result, new_files, settings, origin
                 len(candidates), max_depth))
             try:
                 _run_nested_level(job, params, candidates, 1, settings, stats,
-                                  set(new_files or ()), protected)
+                                  new_files, protected)
             except RuntimeError as exc:
                 if job.get("cancelled") or "已取消" in str(exc):
                     raise

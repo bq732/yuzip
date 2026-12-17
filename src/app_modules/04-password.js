@@ -35,7 +35,8 @@ async function askPassword(desc, onOk, mode, onCancel, opts) {
   const clearBtn = $('pwd-clear');
   if (clearBtn) clearBtn.hidden = true;
   const prefill = archiveMode ? (archivePwd || '') : ((opts && opts.prefill) || '');
-  $('pwd-input').value = prefill;
+  $('pwd-input').value = typeof prefill === 'string' ? prefill : '';
+  $('pwd-saved').value = '';
   pwdClearAllowed = !!(archiveMode || (opts && opts.canClear));
   syncPwdClear();
   const pwdEnc = $('pwd-encoding');
@@ -78,7 +79,8 @@ async function askPassword(desc, onOk, mode, onCancel, opts) {
       sel.appendChild(opt0);
       for (const v of vault) {
         const o = document.createElement('option');
-        o.value = v.password;
+        o.value = v.id;
+        o.selected = prefill?.vaultId === v.id;
         o.textContent = v.label || '未命名';
         sel.appendChild(o);
       }
@@ -89,6 +91,8 @@ async function askPassword(desc, onOk, mode, onCancel, opts) {
   });
 }
 function closePrompt() {
+  $('pwd-input').value = '';
+  $('pwd-saved').value = '';
   closeModal('pwd-modal');
   const canceled = pending; pending = null;
   if (canceled && canceled._onCancel) canceled._onCancel();
@@ -109,23 +113,26 @@ $('pwd-clear').onclick = () => {
   syncPwdClear();
   $('pwd-input').focus();
 };
+$('pwd-input').addEventListener('input', () => { $('pwd-saved').value = ''; });
 $('pwd-saved').onchange = () => {
-  const v = $('pwd-saved').value;
-  if (v) { $('pwd-input').value = v; syncPwdClear(); }
+  $('pwd-input').value = '';
+  syncPwdClear();
 };
 $('pwd-ok').onclick = () => {
-  const pwd = $('pwd-input').value;
-  
+  const ref = $('pwd-saved').value;
+  const pwd = ref ? { vaultId: ref } : $('pwd-input').value;
   const canEmpty = !!pending && (pending._mode === 'archive'
     || !!(pending._opts && pending._opts.canClear));
   if (!pwd && !canEmpty) { toast('请输入密码'); return; }
   const encoding = $('pwd-encoding') ? $('pwd-encoding').value : '';
   const saveToVault = !!($('pwd-save-wrap') && !$('pwd-save-wrap').hidden && $('pwd-save').checked);
   const fn = pending;
+  $('pwd-input').value = '';
+  $('pwd-saved').value = '';
   closeModal('pwd-modal'); pending = null;
   if (fn) fn(pwd, encoding);
   
-  if (saveToVault && pwd) {
+  if (saveToVault && pwd && !ref) {
     
     savePassword(pwd, vaultTimeLabel()).then((r) => {
       if (r && r.existed) toast('该密码已在密码库中');

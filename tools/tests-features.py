@@ -1405,6 +1405,183 @@ def _batch_cancel_and_origin():
 check("cancel queued item, ignore unrelated volumes and cap details", _batch_cancel_and_origin)
 
 
+def _transaction_contract():
+    base = Path(fresh_dir(ROOT + "/transaction"))
+    target = base / "target"
+    target.mkdir(parents=True)
+    other = make_zip(str(base / "original.zip"), [("foreign.txt", b"unchanged")])
+    path = make_zip(str(base / "target.zip"), [("own.txt", b"own")])
+    settings(7010, recursiveExtract=True, cleanupNested=True)
+    commit = server._commit_stage
+    def concurrent(*a, **kw):
+        (target / "concurrent.zip").write_bytes(Path(other).read_bytes())
+        return commit(*a, **kw)
+    with patch.object(server, "_commit_stage", concurrent):
+        server.do_extract(job(), dict(path=path, uid=7010))
+    assert (target / "concurrent.zip").exists() and not (target / "concurrent").exists()
+    for i in range(2):
+        (target / str(i)).write_text("old")
+    stage = base / "stage"
+    stage.mkdir()
+    for i in range(2):
+        (stage / str(i)).write_text("new")
+    original = os.replace
+    def failure(src, dest):
+        if str(src) == str(target / "1"):
+            raise OSError("injected")
+        return original(src, dest)
+    with patch.object(server.os, "replace", failure), patch.object(server.os, "walk",
+            return_value=[(str(stage), [], ["0", "1"])]):
+        raises(OSError, lambda: commit(dict(final=str(target), single=False), str(stage), job(), True))
+    assert all((target / str(i)).read_text() == "old" for i in range(2))
+    assert not list(base.glob(".yuzip-restore-*"))
+check("only committed files recurse and overwrite errors roll back", _transaction_contract)
+
+
+def _selection_contract():
+    uid = 7011
+    base = Path(fresh_dir(ROOT + "/byid"))
+    base.mkdir()
+    names = ["report-%04d-" % i + "a" * 91 + ".txt" for i in range(1050)]
+    path = make_zip(str(base / "large.zip"), [(n,b"1") for n in names])
+    settings(uid)
+    h = _FakeHandler("/api/list", dict(path=path), str(uid))
+    server.Handler.do_POST(h)
+    listing = h.response_json()
+    assert "output" not in listing and "CRC" not in listing["entries"][0]
+    spec = {"id": listing["listingId"], "exclude": True, "ids": [1]}
+    data = dict(uid=uid, path=path, selection=spec)
+    raises(ValueError, lambda: server._resolve_selection(data.copy(), uid+1))
+    raises(ValueError, lambda: server._resolve_selection(dict(members=[]), uid))
+    server._resolve_selection(data, uid)
+    assert len(data["members"]) == len(names)-1
+    j = job()
+    result = server.do_extract(j, data)
+    assert result["files"] == len(names)-1, result
+    assert not (base/"large"/listing["entries"][1]["Path"]).exists()
+    for tmp in j.get("tempfiles", []):
+        server._unlink_quiet(tmp)
+    assert server.do_test_archive(job(), dict(uid=uid, path=path))["note"]
+    Path(path).touch()
+    raises(ValueError, lambda: server._resolve_selection(dict(path=path, selection=spec), uid))
+check("compact listing, exclude ids, 7z listfile, stale/empty selection and test", _selection_contract)
+
+
+def _vault_boundary():
+    uid = 7012
+    with patch.object(server, "VAULT_MAX", 2):
+        for val in ("pw-1", "pw-2"):
+            server.vault_remember(uid, val)
+        raises(ValueError, lambda: server.vault_remember(uid, "pw-3"))
+        h = _FakeHandler("/api/vault", dict(action="list"), str(uid))
+        server.Handler.do_POST(h)
+        items = h.response_json()["items"]
+        assert len(items) == 2 and not any("password" in it for it in items)
+        for who in (uid, uid+1):
+            h = _FakeHandler("/api/vault", dict(action="reveal", id=items[0]["id"]), str(who))
+            server.Handler.do_POST(h)
+            assert h.code == (200 if who == uid else 404)
+check("vault capacity, list privacy and account boundary", _vault_boundary)
+
+
+def _history_contract():
+    uid = 7013
+    for flag in ("ok", "needPassword", "needConfirm", "partial", "error"):
+        jid = server.new_job("extract", flag, uid)
+        j = server.JOBS[jid]
+        j.update(done=True, queued=False, finished=time.time(), ok=flag in ("ok","partial"))
+        if flag == "partial":
+            j.update(result={"partial":True})
+        else:
+            j[flag] = True
+    preview = _FakeHandler("/api/jobs/clear", {"preview": True}, str(uid))
+    server.Handler.do_POST(preview)
+    assert len(server.list_jobs(uid)) == 5
+    h = _FakeHandler("/api/jobs/clear", {}, str(uid))
+    server.Handler.do_POST(h)
+    assert {j["title"] for j in server.list_jobs(uid)} == {"needPassword","needConfirm","partial","error"}
+    assert all(not j["log"] for j in server.list_jobs(uid, True))
+check("clear completed retains unresolved history", _history_contract)
+
+
+def _slot_contract():
+    uid = 7014
+    ready, release, ran = threading.Event(), threading.Event(), threading.Event()
+    def waiting(job, params):
+        with server._yield_slot(job):
+            ready.set()
+            assert release.wait(6)
+    def follow(job, params):
+        ran.set()
+    with patch.object(server,"heavy_limit",return_value=1), patch.object(server,"job_slot_kind",return_value="heavy"):
+        ids = [server.new_job("extract", title, uid) for title in ("a","b")]
+        try:
+            server.submit_job(ids[0], waiting, {})
+            assert ready.wait(3)
+            server.submit_job(ids[1], follow, {})
+            assert ran.wait(3)
+        finally:
+            release.set()
+        assert all(j["ok"] for j in _await_jobs(ids, uid))
+check("single worker releases quota during user interaction", _slot_contract)
+
+def _streaming_listing():
+    doc = "7z\r\n----------\r\nPath = 图像\r\nFolder = +\r\n\r\nPath = 图像/a.png\r\nSize = 7"
+    raw = doc.encode()
+    for step in (1, 7, len(raw)):
+        parser = server._ListingParser()
+        for pos in range(0, len(raw), step):
+            parser.feed(raw[pos:pos+step])
+        parser.finish()
+        rows = server._finish_listing(parser.entries)
+        assert rows == server.parse_7z_listing(doc) and rows[0]["Size"] == 7
+check("streaming listing preserves split UTF-8, folders and pending lines", _streaming_listing)
+
+
+def _interruption_contract():
+    uid = 8127
+    with patch.object(server, "_active_file", os.path.join(ROOT, "active.json")):
+        jid = server.new_job("extract", "sensitive-name", uid, {"password": "secret-data"})
+        server._checkpoint()
+        raw = Path(server._active_file).read_text()
+        assert jid in raw and "sensitive-name" not in raw and "secret-data" not in raw
+        server.JOBS.pop(jid)
+        server._restore_interrupted()
+        (view,) = server.list_jobs(uid, True)
+        assert view["done"] and view["state"] == "interrupted" and not view["ok"]
+        assert server.job_view(view["id"], uid + 1) is None
+        assert not os.path.exists(server._active_file)
+check("restart reports interruption without replaying or keeping parameters", _interruption_contract)
+
+
+def _volume_reservation():
+    a, b = job(), job()
+    a["_slot"] = b["_slot"] = "heavy"
+    with patch.object(server.os, "statvfs") as vfs:
+        vfs.return_value.f_bavail = server.EXTRACT_FREE_MARGIN + 1000
+        vfs.return_value.f_frsize = 1
+        try:
+            server._check_free_space(ROOT, 700, a)
+            raises(server.ExtractLimitExceeded, lambda: server._check_free_space(ROOT, 400, b))
+            server._release_space(a)
+            server._check_free_space(ROOT, 400, b)
+        finally:
+            server._release_space(a)
+            server._release_space(b)
+check("concurrent extraction reserves and releases space by device", _volume_reservation)
+
+
+def _failed_member():
+    folder = Path(fresh_dir(os.path.join(ROOT, "failed-member")))
+    folder.mkdir()
+    (folder / "bad").write_bytes(b"bad")
+    error = server._inspect_7z_errors("ERROR: CRC Failed in encrypted file. Wrong password? : bad")
+    assert error["has_pw_hint"] and error["failed"] == ["bad"]
+    assert not server._successful_files(str(folder), error["failed"])
+    (folder / "ok").write_bytes(b"a")
+    assert server._successful_files(str(folder), error["failed"]) == 1
+check("failed password must not count a damaged staged member", _failed_member)
+
 server._AUTO_PWD_CACHE.clear()
 print("\n%d pass, %d fail" % (len(ok), len(fail)))
 if fail:

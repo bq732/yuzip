@@ -131,6 +131,22 @@ def _vault_enc(text):
     cipher = _vault_ctr_xor(key, iv, data)
     return "enc:" + base64.b64encode(iv + cipher).decode("ascii")
 
+_pending_hits = {}
+_hit_timer = None
+
+
+def _flush_vault_hits():
+    global _hit_timer
+    with VAULT_LOCK:
+        _hit_timer = None
+        if not _pending_hits:
+            return
+        try:
+            _vault_save(_vault_load())
+        except (OSError, ValueError, TypeError):
+            log("无法保存密码库使用统计")
+
+
 def _vault_load():
     """读库并把密码解成明文，兼容旧版未加密的条目。"""
     try:
@@ -146,6 +162,14 @@ def _vault_load():
         for it in items:
             if isinstance(it, dict) and "password" in it:
                 it["password"] = _vault_dec(it["password"])
+    for owner, items in data.items():
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            pending = _pending_hits.get((owner, item.get("id")))
+            if pending:
+                item["hits"] = int(item.get("hits") or 0) + pending[0]
+                item["lastHit"] = pending[1]
     return data
 
 def _vault_save(data):
@@ -172,6 +196,7 @@ def _vault_save(data):
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(stored, fh, ensure_ascii=False, indent=2)
     os.replace(tmp, VAULT_FILE)
+    _pending_hits.clear()
     try:
         os.chmod(VAULT_FILE, 0o600)
     except OSError:
@@ -202,15 +227,17 @@ def vault_remember(uid, password, label=""):
                 break
         is_new = entry is None
         if is_new:
+            if len(items) >= VAULT_MAX:
+                raise ValueError("密码库已满，请先整理已有条目")
             entry = {"id": uuid.uuid4().hex[:10], "password": password,
                      "label": (label or "未命名").strip()}
             items.append(entry)
-        data[key] = items[-VAULT_MAX:]
+        data[key] = items
         _vault_save(data)
     # 返回是否新建，界面据此区分「已存入」与「已存在」。
     return is_new
 
-def vault_update(uid, entry_id, password, label):
+def vault_update(uid, entry_id, password, label, *, merge=True):
     """按条目 id 修改密码或备注；密码不能为空，且改后不能与别的条目重复。"""
     password = password if password is not None else ""
     if not password:
@@ -226,9 +253,9 @@ def vault_update(uid, entry_id, password, label):
                 break
         if target is None:
             return False
-        # 与别的条目重复时删掉那条，避免重复密码。
-        items = [it for it in items
-                 if it is target or not (isinstance(it, dict) and it.get("password") == password)]
+        if not merge and any(it is not target and it.get("password") == password for it in items):
+            raise ValueError("该密码已存在，请保留或手动删除重复条目")
+        items = [it for it in items if it is target or it.get("password") != password]
         if target.get("password") != password:
             target.pop("hits", None)
             target.pop("lastHit", None)
@@ -260,9 +287,13 @@ def _record_vault_hit(uid, cand, settings):
             data = _vault_load()
             for item in data.get(_vault_key(uid), []):
                 if item.get("password") == cand["password"]:
-                    item["hits"] = int(item.get("hits") or 0) + 1
-                    item["lastHit"] = time.time()
-                    _vault_save(data)
+                    global _hit_timer
+                    key = (_vault_key(uid), item["id"])
+                    _pending_hits[key] = (_pending_hits.get(key, (0,))[0] + 1, time.time())
+                    if _hit_timer is None:
+                        _hit_timer = threading.Timer(2, _flush_vault_hits)
+                        _hit_timer.daemon = True
+                        _hit_timer.start()
                     break
     except (OSError, ValueError, TypeError):
         log("无法保存密码库使用统计")

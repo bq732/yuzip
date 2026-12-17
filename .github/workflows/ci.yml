@@ -121,3 +121,18 @@ jobs:
           python3 tools/test_split_bigfile.py
           python3 tools/tests-uninstall.py
           python3 tools/test_trim_python.py
+
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: 验证主题、文件选择、移动端操作与大目录反选
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/yuzip-ui" --no-save --ignore-scripts playwright@1.62.1
+          export NODE_PATH="$RUNNER_TEMP/yuzip-ui/node_modules"
+          "$NODE_PATH/.bin/playwright" install --with-deps chromium
+          node tools/test_browser.cjs

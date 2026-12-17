@@ -92,7 +92,7 @@ def authorized_roots(uid):
             add(home, "卷 %d · 用户目录" % number)
     return roots
 
-def browse_dirs(path, uid):
+def browse_dirs(path, uid, *, offset=0, limit=0, query="", dirs_only=False):
     """列出 /volN/... 下的文件或文件夹供路径选择器使用；允许卷根与用户主目录根本身。"""
     if not path:
         for vol in range(1, 10):
@@ -116,11 +116,11 @@ def browse_dirs(path, uid):
         with os.scandir(real) as it:
             scanned = []
             for entry in it:
-                if entry.name.startswith("."):
+                if entry.name.startswith(".") or (query and query.casefold() not in entry.name.casefold()):
                     continue
                 try:
                     is_dir = entry.is_dir()
-                    if not (is_dir or entry.is_file()):
+                    if not (is_dir or (not dirs_only and entry.is_file())):
                         continue
                 except OSError:
                     continue
@@ -136,13 +136,18 @@ def browse_dirs(path, uid):
         return {"name": name, "path": child, "dir": is_dir}
 
     # ACL 查询是网络往返，大目录首次浏览串行会拖到数秒；小并发池摊平延迟。
-    todo = scanned
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 0 <= limit <= 200:
+        raise ValueError("无效的目录分页参数")
+    todo = scanned[offset:offset+limit] if limit else scanned
     if len(todo) > 1:
         with ThreadPoolExecutor(max_workers=min(ACL_POOL_SIZE, len(todo))) as pool:
             entries = [e for e in pool.map(_visible, todo) if e]
     else:
         entries = [e for e in (_visible(t) for t in todo) if e]
-    return {"path": real, "entries": entries}
+    result = {"path": real, "entries": entries}
+    if limit and offset + limit < len(scanned):
+        result["next"] = offset + limit
+    return result
 
 def safe_join(base, member, base_real=None):
     """将一个压缩包成员拼接到 base 下，拒绝目录穿越/绝对路径；base_real 可由批量调用方预先算好传入，避免逐成员重复 realpath(base)。"""

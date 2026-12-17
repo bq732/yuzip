@@ -37,7 +37,8 @@ class ExtractionBatch:
                 session.passwords = passwords
             with JOBS_LOCK:
                 for jid, parts in children:
-                    JOBS[jid].update(_volume_set=(parts, self.incomplete), _batch=session)
+                    JOBS[jid].update(_volume_set=(parts, self.incomplete), _batch=session,
+                                     params={"uid": int(self.owner), "threads": 0})
         for jid, _ in children:
             submit_job(jid, do_volume_set, {"uid": int(self.owner), "threads": 0})
 
@@ -87,10 +88,12 @@ def _password_turn(job, batch):
     if batch is None:
         yield
         return
-    while not batch.prompt.acquire(timeout=0.25):
+    if not batch.prompt.acquire(blocking=False):
         _job_update(job, stage="等待本批次密码验证")
-        if job.get("cancelled"):
-            raise RuntimeError("任务已取消")
+        with _yield_slot(job):
+            while not batch.prompt.acquire(timeout=0.25):
+                if job.get("cancelled"):
+                    raise RuntimeError("任务已取消")
     try:
         yield
     finally:
@@ -159,7 +162,7 @@ def _check_volume_set(parts, uid):
 
 def do_volume_set(job, params):
     """只将本批次的分卷复制到独立目录，避免 7-Zip 读到同目录中的历史文件。"""
-    parts, incomplete = job.pop("_volume_set")
+    parts, incomplete = job["_volume_set"]
     if incomplete:
         raise ValueError("批次中有未完成的任务，已停止配对并保留来源")
     uid = params["uid"]
@@ -167,7 +170,9 @@ def do_volume_set(job, params):
     folder = os.path.dirname(paths[0])
     if acl_denied(folder, uid, "write"):
         raise ValueError("首卷所在目录不可写")
-    _check_free_space(folder, sum(os.path.getsize(p) for p in paths), job=job)
+    estimate = sum(os.path.getsize(p) for p in paths)
+    _job_log(job, "分卷暂存预计最多占用 " + _human_bytes(estimate))
+    _check_free_space(folder, estimate, job=job)
     stage = tempfile.mkdtemp(prefix=".yuzip-stage-", dir=folder)
     _temp_journal_add(stage)
     try:
@@ -176,6 +181,14 @@ def do_volume_set(job, params):
             _job_update(job, stage="暂存分卷 %d/%d" % (i + 1, len(paths)))
             target = os.path.join(stage, os.path.basename(path))
             with open(path, "rb") as src, open(target, "xb") as dest:
+                # 支持写时复制的文件系统上使用独立快照，其他卷继续隔离复制。
+                try:
+                    import fcntl
+                    fcntl.ioctl(dest.fileno(), 0x40049409, src.fileno())  # Linux FICLONE
+                    continue
+                except (ImportError, OSError):
+                    dest.seek(0)
+                    dest.truncate()
                 while True:
                     if job.get("cancelled"):
                         raise RuntimeError("任务已取消")
@@ -187,14 +200,12 @@ def do_volume_set(job, params):
         first = os.path.join(stage, os.path.basename(paths[0]))
         if not detect_format(first):
             raise ValueError("首卷内容未识别，已保留所有分卷")
-        params.update(path=first, dest=folder, autoRename=True)
+        params = dict(params, path=first, dest=folder, autoRename=True)
         job["_retry_nested"] = True
-        try:
-            result = do_extract(job, params)
-        except SizeConfirmRequired as exc:
-            # 临时组合目录随任务释放，不能用普通任务的路径重提。
-            raise ValueError("分卷合计超出单包限制，请手动集中分卷再解压") from exc
+        _release_space(job)
+        result = do_extract(job, params)
         result["note"] = (result.get("note") or "") + " 已配对 %d 卷，保留来源文件" % len(paths)
         return result
     finally:
+        _release_space(job)
         _discard_stage(stage)

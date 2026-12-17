@@ -13,7 +13,6 @@ async function pickInto(target, directory, multiple) {
     
     picked = await app.pickFile({ multiple: !!multiple, directory: !!directory });
   } catch (e) {
-    
     if (pickerCancelled(e)) return PICK_CANCELLED;
     toast('飞牛选择器不可用，已切换至内置浏览器');
     return PICK_FAILED;
@@ -30,7 +29,8 @@ async function pickInto(target, directory, multiple) {
       target.value = '';
       refreshSources();
     } else {
-      target.value = [...new Set(picked)].join(', ');
+      target.value = picked[0];
+      target.dispatchEvent(new Event('input',{bubbles:true}));
     }
   }
   return picked[0];
@@ -41,7 +41,22 @@ let browsePath = '';
 let browseMulti = false;
 let browseDirOnly = false;
 let browseSelection = new Set();
+const browseRecent = [];
+function renderPickedPaths() {
+  const box = $('browse-picked');
+  box.replaceChildren();
+  box.hidden = !browseSelection.size;
+  for (const path of browseSelection) {
+    const remove = document.createElement('button');
+    remove.type = 'button'; remove.className = 'ghost';
+    remove.title = path; remove.textContent = path + ' ×';
+    remove.setAttribute('aria-label', '取消选中 ' + path);
+    remove.onclick = () => { browseSelection.delete(path); refreshBrowseRows(); };
+    box.appendChild(remove);
+  }
+}
 function refreshBrowseRows() {
+  renderPickedPaths();
   // 只更新勾选态，避免丢滚动位
   for (const b of document.querySelectorAll('#browse-list .browse-item')) {
     const path = b.dataset.browsePath;
@@ -63,7 +78,7 @@ function renderBrowseRoots() {
   const box = $('browse-quick');
   const list = $('browse-quick-list');
   if (!box || !list) return;
-  const roots = (cfg && cfg.browseRoots) || [];
+  const roots = [...(cfg?.browseRoots || []), ...browseRecent.map(path => ({path,label:'最近 · ' + path.split('/').pop()}))];
   list.innerHTML = '';
   if (!roots.length) { box.hidden = true; return; }
   box.hidden = false;
@@ -82,40 +97,60 @@ async function openBrowser(target, startPath, multi, isDir) {
   browseMulti = !!multi;
   browseDirOnly = !!isDir;
   browseSelection = new Set(
-    browseMulti ? target.value.split(',').map(s => s.trim()).filter(Boolean) : []
+    browseMulti ? target.value.split(/\r?\n|,\s*(?=\/vol\d+\/)/).map(s => s.trim()).filter(Boolean) : []
   );
   $('browse-hint').hidden = !browseMulti;
   $('browse-current-folder').hidden = !browseMulti;
   $('browse-ok').textContent = browseMulti ? '确定' : '选择此路径';
   // 起点取首段路径的父目录，别整串按 / 切
-  const first = target.value.split(',')[0].trim();
+  const first = target.value.split(/\r?\n|,\s*(?=\/vol\d+\/)/)[0].trim();
   browsePath = (startPath || (first ? first.split('/').slice(0, -1).join('/') : '') || (cfg && cfg.home) || '');
+  renderPickedPaths();
   renderBrowseRoots();
   openModal('browse-modal', '#browse-path');
   await renderBrowser(browsePath);
 }
-async function renderBrowser(path) {
+let searchTimer;
+async function renderBrowser(path, offset=0, query='') {
+  clearTimeout(searchTimer);
   const seq = ++browseSeq;
-  $('browse-list').textContent = '加载中…';
+  if (!offset) $('browse-list').textContent = '加载中…';
   try {
-    const r = await api('/api/browse', 'POST', { path: path || '' });
+    const r = await api('/api/browse', 'POST', { path: path || '', offset, limit: 120, query, dirsOnly:browseDirOnly });
     if (seq !== browseSeq) return;  // 丢弃乱序回包，只渲染最后一次点击的目录
     browsePath = r.path;
+    if (r.path && !browseRecent.includes(r.path)) {
+      browseRecent.unshift(r.path);
+      browseRecent.length = Math.min(5, browseRecent.length);
+    }
     $('browse-path').value = r.path;
     $('btn-browse-current-folder').textContent =
       '选择当前文件夹：' + (r.path.split('/').pop() || r.path);
-    $('browse-crumb').textContent = r.path;
-    const list = $('browse-list'); list.innerHTML = '';
+    $('browse-search').value = query;
+    const crumb = $('browse-crumb');
+    crumb.replaceChildren();
+    let prefix = '';
+    for (const part of r.path.split('/').filter(Boolean)) {
+      const segment = document.createElement('button');
+      prefix += '/' + part;
+      const dest = prefix;
+      segment.textContent = part; segment.className = 'ghost';
+      segment.onclick = () => renderBrowser(dest);
+      crumb.append(' / ', segment);
+    }
+    const list = $('browse-list');
+    if (!offset) list.innerHTML = '';
+    list.querySelector('.browse-next')?.remove();
     // 卷根之上不可浏览，省略「上级目录」以免请求越界
     const parent = r.path.lastIndexOf('/') > 0 ? r.path.slice(0, r.path.lastIndexOf('/')) : '';
-    if (parent) {
+    if (parent && !offset) {
       const up = document.createElement('button');
       up.className = 'browse-item browse-up'; up.type = 'button';
       up.textContent = '↑ 上级目录';
       up.onclick = () => renderBrowser(parent);
       list.appendChild(up);
     }
-    if (!r.entries.length) {
+    if (!r.next && !r.entries.length && !list.querySelector("[data-browse-name]")) {
       const empty = document.createElement('p'); empty.className = 'muted empty';
       empty.textContent = '此目录下没有可访问的文件或文件夹'; list.appendChild(empty);
     }
@@ -180,6 +215,13 @@ async function renderBrowser(path) {
       }
       list.appendChild(b);
     }
+    if (r.next) {
+      const more = document.createElement('button');
+      more.className = 'ghost browse-next';
+      more.textContent = '加载更多';
+      more.onclick = () => { more.disabled = true; renderBrowser(r.path,r.next,query); };
+      list.appendChild(more);
+    }
   } catch (err) {
     if (seq !== browseSeq) return;
     $('browse-list').innerHTML = '';
@@ -195,6 +237,8 @@ $('btn-browse-current-folder').onclick = () => {
   refreshBrowseRows();
 };
 function closeBrowseModal() {
+  clearTimeout(searchTimer);
+  ++browseSeq;
   closeModal('browse-modal'); browseTarget = null; browseDirOnly = false; browseSelection.clear();
 }
 $('browse-cancel').onclick = closeBrowseModal;
@@ -203,7 +247,7 @@ $('browse-ok').onclick = () => {
   if (browseMulti) {
     
     if (typed && typed !== browsePath) {
-      for (const p of typed.split(',').map(s => s.trim()).filter(Boolean)) {
+      for (const p of typed.split(/\r?\n|,\s*(?=\/vol\d+\/)/).map(s => s.trim()).filter(Boolean)) {
         browseSelection.add(p);
       }
     }
@@ -220,7 +264,7 @@ $('browse-ok').onclick = () => {
         browseTarget.value = '';
         invalidateListing();
       } else if (browseTarget) {
-        const existing = browseTarget.value.split(',').map(s => s.trim()).filter(Boolean);
+        const existing = browseTarget.value.split(/\r?\n|,\s*(?=\/vol\d+\/)/).map(s => s.trim()).filter(Boolean);
         browseTarget.value = [...new Set([...existing, ...picked])].join(', ');
       }
     }
@@ -231,6 +275,7 @@ $('browse-ok').onclick = () => {
   }
   // 单选/多选写回后都刷新展示，勿只对单选生效
   if (browseTarget === $('open-path') && !browseMulti) invalidateListing();
+  if (browseTarget && !browseMulti) browseTarget.dispatchEvent(new Event('input',{bubbles:true}));
   closeBrowseModal();
 };
 
@@ -254,3 +299,10 @@ for (const [btnId, target, isDir, multi] of [
     btn.onclick = () => openBrowser(target, '', multi, isDir);
   }
 }
+
+$('browse-search').oninput = () => {
+  const query = $('browse-search').value.trim();
+  ++browseSeq;
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => renderBrowser(browsePath,0,query),220);
+};

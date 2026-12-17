@@ -116,6 +116,15 @@ def nearest_existing(path):
         cur = parent
     return cur
 
+_SPACE_LOCK = threading.Lock()
+_SPACE = {}
+
+
+def _release_space(job):
+    with _SPACE_LOCK:
+        _SPACE.pop(id(job), None)
+
+
 def _check_free_space(dest, need_bytes, job=None):
     """解压前检查目标盘剩余空间（预估体积 + 元数据/并发预留），不足即中止；取 dest 最近存在祖先的 statvfs，不可用时不阻断、交给写入报错。"""
     try:
@@ -124,8 +133,14 @@ def _check_free_space(dest, need_bytes, job=None):
         return
     free = st.f_bavail * st.f_frsize   # 非 root 可用空间才算数
     need = need_bytes + EXTRACT_FREE_MARGIN
-    if free >= need:
-        return
+    # 按文件系统共享预留。只在解压尝试期间占用，等密码和开始内层包前归还。
+    device = os.stat(nearest_existing(dest)).st_dev
+    with _SPACE_LOCK:
+        free -= sum(n for key, (dev, n) in _SPACE.items() if dev == device and key != id(job))
+        if free >= need:
+            if job is not None and job.get("_slot"):
+                _SPACE[id(job)] = (device, need_bytes)
+            return
     msg = ("目标磁盘剩余空间不足：需要约 %s（含 %s 预留），当前仅剩 %s，"
            "已中止解压，请先清理磁盘或更换输出目录"
            % (_human_bytes(need), _human_bytes(EXTRACT_FREE_MARGIN),

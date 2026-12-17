@@ -52,10 +52,10 @@ class _ProgressLogAccumulator:
             return [line]
         return []
 
-def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progress_span=100):
+def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progress_span=100, listing=None):
     # -y 必须紧跟命令，否则 -- 之后会被当成文件名。
     cmd = [SEVENZ, args[0], "-y"] + args[1:]
-    log("run: %s" % mask_secrets(cmd))
+    log("7z job=%s action=%s" % ((job or {}).get("id", "preview"), args[0] if args else "-"))
     timeout = timeout if timeout is not None else RUN7Z_TIMEOUT
     # 统一用二进制块读取：capture_log=False 时不解析进度、整块累积（逐行解析在 2 万条目时占 57% 耗时）；
     # capture_log=True 时用累加器解析 -bsp1 进度（退格刷新取末段、正则取百分比、块间尾部防截断）并还原日志行。
@@ -110,6 +110,8 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
                 # 进度解析 + 退格日志行 + 尾巴防截断 + logbuf 封顶统一在累加器里。
                 for line in acc.feed(chunk):
                     _flush_line(line)
+            elif listing is not None:
+                listing.feed(chunk)
             else:
                 chunks.append(chunk)
         if acc is not None:
@@ -126,6 +128,8 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
         raise RuntimeError("任务已取消")
     if acc is not None:
         return proc.returncode, "\n".join(lines)
+    if listing is not None:
+        return proc.returncode, listing.finish()
     # text=True 模式默认转换换行符，这里保持同样输出口径。
     text = b"".join(chunks).decode("utf-8", "surrogateescape")
     return proc.returncode, text.replace("\r\n", "\n").replace("\r", "\n")

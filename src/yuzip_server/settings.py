@@ -5,7 +5,14 @@ SETTINGS_FILE = os.environ.get("YUZIP_SETTINGS_FILE") or os.path.join(
 SETTINGS_LOCK = threading.RLock()
 
 # 默认值：主功能开关默认关闭；下级行为选项（缓存、成功后清理、层数/数量）默认开启，仅在上层开关开启后生效。
+_PREF_CHOICES = {
+    "defaultFormat": ("7z", "zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "gz", "bz2", "xz"),
+    "defaultLevel": ("6", "1", "3", "9"),
+    "defaultPolicy": ("rename", "skip", "overwrite"),
+    "defaultThreads": ("0", "1", "2", "4", "8", "16"),
+}
 FEATURE_DEFAULTS = {
+    **{key: values[0] for key, values in _PREF_CHOICES.items()},
     "autoPassword": False,       # 自动尝试密码：当前输入按设定编码 + 密码库（UTF-8）
     "autoPasswordCache": True,   # 缓存已匹配密码（仅内存，按压缩包；仅 autoPassword 开启时生效）
     "autoPasswordCacheTtl": 60,  # 缓存有效期（分钟，1-1440）
@@ -35,6 +42,8 @@ class NestedPasswordSkipped(RuntimeError):
 
 
 def _coerce_setting(key, value):
+    if key in _PREF_CHOICES and value in _PREF_CHOICES[key]:
+        return value
     if key == "passwordOrder" and value in ("saved", "recent", "frequent", "smart"):
         return value
     if key in _BOOL_KEYS:

@@ -147,7 +147,7 @@ function setNodeChecked(node, checked) {
   if (delta) for (let p = node._parent; p; p = p._parent) p._checkedCount += delta;
   for (const n of touched) updateRowState(n);
   for (let p = node._parent; p; p = p._parent) updateRowState(p);
-  syncTreeHeader();
+  if (filteredTree) renderTree(); else syncTreeHeader();
 }
 
 function applyRowState(row, node) {
@@ -180,6 +180,11 @@ function syncTreeHeader() {
     selAll.checked = all;
     selAll.indeterminate = any && !all;
   }
+  if (filteredTree) {
+    const hits = flatRows.filter(([n]) => nodeState(n) === 'checked').length;
+    selAll.checked = hits > 0 && hits === flatRows.length;
+    selAll.indeterminate = hits > 0 && hits < flatRows.length;
+  }
   syncExtractMode();
   updateSelCount();
 }
@@ -188,7 +193,7 @@ function makeTreeRow(node, depth, sel) {
   row.className = 'file-row tree-row';
   row.dataset.path = node.path;
   row.dataset.depth = depth;
-  row.style.paddingLeft = (6 + depth * 16) + 'px';
+  row.style.paddingLeft = (6 + Math.min(7, depth) * 16) + 'px';
   // 缓存行内引用，避免勾选/展开时再 querySelector 整树
   if (!sel) { sel = document.createElement('input'); sel.type = 'checkbox'; }
   const emptyDir = node.folder && !node._leafTotal;
@@ -212,10 +217,10 @@ function makeTreeRow(node, depth, sel) {
   row.appendChild(tog);
   const name = document.createElement('span');
   name.className = 'file-name' + (node.folder ? ' folder' : '') + (node.entry && node.entry.Garbled ? ' bad' : '');
-  name.textContent = node.name;
+  name.textContent = filteredTree ? node.path : node.name;
   
   name.title = node.path || node.name;
-  name.onclick = () => { if (sel.disabled) return; sel.checked = !sel.checked; sel.onchange(); };
+  name.onclick = () => { if (node.children.size) return toggleTreeNode(node); if (sel.disabled) return; sel.checked = !sel.checked; sel.onchange(); };
   row.appendChild(name);
   const sz = document.createElement('span'); sz.className = 'file-size muted';
   sz.textContent = humanSize(node._size || 0);
@@ -225,76 +230,86 @@ function makeTreeRow(node, depth, sel) {
   return row;
 }
 
+let flatRows = [], filteredTree = false, firstRow = -1;
+const ROW_HEIGHT = 46;
 function sortKids(node) {
-  const kids = [...node.children.values()];
-  kids.sort((a, b) => (b.folder - a.folder) || NAME_COLLATOR.compare(a.name, b.name));
-  return kids;
+  const order = $('tree-sort').value;
+  const ext = n => n.name.split('.').pop();
+  return [...node.children.values()].sort((a,b) =>
+    Number(!!b.folder) - Number(!!a.folder) ||
+    (order === 'size' ? b._size - a._size : order === 'type' ? NAME_COLLATOR.compare(ext(a), ext(b)) : 0) ||
+    NAME_COLLATOR.compare(a.name,b.name));
 }
-
-// 只重画该子树、复用勾选缓存，避免几万条时整树重建/O(全树)重算
-
 function toggleTreeNode(node) {
   node._expanded = !node._expanded;
-  const fl = $('filelist');
-  const row = node._row;
-  if (!row || !fl.contains(row)) { renderTree(); return; }
-  const depth = Number(row.dataset.depth || 0);
-  
-  let next = row.nextElementSibling;
-  while (next && next.classList.contains('tree-row') && Number(next.dataset.depth) > depth) {
-    const victim = next; next = next.nextElementSibling; victim.remove();
-  }
-  const tog = row.querySelector('.tree-toggle');
-  if (tog) {
-    tog.textContent = node._expanded ? '▾' : '▸';
-    tog.setAttribute('aria-label', (node._expanded ? '折叠 ' : '展开 ') + node.name);
-  }
-  if (!node._expanded || !node.children.size) return;
-  const frag = document.createDocumentFragment();
-  const stack = [];
-  for (const c of sortKids(node).reverse()) stack.push([c, depth + 1]);
-  while (stack.length) {
-    const [n, d] = stack.pop();
-    frag.appendChild(makeTreeRow(n, d));
-    if (n.children.size && n._expanded) {
-      for (const c of sortKids(n).reverse()) stack.push([c, d + 1]);
-    }
-  }
-  if (next) fl.insertBefore(frag, next); else fl.appendChild(frag);
+  renderTree();
 }
-
-// 显式栈代替递归防深目录爆栈；先攒 DocumentFragment 再入 DOM 减少重排
-
-function renderTree() {
-  const fl = $('filelist'); const top = fl.scrollTop;
-  fl.innerHTML = '';
-  const frag = document.createDocumentFragment();
-  
-  const stack = [];
-  for (const c of sortKids(treeRoot).reverse()) stack.push([c, 0]);
+function paintTree() {
+  const fl = $('filelist');
+  const start = Math.max(0, Math.min(flatRows.length - 48, Math.floor(fl.scrollTop / ROW_HEIGHT) - 12));
+  if (firstRow === start) return;
+  firstRow = start;
+  const stop = Math.min(flatRows.length, start + Math.max(48, Math.ceil(fl.clientHeight / ROW_HEIGHT) + 24));
+  const spacer = n => {
+    const el = document.createElement('div');
+    el.style.height = n * ROW_HEIGHT + 'px';
+    return el;
+  };
+  for (const row of fl.querySelectorAll('.tree-row')) {
+    const node = treeNodes.get(row.dataset.path);
+    if (node) node._row = null;
+  }
+  const fragment = document.createDocumentFragment();
+  fragment.append(spacer(start));
+  for (let i = start; i < stop; i++) fragment.append(makeTreeRow(...flatRows[i]));
+  fragment.append(spacer(flatRows.length - stop));
+  if (!flatRows.length) fragment.append('没有匹配的文件');
+  fl.replaceChildren(fragment);
+}
+function renderTree(reset = false) {
+  if (!treeRoot) return;
+  const fl = $('filelist');
+  const term = $('tree-search').value.trim().toLowerCase();
+  const only = $('tree-only').checked;
+  filteredTree = !!(term || only);
+  flatRows = []; firstRow = -1;
+  const stack = sortKids(treeRoot).reverse().map(n => [n,0]);
   while (stack.length) {
     const [node, depth] = stack.pop();
-    frag.appendChild(makeTreeRow(node, depth));
-    if (node.children.size && node._expanded) {
-      for (const c of sortKids(node).reverse()) stack.push([c, depth + 1]);
+    if (!filteredTree) flatRows.push([node,depth]);
+    else if (!node.folder && node.path.toLowerCase().includes(term) && (!only || nodeState(node) === 'checked')) {
+      flatRows.push([node,0]);
+    }
+    if (node.children.size && (filteredTree || node._expanded)) {
+      for (const c of sortKids(node).reverse()) stack.push([c,depth+1]);
     }
   }
-  fl.appendChild(frag);
-  fl.scrollTop = top;
-  
+  $('select-label').textContent = filteredTree ? '全选结果' : '全选';
+  if (reset) fl.scrollTop = 0;
+  paintTree();
   syncTreeHeader();
 }
+$('filelist').onscroll = () => { if (treeRoot) paintTree(); };
+$('tree-search').oninput = $('tree-sort').onchange = $('tree-only').onchange = () => renderTree(true);
+for (const id of ['tree-expand','tree-collapse']) $(id).onclick = () => {
+  for (const node of treeNodes.values()) node._expanded = id === 'tree-expand';
+  $('tree-search').value = '';
+  $('tree-only').checked = false;
+  renderTree(true);
+};
 
 function renderListing() {
   if (!listing) {
     syncListCardMode();
+    flatRows = []; filteredTree = false;
     treeRoot = null;
     treeNodes = new Map();
     treeCountsStale = false;
+    $('panel-extract').classList.remove('compact-source');
     $('filelist').innerHTML = '';
     $('list-summary').textContent = '';
     syncExtractMode();
-    $('sel-count').textContent = '未选择时解压全部内容';
+    $('sel-count').textContent = '';
     return;
   }
   if (!(listing.selected instanceof Set)) listing.selected = new Set(listing.selected || []);
@@ -315,11 +330,16 @@ function renderListing() {
   } else if (listing.suggestCodepage && !$('codepage').value) {
     toast('检测到乱码文件名，可在「文件名编码」里选择 GBK 后重新打开');
   }
+  $('tree-search').value = '';
+  $('tree-only').checked = false;
+  $('fallback-note').hidden = !listing.fromSuffix;
   treeRoot = buildEntryTree(listing.entries);
+  $('panel-extract').classList.add('compact-source');
+  updateDestination();
   const total = totalExtractSize();
   const sizeText = total ? ' · 解压后共 ' + humanSize(total) : '';
   $('list-summary').textContent = `${listing.count} 项${fmt}${sizeText}`;
-  renderTree();
+  renderTree(true);
 }
 
 function updateSelCount() {
@@ -328,11 +348,22 @@ function updateSelCount() {
     if (listing.selectAll) n = (treeRoot && treeRoot._leafTotal) || 0;
     else if (listing.selected) n = listing.selected instanceof Set ? listing.selected.size : listing.selected.length;
   }
-  $('sel-count').textContent = n ? `已选 ${n} 项` : '未选择时解压全部内容';
+  let size = 0;
+  if (listing?.selectAll) size = totalExtractSize();
+  else if (listing) for (const p of listing.selected || []) size += treeNodes.get(p)?._size || 0;
+  $('sel-count').textContent = '已选 ' + n + ' / ' + (treeRoot?._leafTotal || 0) + ' 项 · ' + humanSize(size);
 }
 $('sel-all').onchange = () => {
   if (!listing || !treeRoot) return;
   const checked = $('sel-all').checked;
+  if (filteredTree) {
+    if (listing.selectAll) listing.selected = new Set(allTreePaths());
+    listing.selectAll = false;
+    for (const [n] of flatRows) checked ? listing.selected.add(n.path) : listing.selected.delete(n.path);
+    initTreeSelection(treeRoot);
+    renderTree();
+    return;
+  }
   listing.selected = new Set();
   listing.selectAll = checked;
   treeCountsStale = !checked;

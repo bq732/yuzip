@@ -120,14 +120,21 @@ function collectSettingsPatch() {
 let settingsSaveChain = Promise.resolve();
 let latestSettingsPatch;
 async function saveFeatureSettings(patch) {
+  $('save-state').textContent = '正在保存…';
   try {
     const r = await api('/api/settings', 'POST', patch);
     cfg = cfg || {};
     if (r && r.settings) cfg.settings = r.settings;
     else cfg.settings = patch;
+    if (latestSettingsPatch === patch) {
+      $('save-state').textContent = '已保存';
+      resetOnceOptions();
+    }
   } catch (e) {
     if (latestSettingsPatch === patch) {
       renderSettingsForm();
+      $('save-state').textContent = '未保存，点击重试';
+      $('save-state').onclick = () => { if (patch === latestSettingsPatch) saveFeatureSettings(patch).then(renderSettingsForm); };
       toast('保存设置失败: ' + e.message);
     }
   }

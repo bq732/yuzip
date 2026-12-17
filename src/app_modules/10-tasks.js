@@ -59,16 +59,18 @@ function describe(j) {
     const main = parts.join('，');
     return r.note ? `${main}；${r.note}` : main;
   }
-  return '完成';
+  return r.note || '完成';
 }
 
 function jobStatus(j) {
+  if (j.state === 'interrupted') return { text: '已中断', cls: 'failed' };
+  if (j.state === 'committing') return { text: '提交中', cls: 'running' };
   if (j.queued && !j.done) return { text: '排队中', cls: 'queued' };
   if (!j.done && j.passwordPrompt) return { text: '等待密码', cls: 'queued' };
   if (!j.done) return { text: '进行中', cls: 'running' };
   if (j.confirmResolved === 'continued') return { text: '已继续', cls: 'done' };
   if (j.confirmResolved === 'cancelled' || j.cancelled || (j.error && j.error.indexOf('已取消') >= 0)) return { text: '已停止', cls: 'cancelled' };
-  if (j.ok && (j.result?.nestedPartial || j.result?.partial)) return { text: '部分完成', cls: 'partial' };
+  if (j.ok && (j.result?.nestedPartial || j.result?.partial || j.result?.skipped)) return { text: '部分完成', cls: 'partial' };
   if (j.ok) return { text: '完成', cls: 'done' };
   if (j.needConfirm) return { text: '待确认', cls: 'queued' };
   if (j.needPassword) return { text: '需要密码', cls: 'failed' };
@@ -83,18 +85,39 @@ function fmtElapsed(sec) {
 }
 
 function taskMetaText(j) {
+  if (j.state === 'waiting' && j.expiresAt) {
+    return '请在 ' + new Date(j.expiresAt * 1000).toLocaleTimeString() + ' 前处理';
+  }
   const pct = Math.round(j.progress || 0);
   let s = '';
-  if (!j.done && j.stage) s += j.stage + ' · ';
+  if (j.result?.nestedPartial) return '已解开 ' + (j.result.nestedCount || 0) + ' / ' + (j.result.nestedTotal || '—') + ' 个内层包';
+  if (j.queued) return '等待执行名额';
   s += pct + '%';
   if (j.started) s += ' · 用时 ' + fmtElapsed(j.elapsed);
-  if (!j.done) s += ' · 正在处理，可随时停止';
+  if (j.batchId) s += ' · 批次 ' + j.batchId.slice(-5);
   return s;
 }
 
 function renderNestedDetails(row, j) {
   const result = j.result;
-  if (!result?.nestedDetails?.length || row.querySelector('.nested-details')) return;
+  if (!result?.nestedTotal || row.querySelector('.nested-details')) return;
+  if (!result.nestedDetails) {
+    if (row.querySelector('.load-details')) return;
+    const btn = document.createElement('button');
+    btn.className = 'ghost load-details';
+    btn.textContent = '内层明细 · 解开 ' + (result.nestedCount || 0) + ' / ' + result.nestedTotal + ' · 保留 ' + result.nestedKept;
+    btn.onclick = async () => {
+      try {
+        const r = await api('/api/job?id=' + encodeURIComponent(j.id));
+        btn.remove();
+        renderNestedDetails(row, r.job);
+        const details = row.querySelector('.nested-details');
+        if (details) details.open = true;
+      } catch (e) { toast(e.message); }
+    };
+    row.querySelector('.task-detail').after(btn);
+    return;
+  }
   const details = document.createElement('details');
   details.className = 'nested-details';
   const summary = document.createElement('summary');
@@ -170,15 +193,22 @@ function taskRow(j, expanded) {
   const logToggle = document.createElement('button');
   logToggle.className = 'ghost'; logToggle.type = 'button';
   logToggle.textContent = row.classList.contains('expanded') ? '收起输出' : '查看输出';
-  logToggle.onclick = () => {
+  logToggle.onclick = async () => {
     const expanded = row.classList.toggle('expanded');
     logToggle.textContent = expanded ? '收起输出' : '查看输出';
+    if (expanded) await loadTaskLog(row, j.id);
     if (expanded) { const pre = row.querySelector('.task-console'); if (pre) pre.scrollTop = pre.scrollHeight; }
   };
   actions.appendChild(logToggle);
+  if (j.result?.dest || j.result?.output && j.kind === 'archive') {
+    const path = document.createElement('button');
+    path.className = 'ghost'; path.textContent = '复制路径';
+    path.onclick = () => copyText(j.result.dest || j.result.output).then(() => toast('已复制输出路径'), () => toast('复制失败'));
+    actions.appendChild(path);
+  }
   // 轮询只回末尾日志，复制时才取完整
   const copy = document.createElement('button');
-  copy.className = 'ghost'; copy.type = 'button';
+  copy.className = 'ghost copy-output'; copy.type = 'button';
   copy.textContent = '复制输出';
   copy.onclick = async () => {
     let text = '';
@@ -208,6 +238,15 @@ function taskRow(j, expanded) {
     confirm.textContent = '查看并确认';
     confirm.onclick = () => retrySizeConfirm(j.id, j.error);
     actions.appendChild(confirm);
+  }
+  if (j.queued && !j.done) {
+    const first = document.createElement('button');
+    first.className = 'ghost task-first'; first.textContent = '优先执行';
+    first.onclick = async () => {
+      try { const r = await api('/api/prioritize','POST',{id:j.id}); toast(r.moved ? '已移至队首' : '任务已启动'); }
+      catch(e) { toast(e.message); }
+    };
+    actions.appendChild(first);
   }
   if (!j.done) {
     const stop = document.createElement('button');
@@ -263,6 +302,7 @@ function updateTaskRow(row, j) {
       const fresh = taskRow(j, row.classList.contains('expanded')).querySelector('.task-actions');
       actions.replaceChildren(...fresh.children);
     }
+    if (!j.queued) actions.querySelector('.task-first')?.remove();
     const stop = actions.querySelector('.task-stop');
     if (stop && j.done) stop.remove();
     if (!stop && !j.done) {
@@ -270,16 +310,103 @@ function updateTaskRow(row, j) {
       if (fresh) actions.appendChild(fresh);
     }
   }
-  const pre = row.querySelector('.task-console');
-  if (pre) {
-    const text = jobLogText(j);
-    if (pre.textContent !== text) {
-      const follow = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
-      pre.textContent = text;
-      if (follow) pre.scrollTop = pre.scrollHeight;
+  if (!j.done && row.classList.contains('expanded')) loadTaskLog(row, j.id);
+}
+
+async function loadTaskLog(row, id) {
+  if (row.dataset.loading) return;
+  row.dataset.loading = '1';
+  try {
+    const r = await api('/api/job/log?id=' + encodeURIComponent(id));
+    const pre = row.querySelector('.task-console');
+    const follow = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
+    pre.textContent = jobLogText(r);
+    if (follow) pre.scrollTop = pre.scrollHeight;
+  } catch (e) { toast(e.message); }
+  finally { delete row.dataset.loading; }
+}
+
+const historyRows = new Map();
+let historyLimit = 40;
+const collapsedBatches = new Set();
+function category(j) {
+  if (j.passwordPrompt || j.needPassword || j.needConfirm || j.result?.nestedPartial ||
+      j.result?.partial || j.result?.skipped || (j.done && !j.ok && !j.cancelled && !j.confirmResolved)) return 'attention';
+  return j.done ? 'ended' : 'running';
+}
+function drawTaskList(list, jobs) {
+  const filter = $('task-filter').value;
+  const order = ['attention','running','ended'];
+  const totals = order.map(k => jobs.filter(j => category(j) === k).length);
+  $('task-totals').textContent = '待处理 ' + totals[0] + ' · 执行中与排队 ' + totals[1] + ' · 已结束 ' + totals[2];
+  const sorted = [...jobs].sort((a,b) => order.indexOf(category(a)) - order.indexOf(category(b)) || b.started - a.started);
+  const elements = new Map([...list.children].map(r => [r.dataset.id,r]));
+  const groups = new Map();
+  for (const j of sorted) {
+    if (filter && category(j) !== filter) continue;
+    const id = j.batchId || j.id;
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(j);
+  }
+  let anchor = list.firstChild;
+  function place(row,id) {
+    elements.delete(id);
+    row.dataset.id = id;
+    if (anchor !== row) list.insertBefore(row,anchor);
+    anchor = row.nextSibling;
+  }
+  for (const [id, rows] of groups) {
+    if (rows.length > 1) {
+      const key = 'batch-' + id;
+      const btn = elements.get(key) || document.createElement('button');
+      btn.className = 'ghost batch-group';
+      btn.textContent = (collapsedBatches.has(id) ? '▸ ' : '▾ ') + '批次 ' + id.slice(-5) +
+        ' · 已结束 ' + rows.filter(j => j.done).length + ' / ' + rows.length + ' · 待处理 ' + rows.filter(j => category(j) === 'attention').length;
+      btn.onclick = () => {
+        if (collapsedBatches.has(id)) collapsedBatches.delete(id); else collapsedBatches.add(id);
+        drawTaskList(list,jobs);
+      };
+      place(btn,key);
+      const pending = rows.filter(j => !j.done);
+      if (pending.length) {
+        const stopKey = 'stop-' + id;
+        const stop = elements.get(stopKey) || document.createElement('button');
+        stop.className = 'ghost danger batch-stop';
+        stop.textContent = '停止本组 ' + pending.length + ' 项';
+        stop.onclick = async () => {
+          if (!confirm('停止当前组的 ' + pending.length + ' 个未结束任务？')) return;
+          stop.disabled = true;
+          let failed = 0;
+          for (const j of pending) {
+            try { await api('/api/cancel','POST',{id:j.id}); }
+            catch { failed++; }
+          }
+          stop.disabled = false;
+          if (failed) toast(failed + ' 个任务停止失败，请检查任务状态');
+          refreshTasks();
+        };
+        place(stop,stopKey);
+      }
+      if (collapsedBatches.has(id)) continue;
+    }
+    for (const j of rows) {
+      let row = elements.get(j.id);
+      if (!row) row = taskRow(j,false);
+      else if (row.dataset.done !== String(j.done)) {
+        const fresh = taskRow(j,row.classList.contains('expanded'));
+        row.replaceWith(fresh);
+        if (anchor === row) anchor = fresh;
+        row = fresh;
+        if (row.classList.contains('expanded')) loadTaskLog(row,j.id);
+      } else if (!j.clearable) updateTaskRow(row,j);
+      row.dataset.done = String(j.done);
+      place(row,j.id);
     }
   }
+  for (const row of elements.values()) row.remove();
 }
+$('task-filter').onchange = () => refreshTasks();
+$('task-more').onclick = () => { historyLimit += 40; refreshTasks(); };
 
 // 并发调用时返回 null（上一请求未回则跳过，避免乱序与重复处理），调用方需处理 null。
 async function refreshTasks() {
@@ -288,9 +415,14 @@ async function refreshTasks() {
   try {
     // 请求发出后才提交的新任务可能不在本次响应中，必须保留其密码重试参数。
     const tracked = [...jobParams.keys()];
-    const r = await api('/api/jobs', 'GET', null, 20000);
+    const since = [...historyRows.keys()].join(',');
+    const r = await api('/api/jobs?compact=1&limit=' + historyLimit + '&since=' + since, 'GET', null, 20000);
     setStatus(true, '', 'jobs');
-    const jobs = r.jobs || [];
+    const changed = new Map((r.jobs || []).map(j => [j.id,j]));
+    const jobs = r.ids ? r.ids.map(id => changed.get(id) || historyRows.get(id)).filter(Boolean) : [...changed.values()];
+    historyRows.clear();
+    for (const j of jobs) if (j.clearable) historyRows.set(j.id,j);
+    $('task-more').hidden = !r.more;
     const active = jobs.filter(j => !j.done).length;
     const badge = $('task-badge');
     badge.hidden = active === 0;
@@ -300,8 +432,8 @@ async function refreshTasks() {
     if (qi) {
       
       const parts = [];
-      if (r.max) parts.push('任务 ' + r.max);
-      if (r.lightMax) parts.push('单任务线程 ' + r.lightMax);
+      if (r.max) parts.push('全局并发 ' + r.max);
+      if (r.lightMax) parts.push('轻任务并发 ' + r.lightMax);
       qi.textContent = parts.length
         ? `· ${parts.join('/')}${r.queued ? ' · 排队 ' + r.queued : ''}`
         : '';
@@ -310,7 +442,8 @@ async function refreshTasks() {
     const ph = $('parallel-hint');
     if (ph) {
       const activeCount = (r.running || 0) + (r.lightRunning || 0);
-      ph.textContent = '超限排队，自动并行' + (activeCount ? ' · 当前运行 ' + activeCount : '');
+      const waiting = jobs.filter(j => j.passwordPrompt || j.needPassword || j.needConfirm).length;
+      ph.textContent = '全局运行 ' + activeCount + ' · 本账号等待输入 ' + waiting;
     }
     const pl = $('parallel-limit');
     if (pl && r.max && Number(pl.value) !== r.max) {
@@ -322,16 +455,7 @@ async function refreshTasks() {
     const liveIds = new Set(jobs.map(j => j.id));
     for (const key of tracked) if (!liveIds.has(key)) jobParams.delete(key);
 
-    // 按 id 复用行，避免每秒重建导致点击落空/掉帧
-    const existing = new Map([...list.children].map(r => [r.dataset.id, r]));
-    const keep = new Set();
-    for (const j of jobs) {
-      keep.add(j.id);
-      const row = existing.get(j.id);
-      if (row) updateTaskRow(row, j);
-      else list.appendChild(taskRow(j, false));
-    }
-    for (const [id, row] of existing) if (!keep.has(id)) row.remove();
+    drawTaskList(list, jobs);
 
     for (const j of jobs) {
       if (!j.done) handleActiveJobPrompt(j);
@@ -340,25 +464,8 @@ async function refreshTasks() {
         
         if (firstTaskSync && !jobParams.has(j.id)) { rememberJob(j.id); continue; }
         if (j.needPassword && !j.ok && jobParams.has(j.id)) {
-          const params = jobParams.get(j.id);
-          const payload = params.payload;
-          // 进入即登记，避免弹框打开时每秒轮询重复排队
           rememberJob(j.id);
-          // 仅当缓存密码属于本任务包才清，否则会清空用户另一个包的密码
-          
-          const bindTarget = retryTarget(params);
-          const bindPath = (bindTarget.payload && bindTarget.payload.path) || '';
-          if (!sessionPasswordPath || sessionPasswordPath === bindPath) clearSessionPassword();
-          askPassword(j.error, (pwd, encoding) => {
-            // 重试只重提失败的那一个包，不重提整批 paths
-            const { endpoint, payload: retryPayload, title } = bindTarget;
-            const taskPath = (retryPayload && retryPayload.path) || currentExtractPath();
-            
-            if (!sessionPasswordPath || sessionPasswordPath === taskPath) setSessionPassword(pwd, encoding, taskPath);
-            if (endpoint && retryPayload) {
-              startJob(endpoint, withPassword(retryPayload, pwd, encoding), title);
-            }
-          }, passwordModeForEndpoint(params.endpoint));
+          retryPasswordJob(j.id, j.kind);
         } else if (j.needConfirm && !j.ok) {
           rememberJob(j.id);
           showConfirm(j.error,
@@ -415,7 +522,7 @@ function retryPasswordJob(id, kind) {
       if (!sessionPasswordPath || !taskPath || sessionPasswordPath === taskPath) {
         setSessionPassword(pwd, encoding, taskPath);
       }
-      rememberJob(r.id);
+      jobParams.set(r.id, {endpoint: '/api/' + kind, payload: {path: taskPath}});
       startMonitor();
     } catch (e) { toast('重试失败: ' + e.message); }
   }, mode, null);
@@ -492,7 +599,7 @@ function startMonitor(skipRefresh) {
 async function startJob(endpoint, payload, title) {
   try {
     const r = await api(endpoint, 'POST', Object.assign({}, payload, { title }));
-    if (r.id) jobParams.set(r.id, { endpoint, payload, title });
+    if (r.id) jobParams.set(r.id, { endpoint, payload: {path: payload.path}, title });
     startMonitor();  // 内部会首次 refreshTasks，勿再重复轮询
     return r.id || null;
   } catch (e) {
@@ -513,23 +620,6 @@ async function startJob(endpoint, payload, title) {
 
 
 // webview 恢复勾选不触发 change，故主动复位：覆盖默认关，自动重命名默认开。
-for (const id of ['overwrite', 'ar-overwrite']) $(id).checked = false;
-for (const id of ['auto-rename', 'ar-auto-rename']) $(id).checked = true;
-
-$('overwrite').addEventListener('change', (e) => {
-  if (e.target.checked) $('auto-rename').checked = false;
-});
-$('auto-rename').addEventListener('change', (e) => {
-  if (e.target.checked) $('overwrite').checked = false;
-});
-
-$('ar-overwrite').addEventListener('change', (e) => {
-  if (e.target.checked) $('ar-auto-rename').checked = false;
-});
-$('ar-auto-rename').addEventListener('change', (e) => {
-  if (e.target.checked) $('ar-overwrite').checked = false;
-});
-
 $('btn-list').onclick = () => onExtractPrimary();
 $('codepage').onchange = () => {
   const paths = extractSelection();

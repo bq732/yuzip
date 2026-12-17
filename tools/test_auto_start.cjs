@@ -183,8 +183,7 @@ test('单包预览后可手动解压，探测期间增加第二个包不自动�
   const calls = [];
   app.api = async (url, method, data) => { calls.push({ url, data }); return {}; };
   app.startMonitor = () => {};
-  app.$('overwrite').checked = true;
-  app.$('auto-rename').checked = false;
+  app.$('policy').value = 'overwrite';
   await app.$('btn-extract').onclick();
   assert.deepEqual(calls.map(c => c.url), ['/api/batch-precheck', '/api/batch-extract']);
   assert.deepEqual([...calls[1].data.paths], ['/vol1/test.7z', '/vol1/another.zip']);
