@@ -261,10 +261,10 @@
             <label class="inline-field" for="set-password-order">密码库尝试顺序
               <select id="set-password-order">
                 <option value="saved">按保存顺序</option><option value="recent">最近成功优先</option>
-                <option value="frequent">成功次数优先</option><option value="smart">智能排序（综合次数与时间）</option>
+                <option value="frequent">成功次数优先</option><option value="smart">智能排序</option>
               </select>
             </label>
-            <p class="hint">只决定自动尝试时先用密码库里的哪一条，不改变密码库列表的显示顺序；选后三项时才会记录每条密码的成功次数和最近成功时间。</p>
+            <p class="hint">只决定自动尝试时先用密码库里的哪一条，不改变密码库列表的显示顺序；选后三项时才会记录成功次数和最近成功时间，智能排序会综合两者。</p>
             <label class="check"><input type="checkbox" id="set-batch-password"> 同一批解压共用已验证密码</label>
             <p class="hint">一次批量解压的多个压缩包算同一批。其中一个包试出正确密码后，会优先给同批其他包尝试；这一批结束就清空。</p>
             <label class="check"><input type="checkbox" id="set-auto-password-cache" autocomplete="off"> 记住已验证的密码</label>

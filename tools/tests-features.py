@@ -529,8 +529,6 @@ def _settings_snapshot_isolation():
     server.update_settings({"recursiveExtract": False, "cleanupNested": True}, uid)
     view = _await_jobs([jid], uid)[0]
     assert view["ok"] and view["result"].get("nestedCount") == 3 and not view["result"].get("nestedCleaned"), view
-check("submitted extract tasks keep submission-time settings snapshot", _settings_snapshot_isolation)
-
 
 def _nested_vault_test():
     d = ROOT + "/nest_vault"
@@ -1368,6 +1366,8 @@ def _nested_retry():
     assert list((d / "out/left").rglob("hello.txt"))
 check("nested retry checks uid, identity, one-shot and preserves source", _nested_retry)
 
+
+check("submitted extract tasks keep submission-time settings snapshot", _settings_snapshot_isolation)
 
 def _batch_parts():
     uid = 6017
