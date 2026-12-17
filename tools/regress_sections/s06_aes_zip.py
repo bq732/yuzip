@@ -1,0 +1,246 @@
+"""AES ZIP 构造与解压（回归分节，由 tests-regress.py 导入执行）。"""
+from regresslib import *
+
+AES_SALT = bytes.fromhex('0ec4af175245330f51a7c65b609daf65')
+
+
+def build_aes_zip(path, name, plain, pw, pw_enc='utf-8', corrupt_mac=False,
+                  aes_version=1, crc_in_header=True):
+    """手工构造单条目 WinZip AES 包；corrupt_mac 写全零 HMAC 验校验失败不污染目标；aes_version=2+crc_in_header 复现 AE-2 却写真实 CRC 的非规范包。"""
+    import struct, hashlib, hmac, zlib
+    derived = hashlib.pbkdf2_hmac('sha1', pw.encode(pw_enc), AES_SALT, 1000, 66)
+    key, mac, ver = derived[:32], derived[32:64], derived[64:66]
+    co = zlib.compressobj(9, zlib.DEFLATED, -15)
+    # 包内是 AES-CTR 密文（加解密同一操作），HMAC 覆盖这份密文字节。
+    enc_ct = server._AES_CTR(key).decrypt(co.compress(plain) + co.flush())
+    if corrupt_mac:
+        auth = b'\x00' * 10
+    else:
+        auth = hmac.new(mac, enc_ct, hashlib.sha1).digest()[:10]
+    data = AES_SALT + ver + enc_ct + auth
+    nameb = name.encode('utf-8')
+    aesextra = struct.pack('<HHH2sBH', 0x9901, 7, aes_version, b'AE', 3, 8)
+    crc = zlib.crc32(plain) & 0xffffffff
+    if not crc_in_header:
+        crc = 0
+    lfh = struct.pack('<4s5H3L2H', b'PK\x03\x04', 20, 0x9, 99, 0, 0,
+                      crc, len(data), len(plain), len(nameb), len(aesextra)) + nameb + aesextra + data
+    cd = struct.pack('<4s6H3L5H2L', b'PK\x01\x02', 20, 20, 0x9, 99, 0, 0,
+                     crc, len(data), len(plain), len(nameb), len(aesextra),
+                     0, 0, 0, 0, 0) + nameb + aesextra
+    eocd = struct.pack('<4s4H2LH', b'PK\x05\x06', 0, 0, 1, 1, len(cd), len(lfh), 0)
+    return write_file(path, lfh + cd + eocd, 'wb')
+
+
+def _build_aes_zip_multi(path, entries, pw, pw_enc='utf-8'):
+    """手工构造多条目 WinZip AES 包，用于验证多成员并行解压。"""
+    import struct, hashlib, hmac, zlib
+    parts, cds, offset = [], [], 0
+    for name, plain in entries:
+        derived = hashlib.pbkdf2_hmac('sha1', pw.encode(pw_enc), AES_SALT, 1000, 66)
+        key, mac, ver = derived[:32], derived[32:64], derived[64:66]
+        co = zlib.compressobj(9, zlib.DEFLATED, -15)
+        enc_ct = server._AES_CTR(key).decrypt(co.compress(plain) + co.flush())
+        auth = hmac.new(mac, enc_ct, hashlib.sha1).digest()[:10]
+        data = AES_SALT + ver + enc_ct + auth
+        nameb = name.encode('utf-8')
+        aesextra = struct.pack('<HHH2sBH', 0x9901, 7, 1, b'AE', 3, 8)
+        crc = zlib.crc32(plain) & 0xffffffff
+        lfh = struct.pack('<4s5H3L2H', b'PK\x03\x04', 20, 0x9, 99, 0, 0,
+                          crc, len(data), len(plain), len(nameb), len(aesextra)) + nameb + aesextra + data
+        cd = struct.pack('<4s6H3L5H2L', b'PK\x01\x02', 20, 20, 0x9, 99, 0, 0,
+                         crc, len(data), len(plain), len(nameb), len(aesextra),
+                         0, 0, 0, 0, offset) + nameb + aesextra
+        parts.append(lfh)
+        cds.append(cd)
+        offset += len(lfh)
+    body = b''.join(parts)
+    cd = b''.join(cds)
+    eocd = struct.pack('<4s4H2LH', b'PK\x05\x06', 0, 0, len(entries), len(entries),
+                       len(cd), len(body), 0)
+    return write_file(path, body + cd + eocd, 'wb')
+
+
+def _test_aes_gbk_password():
+    """GBK 编码密码的 WinZip AES 条目应能按所选编码解密。"""
+    pw = '上老王论坛当老王'
+    name = '测试.url'
+    plain = (b'[{000214A0-0000-0000-C000-000000000046}]\r\n'
+             b'Prop3=19,11\r\n[InternetShortcut]\r\nIDList=\r\n'
+             b'URL=https://luolcy.club///#\r\nHotKey=0\r\n')
+    zpath = build_aes_zip(ROOT + '/aes-gbk.zip', name, plain, pw, pw_enc='gbk')
+    dest = new_dir(ROOT + '/aes-gbk-out')
+    r = server.do_extract(job(), {'path': zpath, 'dest': dest, 'password': pw,
+                                  'passwordEncoding': 'gbk', 'overwrite': True})
+    assert r['files'] == 1 and r['method'] == 'zipfile-aes', r
+    # 单文件归档按智能布局包进「包名文件夹」。
+    assert os.path.basename(r['dest']) == 'aes-gbk', r['dest']
+    assert open(os.path.join(r['dest'], name), 'rb').read() == plain, 'AES 解密内容不一致'
+    return 'GBK 密码 AES 解密成功'
+check('AES ZIP with GBK password', _test_aes_gbk_password)
+
+def _test_aes_ae2_with_real_crc():
+    """AE-2 却写真实 CRC 的非规范包须正常解出：WinZip/国产工具会这样写，旧实现只认 AE-2 CRC 必为 0 而误判损坏。"""
+    pw = 'pw1234'
+    name = 'ae2/test.txt'
+    plain = b'AE-2 with real crc' * 50
+    for crc_in_header, tag in ((True, 'crc'), (False, 'zero')):
+        zpath = build_aes_zip(ROOT + '/aes-ae2-%s.zip' % tag, name, plain, pw,
+                              aes_version=2, crc_in_header=crc_in_header)
+        dest = new_dir(ROOT + '/aes-ae2-%s-out' % tag)
+        r = server.do_extract(job(), {'path': zpath, 'dest': dest, 'password': pw,
+                                      'passwordEncoding': 'gbk', 'overwrite': True})
+        assert r['files'] == 1 and r['method'] == 'zipfile-aes', r
+        assert open(os.path.join(r['dest'], *name.split('/')[1:]), 'rb').read() == plain, tag
+    return 'AE-2 真实 CRC 与 CRC=0 都能解出'
+check('AES AE-2 with real CRC extracts', _test_aes_ae2_with_real_crc)
+
+def _test_aes_memory_extract():
+    """小成员 AES 解密在内存里校验后一次写盘，不产生中转文件。"""
+    dest = fresh_dir(ROOT + '/aes-mem')
+    j = job()
+    r = server.do_extract(j, {'path': ROOT + '/aes-gbk.zip', 'dest': dest,
+                              'password': '上老王论坛当老王', 'passwordEncoding': 'gbk'})
+    assert not j.get('tempfiles'), j.get('tempfiles')
+    leftovers = [n for n in os.listdir(dest) if n.startswith('.YuZip')]
+    assert not leftovers, leftovers
+    assert os.path.exists(os.path.join(server.os.fsdecode(r['dest'].encode()),
+                                       server.os.fsdecode('测试.url'.encode('utf-8'))) )
+    return 'memory'
+check('AES small member decrypts in memory', _test_aes_memory_extract)
+
+def _test_parallel_zip_extract():
+    """多成员 ZIP 并行解压（codepage 与 AES 两条路径）结果与单线程一致。"""
+    for threads in (1, 4):
+        dest = new_dir(ROOT + '/par_gbk_%d' % threads)
+        j = job()
+        r = server.do_extract(j, {'path': ROOT + '/gbk.zip', 'dest': dest, 'threads': threads})
+        files = {}
+        for root, _dirs, names in os.walk(r['dest']):
+            for n in names:
+                p = os.path.join(root, n)
+                files[os.path.relpath(p, r['dest'])] = open(p, 'rb').read()
+        if threads == 1:
+            base_files, base_count = files, r['files']
+        else:
+            assert files == base_files and r['files'] == base_count, '并行解压结果不一致'
+    entries = [('a%d.txt' % i, ('secret %d\n' % i).encode()) for i in range(5)]
+    zp = ROOT + '/par_aes.zip'
+    _build_aes_zip_multi(zp, entries, '测试密码', 'gbk')
+    for threads in (1, 4):
+        dest = new_dir(ROOT + '/par_aes_%d' % threads)
+        r = server.do_extract(job(), {'path': zp, 'dest': dest, 'password': '测试密码',
+                                      'passwordEncoding': 'gbk', 'threads': threads,
+                                      'overwrite': True})
+        assert r['files'] == 5, r
+        assert sorted(os.listdir(r['dest'])) == sorted(e[0] for e in entries), r
+        for name, plain in entries:
+            assert open(os.path.join(r['dest'], name), 'rb').read() == plain, name
+    return '并行解压结果与单线程一致'
+
+
+check('parallel zip extraction', _test_parallel_zip_extract)
+
+def _test_aes_wrong_password():
+    """密码或编码不对时应在校验阶段明确报密码错误。"""
+    dest = new_dir(ROOT + '/aes-wrong-out')
+    with raises(Exception, '密码错误'):
+        server.do_extract(job(), {'path': ROOT + '/aes-gbk.zip', 'dest': dest,
+                                  'password': '错误的密码', 'passwordEncoding': 'gbk'})
+    assert not any(n == '测试.url' for n in os.listdir(dest)), '密码错误却写出了明文'
+    return 'AES 错密码明确报错且不落盘'
+
+
+check('AES ZIP wrong password reports clear error', _test_aes_wrong_password)
+
+
+def _test_precheck_aes_gbk_password():
+    """非 UTF-8 编码 AES ZIP：7z 把 -p 固定按 UTF-8 解释，GBK 密码即使正确也报 wrong password；预检须自研 verifier 实测，避免重弹框或漏错密码。"""
+    zpath = build_aes_zip(ROOT + '/aes-precheck-gbk.zip', '测试.txt', b'hello',
+                          '上老王论坛当老王', pw_enc='gbk')
+    good = server.precheck_batch([zpath], password='上老王论坛当老王',
+                                 password_encoding='gbk')
+    assert good['ok'] and not good['needPassword'], good
+    assert not good['wrongPassword'], good
+    bad = server.precheck_batch([zpath], password='错误的密码',
+                                password_encoding='gbk')
+    assert bad['needPassword'], bad
+    assert zpath in bad['wrongPassword'], bad
+    return 'AES GBK 预检正确密码不误报、错密码标 wrongPassword'
+
+
+check('AES GBK password precheck', _test_precheck_aes_gbk_password)
+
+
+def _test_aes_corrupt_keeps_existing_target():
+    """HMAC 校验失败时不能把已有同名文件写成半截明文（原子落盘）。"""
+    pw = 'pw1234'
+    name = 'victim.txt'
+    plain = b'ORIGINAL-CONTENT-MUST-SURVIVE'
+    # 先用未损坏同名包探测智能布局真实落点；victim 必须放在那里，否则读写的是解压器不碰的文件，断言恒真。
+    good = build_aes_zip(ROOT + '/aes-good-layout.zip', name, b'LAYOUT-PROBE', pw)
+    dest = new_dir(ROOT + '/aes-corrupt-out')
+    server.do_extract(job(), {'path': good, 'dest': dest, 'password': pw, 'overwrite': True})
+    placed = [os.path.join(r, f) for r, _ds, fs in os.walk(os.fsencode(dest)) for f in fs]
+    assert len(placed) == 1, '无法定位智能布局的真实目标: %r' % (placed,)
+    victim = placed[0]
+    write_file(victim, plain, 'wb')
+    zpath = build_aes_zip(ROOT + '/aes-corrupt.zip', name, plain, pw, corrupt_mac=True)
+    with raises(Exception, '密码错误或压缩包已损坏'):
+        server.do_extract(job(), {'path': zpath, 'dest': dest,
+                                  'password': pw, 'overwrite': True})
+    assert open(victim, 'rb').read() == plain, '校验失败竟覆盖了已有文件'
+    leftovers = [os.path.join(r, n) for r, _ds, fs in os.walk(os.fsencode(dest)) for n in fs
+                 if n.startswith(b'.YuZip')]
+    assert not leftovers, '校验失败留下临时文件: %r' % (leftovers,)
+    return 'AES 校验失败时保留已有同名文件'
+check('AES corrupt keeps existing target', _test_aes_corrupt_keeps_existing_target)
+
+
+def _test_zip64_writer():
+    """ZIP64：触限时写 64 位大小/偏移/EOCD64；65536 项与 AES 均能被 Python/7-Zip 读。"""
+    import io, struct, zipfile
+    src = write_file(ROOT + '/z64-src.txt', b'zip64-payload' * 100)
+    # 强制小文件走 ZIP64 本地头（编码写入器与 AES 写入器）。
+    with reassign(server, _LOCAL_ZIP64_THRESHOLD=1):
+        p1 = ROOT + '/z64-codec.zip'
+        server.zip_archive_with_codec(job(), [src], p1, 'utf-8', level=1)
+        p2 = ROOT + '/z64-aes.zip'
+        server.zip_archive_aes(job(), [src], p2, 'pw-z64', 'utf-8', level=1)
+    for p, pw in ((p1, None), (p2, 'pw-z64')):
+        with open(p, 'rb') as fh:
+            head = fh.read(30)
+        assert struct.unpack_from('<H', head, 4)[0] == 45, 'ZIP64 本地头版本应 45'
+        assert struct.unpack_from('<LL', head, 18) == (0xFFFFFFFF, 0xFFFFFFFF), 'ZIP64 本地头大小字段应为哨兵'
+        with zipfile.ZipFile(p) as zf:
+            assert zf.infolist()[0].file_size == os.path.getsize(src)
+        if pw:
+            r = subprocess.run([server.SEVENZ, 't', '-bso0', '-bsp0', '-p' + pw, p],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            assert r.returncode == 0, '7-Zip 无法读 ZIP64 AES 包'
+    # 65536 项触发 ZIP64 EOCD 与 locator。
+    p3 = ROOT + '/z64-count.zip'
+    server.zip_archive_with_codec(job(), [src] * 65536, p3, 'utf-8', level=1)
+    with open(p3, 'rb') as fh:
+        blob = fh.read()
+    assert b'PK\x06\x06' in blob and b'PK\x06\x07' in blob, '缺 ZIP64 EOCD/locator'
+    with zipfile.ZipFile(p3) as zf:
+        assert len(zf.infolist()) == 65536
+        assert zf.read(zf.infolist()[-1]) == open(src, 'rb').read()
+    # 中央目录 64 位大小/偏移字段与 EOCD64（内存合成，不占磁盘）。
+    buf = io.BytesIO()
+    server._write_central_and_end(
+        buf, [(b'big.bin', 0, 0x100000010, 0x100000011, 0x100000012,
+               0, 0x21, 8, 0, b'', False)])
+    data = buf.getvalue()
+    assert struct.pack('<QQQ', 0x100000011, 0x100000010, 0x100000012) in data, \
+        '缺少 ZIP64 中央目录扩展字段'
+    buf = io.BytesIO()
+    server._write_eocd(buf, 1, 0x100000012, 0x100000013)
+    eocd = buf.getvalue()
+    assert b'PK\x06\x06' in eocd and b'PK\x06\x07' in eocd, '缺 ZIP64 EOCD/locator'
+    assert struct.pack('<QQ', 0x100000012, 0x100000013) in eocd, 'ZIP64 EOCD 偏移/大小错误'
+    return 'ZIP64 本地头/EOCD/中央目录字段与 65536 项均正确'
+
+
+check('ZIP64 writer', _test_zip64_writer)

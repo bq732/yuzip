@@ -8,7 +8,7 @@
 
 ## 安装
 
-在 fnOS 应用中心手动安装与处理器匹配的 FPK。当前版本为 `1.1.5`。安装包内置 Python 3.12 和 7-Zip，无需单独安装 Python。
+在 fnOS 应用中心手动安装与处理器匹配的 FPK。当前版本为 `1.1.6`。安装包内置 Python 3.12 和 7-Zip，无需单独安装 Python。
 
 | 设备 | 安装包 |
 |---|---|
@@ -49,7 +49,7 @@
 
 在「压缩」页添加文件或目录，选择格式、压缩级别、线程数和输出路径。支持创建 `7z`、`zip`、`tar`、`tar.gz`、`tar.bz2`、`tar.xz`、`tar.zst`、`gz`、`bz2` 和 `xz`。RAR、ISO、CAB 等格式仅支持解压。
 
-- **加密**支持 7z 和 ZIP。7z 设置密码后会同时加密文件名，ZIP 使用 WinZip AES-256，可指定密码编码。加密 ZIP 不支持分卷。加密 ZIP 和使用旧式文件名编码创建的 ZIP 不支持 ZIP64，超过 4 GB 或 65535 项时建议改用 7z。
+- **加密**支持 7z 和 ZIP。7z 设置密码后会同时加密文件名，ZIP 使用 WinZip AES-256，可指定密码编码。加密 ZIP 不支持分卷。ZIP 支持 ZIP64（超过 4 GB 或 65535 项时自动启用）。
 - **分卷**可选 10 MB 至 4 GB 的预设，也可自定义大小。是否可用取决于格式和加密选项。
 - **线程数**可选自动或 1、2、4、8、16。
 - **同名处理**默认自动重命名，也可改为覆盖。压缩先写入临时文件，全部成功后再替换目标文件。
@@ -155,7 +155,7 @@ YUZIP_ARCHS=x86 YUZIP_NOSIGN=1 ./build.sh
 如果 Windows 版 fnpack 打出的**未签名调试包**缺少执行权限，可运行以下脚本。它会原地修复启动脚本和内置程序的权限，并更新校验值。请按实际文件名替换示例路径。
 
 ```powershell
-python tools/fix_fpk_modes.py dist/com.yu.yuzip-1.1.5-x86.fpk
+python tools/fix_fpk_modes.py dist/com.yu.yuzip-1.1.6-x86.fpk
 ```
 
 ## 测试
@@ -195,8 +195,8 @@ python3 tools/tests-uninstall.py
 
 ```
 src/                 应用源码
-  server.py          后端入口：加载 yuzip_server/ 分片，Unix Socket HTTP 服务
-  yuzip_server/      后端模块，由 server.py 按顺序加载
+  server.py          后端兼容入口：把属性读写转发到 yuzip_server/ 模块包
+  yuzip_server/      后端模块包（config + 17 个职责模块，__init__.py 注入依赖）
     settings.py      用户设置、密码候选和加密成员验证
     nested.py        递归解压、隐写包识别和清理
   app.js             前端运行时（由 app_modules/ 拼接生成，勿直接编辑）
@@ -222,8 +222,8 @@ cmd/main              启停脚本（0 运行中 / 3 未运行）
 config/privilege      run-as: package，用户名 com.yu.yuzip
 config/resource       api-scope: trim.file.userAccess, trim.file.userAcl
 app/ui/config         网关入口 /app/com-yu-yuzip + 文件关联 + 控制项权限
-app/server.py         HTTP 后端入口（纯标准库，运行时加载 app/yuzip_server/ 分片）
-app/yuzip_server/     HTTP 后端职责分片（随 server.py 一并安装）
+app/server.py         HTTP 后端兼容入口（纯标准库，转发到 app/yuzip_server/）
+app/yuzip_server/     HTTP 后端模块包（随 server.py 一并安装）
 app/www/              前端页面（app.js 已由源码分片生成）与 vendor/trimjs.js
 app/bin/7zzs          静态 7-Zip（默认 26.06）
 app/runtime/          内置 Python 3.12（对应架构）

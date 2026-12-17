@@ -15,9 +15,8 @@ function withPassword(payload, pwd, encoding) {
   });
 }
 // opts.prefill 预填已有密码，opts.canClear 允许清空后确定（回到无密码）
-async function askPassword(desc, onOk, mode, onCancel, opts) {
-  
-  if (pending) { pendingQueue.push({ desc, onOk, mode, onCancel, opts }); return; }
+const pwdQueue = createCallbackQueue((item) => {
+  const { desc, onOk, mode, onCancel, opts } = item;
   pending = onOk;
   pending._mode = mode || 'extract';
   pending._onCancel = onCancel || null;
@@ -87,18 +86,18 @@ async function askPassword(desc, onOk, mode, onCancel, opts) {
       wrap.hidden = true;
     }
   });
+});
+function askPassword(desc, onOk, mode, onCancel, opts) {
+  pwdQueue.push({ desc, onOk, mode, onCancel, opts });
 }
 function closePrompt() {
   closeModal('pwd-modal');
   const canceled = pending; pending = null;
-  if (canceled && canceled._onCancel) canceled._onCancel();
-  drainPasswordQueue();
-}
-// 无弹框占用时才取下一项，避免同步新开弹框时丢队
-function drainPasswordQueue() {
-  if (pending) return;
-  const next = pendingQueue.shift();
-  if (next) askPassword(next.desc, next.onOk, next.mode, next.onCancel, next.opts);
+  try {
+    if (canceled && canceled._onCancel) canceled._onCancel();
+  } finally {
+    pwdQueue.finish();
+  }
 }
 $('pwd-cancel').onclick = closePrompt;
 $('pwd-input').onkeydown = (e) => { if (e.key === 'Enter' && !e.isComposing) $('pwd-ok').click(); };
@@ -123,15 +122,15 @@ $('pwd-ok').onclick = () => {
   const saveToVault = !!($('pwd-save-wrap') && !$('pwd-save-wrap').hidden && $('pwd-save').checked);
   const fn = pending;
   closeModal('pwd-modal'); pending = null;
-  if (fn) fn(pwd, encoding);
-  
-  if (saveToVault && pwd) {
-    
-    savePassword(pwd, vaultTimeLabel()).then((r) => {
-      if (r && r.existed) toast('该密码已在密码库中');
-      else if (r && r.ok) toast('已存入密码库');
-    });
+  try {
+    if (fn) fn(pwd, encoding);
+    if (saveToVault && pwd) {
+      savePassword(pwd, vaultTimeLabel()).then((r) => {
+        if (r && r.existed) toast('该密码已在密码库中');
+        else if (r && r.ok) toast('已存入密码库');
+      });
+    }
+  } finally {
+    pwdQueue.finish();
   }
-  // drain 内会查 pending，避免抢占同步新开的输入框
-  drainPasswordQueue();
 };

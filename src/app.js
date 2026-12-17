@@ -36,8 +36,7 @@ function cachedPasswordFor(path) {
   }
   return { password: '', passwordEncoding: '' };
 }
-// 密码框排队，避免回调串台
-let pendingQueue = [];
+// 当前密码框请求（队列由 04-password.js 管理）
 let pending = null;
 // 按任务 ID 存参数，避免串台
 const jobParams = new Map();
@@ -106,7 +105,7 @@ function showTab(name) {
   if (name === 'settings') loadVault();
   else if (changed) maskVaultPasswords();
   if (name === 'tasks') startMonitor();
-  else if (!monitorRunning) stopStatus();   
+  else if (!monitorRunning) stopMonitor();
 }
 for (const t of document.querySelectorAll('.tab')) {
   t.onclick = () => showTab(t.dataset.tab);
@@ -139,35 +138,15 @@ function setStatus(ok, text, source) {
   el.hidden = !failed;
   el.textContent = failed || '';
 }
-// 仅在任务页/监测时探活，否则空闲约1200次/小时无用请求；单飞防慢网堆叠
-
-let statusInFlight = false;
-async function checkStatus() {
-  if (document.hidden || statusInFlight) return;
-  if (activeTab !== 'tasks' && !monitorRunning) return;
-  statusInFlight = true;
-  try {
-    await api('/api/ping');
-    setStatus(true, '', 'ping');
-  } catch (e) {
-    setStatus(false, '连接失败: ' + e.message, 'ping');
-  } finally {
-    statusInFlight = false;
-  }
-}
-let checkStatusTimer = null;
-function startStatus() {
-  if (checkStatusTimer == null) checkStatusTimer = setInterval(checkStatus, 3000);
-}
-function stopStatus() {
-  clearInterval(checkStatusTimer); checkStatusTimer = null;
-}
+// 服务状态并入任务轮询（monitorTick）：任务页/监控期间每轮 /api/jobs 的结果已能反映连接状态，
+// 不再另跑 3s 一次的 /api/ping 定时器，避免两条轮询并存与慢网堆叠。
 window.addEventListener('pagehide', () => {
-  if (!document.persisted) { stopStatus(); stopMonitor(); }
+  if (!document.persisted) stopMonitor();
 });
 window.addEventListener('pageshow', (e) => {
   if (e.persisted) startMonitor();
 });
+
 // —— 职责：toast、弹窗焦点陷阱与文本复制 ——
 let toastTimer = null;
 function toast(msg) {
@@ -175,6 +154,33 @@ function toast(msg) {
   el.textContent = msg; el.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { el.hidden = true; }, 4200);
+}
+
+// 弹窗回调队列：同一时刻只处理一项，结束后再取下一项
+function createCallbackQueue(deliver) {
+  const items = [];
+  let busy = false;
+  let finish = null;
+  let current = null;
+  function pump() {
+    if (busy || !items.length) return;
+    busy = true;
+    const item = items.shift();
+    current = item;
+    finish = () => {
+      if (!busy) return;
+      busy = false;
+      finish = null;
+      current = null;
+      pump();
+    };
+    deliver(item, finish);
+  }
+  return {
+    push(item) { items.push(item); pump(); },
+    finish() { if (finish) finish(); },
+    get current() { return current; },
+  };
 }
 
 
@@ -262,9 +268,8 @@ function withPassword(payload, pwd, encoding) {
   });
 }
 // opts.prefill 预填已有密码，opts.canClear 允许清空后确定（回到无密码）
-async function askPassword(desc, onOk, mode, onCancel, opts) {
-  
-  if (pending) { pendingQueue.push({ desc, onOk, mode, onCancel, opts }); return; }
+const pwdQueue = createCallbackQueue((item) => {
+  const { desc, onOk, mode, onCancel, opts } = item;
   pending = onOk;
   pending._mode = mode || 'extract';
   pending._onCancel = onCancel || null;
@@ -334,18 +339,18 @@ async function askPassword(desc, onOk, mode, onCancel, opts) {
       wrap.hidden = true;
     }
   });
+});
+function askPassword(desc, onOk, mode, onCancel, opts) {
+  pwdQueue.push({ desc, onOk, mode, onCancel, opts });
 }
 function closePrompt() {
   closeModal('pwd-modal');
   const canceled = pending; pending = null;
-  if (canceled && canceled._onCancel) canceled._onCancel();
-  drainPasswordQueue();
-}
-// 无弹框占用时才取下一项，避免同步新开弹框时丢队
-function drainPasswordQueue() {
-  if (pending) return;
-  const next = pendingQueue.shift();
-  if (next) askPassword(next.desc, next.onOk, next.mode, next.onCancel, next.opts);
+  try {
+    if (canceled && canceled._onCancel) canceled._onCancel();
+  } finally {
+    pwdQueue.finish();
+  }
 }
 $('pwd-cancel').onclick = closePrompt;
 $('pwd-input').onkeydown = (e) => { if (e.key === 'Enter' && !e.isComposing) $('pwd-ok').click(); };
@@ -370,17 +375,17 @@ $('pwd-ok').onclick = () => {
   const saveToVault = !!($('pwd-save-wrap') && !$('pwd-save-wrap').hidden && $('pwd-save').checked);
   const fn = pending;
   closeModal('pwd-modal'); pending = null;
-  if (fn) fn(pwd, encoding);
-  
-  if (saveToVault && pwd) {
-    
-    savePassword(pwd, vaultTimeLabel()).then((r) => {
-      if (r && r.existed) toast('该密码已在密码库中');
-      else if (r && r.ok) toast('已存入密码库');
-    });
+  try {
+    if (fn) fn(pwd, encoding);
+    if (saveToVault && pwd) {
+      savePassword(pwd, vaultTimeLabel()).then((r) => {
+        if (r && r.existed) toast('该密码已在密码库中');
+        else if (r && r.ok) toast('已存入密码库');
+      });
+    }
+  } finally {
+    pwdQueue.finish();
   }
-  // drain 内会查 pending，避免抢占同步新开的输入框
-  drainPasswordQueue();
 };
 
 // —— 职责：密码库读取、渲染与增删改 ——
@@ -593,58 +598,38 @@ function updatePasswordButton() {
 
 // 多条提示排队，避免后一条覆盖前一条的回调
 let alertOnClose = null;
-const alertQueue = [];
-function showAlert(title, message, onClose) {
-  if (alertOnClose || !$('alert-modal').hidden) {
-    alertQueue.push({ title, message, onClose });
-    return;
-  }
-  showAlertNow(title, message, onClose);
-}
-function showAlertNow(title, message, onClose) {
-  $('alert-title').textContent = title || '提示';
-  $('alert-message').textContent = message || '';
-  alertOnClose = onClose || null;
+const alertQueue = createCallbackQueue((item) => {
+  $('alert-title').textContent = item.title || '提示';
+  $('alert-message').textContent = item.message || '';
+  alertOnClose = item.onClose || null;
   openModal('alert-modal', '#alert-ok');
+});
+function showAlert(title, message, onClose) {
+  alertQueue.push({ title, message, onClose });
 }
 $('alert-ok').onclick = () => {
   closeModal('alert-modal');
   const cb = alertOnClose; alertOnClose = null;
-  try { if (cb) cb(); } finally {
-    const next = alertQueue.shift();
-    if (next) showAlertNow(next.title, next.message, next.onClose);
-  }
+  try { if (cb) cb(); } finally { alertQueue.finish(); }
 };
 
-
 // 按到达顺序排队，避免后到者覆盖回调导致串任务
-
-const confirmQueue = [];
-let confirmCurrent = null;
-
+const confirmQueue = createCallbackQueue((item) => {
+  $('size-confirm-message').textContent = item.message;
+  openModal('size-confirm-modal', '#size-confirm-ok');
+});
 function showConfirm(message, onOk, onCancel) {
   confirmQueue.push({ message: message || '', onOk: onOk || null, onCancel: onCancel || null });
-  pumpConfirm();
-}
-
-function pumpConfirm() {
-  if (confirmCurrent) return;          
-  const next = confirmQueue.shift();
-  if (!next) return;
-  confirmCurrent = next;
-  $('size-confirm-message').textContent = next.message;
-  openModal('size-confirm-modal', '#size-confirm-ok');
 }
 
 function settleConfirm(which) {
-  const cur = confirmCurrent;
-  confirmCurrent = null;
+  const cur = confirmQueue.current;
   closeModal('size-confirm-modal');
   // 回调无论是否抛错都要推进队列，否则后续任务永远等不到确认
   try {
     if (cur && cur[which]) cur[which]();
   } finally {
-    pumpConfirm();
+    confirmQueue.finish();
   }
 }
 
@@ -892,8 +877,14 @@ function jobLogText(j) {
 let treeRoot = null;
 let treeNodes = new Map();
 let treeCountsStale = false;
-// 按路径读取节点勾选态的自定义视图：始终由节点计数或全选标志实时推导
-const treeStates = { get(path) { const n = treeNodes.get(path); return n ? nodeState(n) : undefined; } };
+// 大目录窗口化渲染：超过阈值时只挂载视口附近的行，固定行高 + 上下占位撑起滚动高度。
+const TREE_VIRTUAL_THRESHOLD = 600;
+const TREE_WINDOW_BUFFER = 12;
+let treeFlat = [];
+let treeVirtual = false;
+let treeWinStart = -1;
+let treeWinEnd = -1;
+let treeScrollRaf = 0;
 // 复用 Collator，万级成员每次新建太贵
 const NAME_COLLATOR = new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' });
 
@@ -1073,15 +1064,15 @@ function syncTreeHeader() {
   syncExtractMode();
   updateSelCount();
 }
-function makeTreeRow(node, depth, sel) {
+function makeTreeRow(node, depth) {
   const row = document.createElement('div');
   row.className = 'file-row tree-row';
   row.dataset.path = node.path;
   row.dataset.depth = depth;
   row.style.paddingLeft = (6 + depth * 16) + 'px';
   // 缓存行内引用，避免勾选/展开时再 querySelector 整树
-  if (!sel) { sel = document.createElement('input'); sel.type = 'checkbox'; }
-  const emptyDir = node.folder && !node._treeTotal;
+  const sel = document.createElement('input'); sel.type = 'checkbox';
+  const emptyDir = node.folder && !node._leafTotal;
   sel.disabled = !!emptyDir;
   sel.setAttribute('aria-label', '选择 ' + node.name);
   const st = nodeState(node);
@@ -1125,9 +1116,16 @@ function sortKids(node) {
 
 function toggleTreeNode(node) {
   node._expanded = !node._expanded;
+  if (treeVirtual) { renderTree(); return; }
   const fl = $('filelist');
   const row = node._row;
   if (!row || !fl.contains(row)) { renderTree(); return; }
+  // 普通渲染下展开后若可见行数跨过阈值，切到窗口化，别一次性挂满整棵树
+  if (node._expanded && treeNodes.size > TREE_VIRTUAL_THRESHOLD &&
+      flattenVisibleTree().length > TREE_VIRTUAL_THRESHOLD) {
+    renderTree();
+    return;
+  }
   const depth = Number(row.dataset.depth || 0);
   
   let next = row.nextElementSibling;
@@ -1155,23 +1153,87 @@ function toggleTreeNode(node) {
 
 // 显式栈代替递归防深目录爆栈；先攒 DocumentFragment 再入 DOM 减少重排
 
-function renderTree() {
-  const fl = $('filelist'); const top = fl.scrollTop;
-  fl.innerHTML = '';
-  const frag = document.createDocumentFragment();
-  
+function flattenVisibleTree() {
+  const out = [];
+  if (!treeRoot) return out;
   const stack = [];
   for (const c of sortKids(treeRoot).reverse()) stack.push([c, 0]);
   while (stack.length) {
     const [node, depth] = stack.pop();
-    frag.appendChild(makeTreeRow(node, depth));
+    out.push([node, depth]);
     if (node.children.size && node._expanded) {
       for (const c of sortKids(node).reverse()) stack.push([c, depth + 1]);
     }
   }
-  fl.appendChild(frag);
-  fl.scrollTop = top;
-  
+  return out;
+}
+
+function treeRowHeight(fl) {
+  const css = getComputedStyle(fl).getPropertyValue('--tree-row-h');
+  const n = parseFloat(css);
+  return n > 0 ? n : 36;
+}
+
+// 按滚动位置只渲染窗口内可见行；上下占位块保持总滚动高度与行号对齐。
+function renderTreeWindow(force) {
+  const fl = $('filelist');
+  const len = treeFlat.length;
+  if (!treeVirtual) return;
+  const rowH = treeRowHeight(fl);
+  const viewH = fl.clientHeight || 320;
+  const totalH = len * rowH;
+  const maxTop = Math.max(0, totalH - viewH);
+  const top = Math.min(Math.max(0, fl.scrollTop), maxTop);
+  let start = Math.max(0, Math.floor(top / rowH) - TREE_WINDOW_BUFFER);
+  let end = Math.min(len, Math.ceil((top + viewH) / rowH) + TREE_WINDOW_BUFFER);
+  if (start > len) start = len;
+  if (end < start) end = start;
+  if (!force && start === treeWinStart && end === treeWinEnd) return;
+  treeWinStart = start; treeWinEnd = end;
+  const frag = document.createDocumentFragment();
+  if (start > 0) {
+    const pad = document.createElement('div');
+    pad.className = 'tree-pad';
+    pad.style.height = (start * rowH) + 'px';
+    frag.appendChild(pad);
+  }
+  for (let i = start; i < end; i++) {
+    const [node, depth] = treeFlat[i];
+    frag.appendChild(makeTreeRow(node, depth));
+  }
+  if (end < len) {
+    const pad = document.createElement('div');
+    pad.className = 'tree-pad';
+    pad.style.height = ((len - end) * rowH) + 'px';
+    frag.appendChild(pad);
+  }
+  fl.replaceChildren(frag);
+  if (fl.scrollTop !== top) fl.scrollTop = top;
+}
+
+function onTreeScroll() {
+  if (!treeVirtual || treeScrollRaf) return;
+  treeScrollRaf = requestAnimationFrame(() => {
+    treeScrollRaf = 0;
+    if (treeVirtual) renderTreeWindow(false);
+  });
+}
+
+function renderTree() {
+  const fl = $('filelist'); const top = fl.scrollTop;
+  treeFlat = flattenVisibleTree();
+  treeVirtual = treeFlat.length > TREE_VIRTUAL_THRESHOLD;
+  fl.classList.toggle('tree-virtual', treeVirtual);
+  if (!treeVirtual) {
+    fl.innerHTML = '';
+    const frag = document.createDocumentFragment();
+    for (const [node, depth] of treeFlat) frag.appendChild(makeTreeRow(node, depth));
+    fl.appendChild(frag);
+    fl.scrollTop = top;
+  } else {
+    treeWinStart = -1; treeWinEnd = -1;
+    renderTreeWindow(true);
+  }
   syncTreeHeader();
 }
 
@@ -1181,6 +1243,8 @@ function renderListing() {
     treeRoot = null;
     treeNodes = new Map();
     treeCountsStale = false;
+    treeFlat = []; treeVirtual = false;
+    $('filelist').classList.remove('tree-virtual');
     $('filelist').innerHTML = '';
     $('list-summary').textContent = '';
     syncExtractMode();
@@ -1228,6 +1292,17 @@ $('sel-all').onchange = () => {
   treeCountsStale = !checked;
   refreshTreeChecks();
 };
+
+// 虚拟列表滚动/尺寸变化时重算窗口；无虚拟列表时零开销。
+{
+  const fl = $('filelist');
+  if (fl) fl.addEventListener('scroll', onTreeScroll, { passive: true });
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('resize', () => {
+      if (treeVirtual) { treeWinStart = -1; treeWinEnd = -1; renderTreeWindow(true); }
+    });
+  }
+}
 
 // —— 职责：来源列表与统计 ——
 const sourceStats = {};   
@@ -1363,6 +1438,8 @@ function rememberJob(id) {
   if (seenJobs.size > SEEN_JOBS_MAX) seenJobs.delete(seenJobs.values().next().value);
 }
 const seenJobs = new Set();
+// 任务行长期复用：只增删变化项，避免每次轮询重建 Map。
+const taskRows = new Map();
 // 内层包密码提示去重：同一 promptId 只弹一次；用户取消=跳过该内层包
 const promptedJobPrompts = new Set();
 function handleActiveJobPrompt(j) {
@@ -1386,6 +1463,7 @@ function handleActiveJobPrompt(j) {
   });
 }
 let jobsInFlight = false;     // 上一个任务请求未回来时跳过本次轮询
+let jobsRequestFailed = false; // 上一次任务列表请求失败
 let monitorTimer = null;      // 面板打开时轮询任务列表（setTimeout 链，空闲退避）
 let monitorRunning = false;
 let monitorKick = false;
@@ -1399,7 +1477,7 @@ function describe(j) {
   // 进行中任务无 result，不能落到“完成”兜底，否则被误读为已结束
   
   if (!j.done) return j.stage || '';
-  const r = j.result || {};
+  const r = j.summary || j.result || {};
   if (j.cancelled) return '已停止';
   if (j.confirmResolved === 'continued') return '已确认继续解压，任务已重新提交';
   if (j.confirmResolved === 'cancelled') return '已取消解压';
@@ -1445,7 +1523,7 @@ function taskMetaText(j) {
   if (!j.done && j.stage) s += j.stage + ' · ';
   s += pct + '%';
   if (j.started) s += ' · 用时 ' + fmtElapsed(j.elapsed);
-  if (!j.done) s += ' · 正在处理，可随时停止';
+  if (!j.done && !j.queued) s += ' · 正在处理，可随时停止';
   return s;
 }
 
@@ -1488,7 +1566,11 @@ function taskRow(j, expanded) {
   logToggle.onclick = () => {
     const expanded = row.classList.toggle('expanded');
     logToggle.textContent = expanded ? '收起输出' : '查看输出';
-    if (expanded) { const pre = row.querySelector('.task-console'); if (pre) pre.scrollTop = pre.scrollHeight; }
+    if (expanded) {
+      const pre = row.querySelector('.task-console');
+      if (pre) pre.scrollTop = pre.scrollHeight;
+      loadTaskLog(row, j);
+    }
   };
   actions.appendChild(logToggle);
   // 轮询只回末尾日志，复制时才取完整
@@ -1499,7 +1581,10 @@ function taskRow(j, expanded) {
     let text = '';
     try {
       const r = await api('/api/job/log?id=' + encodeURIComponent(j.id));
-      if (r && Array.isArray(r.log) && r.log.length) text = formatLogSizes(r.log.join('\n'));
+      if (r && Array.isArray(r.log) && r.log.length) {
+        text = formatLogSizes(r.log.join('\n'));
+        row._logText = text;
+      }
     } catch (e) {  }
     if (!text) {
       const pre = row.querySelector('.task-console');
@@ -1546,51 +1631,124 @@ function taskRow(j, expanded) {
   return row;
 }
 
+// 列表接口不再携带日志；展开时按需取全文，并限制轮询频率。
+async function loadTaskLog(row, j) {
+  if (!j || !j.id || j.id === '-') return;
+  row._logAt = Date.now();
+  try {
+    const r = await api('/api/job/log?id=' + encodeURIComponent(j.id));
+    if (!row.isConnected) return;
+    const text = (r && Array.isArray(r.log) && r.log.length)
+      ? formatLogSizes(r.log.join('\n'))
+      : (j.error || '暂无输出');
+    row._logText = text;
+    const pre = row.querySelector('.task-console');
+    if (pre && row.classList.contains('expanded')) {
+      const follow = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
+      if (pre.textContent !== text) {
+        pre.textContent = text;
+        if (follow) pre.scrollTop = pre.scrollHeight;
+      }
+    }
+  } catch (e) {}
+}
+
 // 只更新变化部分，保留展开态/滚动位/焦点
+function rowEls(row) {
+  // 行内结构静态，缓存查询结果，避免每轮每行 6 次 querySelector。
+  if (!row._els) {
+    row._els = {
+      status: row.querySelector('.task-status'), fill: row.querySelector('.task-fill'),
+      meta: row.querySelector('.task-meta'), detail: row.querySelector('.task-detail'),
+      actions: row.querySelector('.task-actions'), pre: row.querySelector('.task-console'),
+    };
+  }
+  return row._els;
+}
+
+function cachedJobLogText(row, j) {
+  const log = j.log || [];
+  const sig = log.length + '|' + (log.length ? log[log.length - 1] : '') + '|' + (j.error || '');
+  if (row._rawLogSig !== sig) {
+    row._rawLogSig = sig;
+    row._rawLogText = jobLogText(j);
+  }
+  return row._rawLogText;
+}
+
 function updateTaskRow(row, j) {
   const st = jobStatus(j);
-  row.className = 'task-row ' + st.cls + (row.classList.contains('expanded') ? ' expanded' : '');
-  const status = row.querySelector('.task-status');
+  const nextCls = 'task-row ' + st.cls + (row.classList.contains('expanded') ? ' expanded' : '');
+  if (row.className !== nextCls) row.className = nextCls;
+  const els = rowEls(row);
+  const status = els.status;
   if (status && (status.className !== 'task-status ' + st.cls || status.textContent !== st.text)) {
     status.className = 'task-status ' + st.cls; status.textContent = st.text;
   }
-  const fill = row.querySelector('.task-fill');
+  const fill = els.fill;
   if (fill) {
     fill.className = 'task-fill' + (j.cancelled ? ' cancelled' : '');
     fill.style.width = (j.progress || 0) + '%';
   }
-  const meta = row.querySelector('.task-meta');
+  const meta = els.meta;
   if (meta) {
     const t = taskMetaText(j);
     if (meta.textContent !== t) meta.textContent = t;
   }
-  const detail = row.querySelector('.task-detail');
+  const detail = els.detail;
   if (detail) { const t = describe(j); if (detail.textContent !== t) detail.textContent = t; }
-  const actions = row.querySelector('.task-actions');
+  const actions = els.actions;
   if (actions) {
     const wantRetry = !!(j.done && j.needPassword && !j.ok);
-    const hasRetry = !!actions.querySelector('.task-retry');
+    let retryBtn = actions.querySelector('.task-retry');
+    if (wantRetry && !retryBtn) {
+      retryBtn = document.createElement('button');
+      retryBtn.className = 'ghost task-retry'; retryBtn.type = 'button';
+      retryBtn.textContent = '重新输入密码';
+      retryBtn.onclick = () => retryPasswordJob(j.id, j.kind);
+      const stop = actions.querySelector('.task-stop');
+      if (stop) actions.insertBefore(retryBtn, stop); else actions.appendChild(retryBtn);
+    } else if (!wantRetry && retryBtn) {
+      retryBtn.remove();
+    }
     const wantConfirm = !!(j.done && j.needConfirm && !j.ok);
-    const hasConfirm = !!actions.querySelector('.task-confirm');
-    if (wantRetry !== hasRetry || wantConfirm !== hasConfirm) {
-      const fresh = taskRow(j, row.classList.contains('expanded')).querySelector('.task-actions');
-      actions.replaceChildren(...fresh.children);
+    let confirmBtn = actions.querySelector('.task-confirm');
+    if (wantConfirm && !confirmBtn) {
+      confirmBtn = document.createElement('button');
+      confirmBtn.className = 'ghost task-confirm'; confirmBtn.type = 'button';
+      confirmBtn.textContent = '查看并确认';
+      confirmBtn.onclick = () => retrySizeConfirm(j.id, j.error);
+      const stop = actions.querySelector('.task-stop');
+      if (stop) actions.insertBefore(confirmBtn, stop); else actions.appendChild(confirmBtn);
+    } else if (!wantConfirm && confirmBtn) {
+      confirmBtn.remove();
     }
     const stop = actions.querySelector('.task-stop');
     if (stop && j.done) stop.remove();
     if (!stop && !j.done) {
-      const fresh = taskRow(j, false).querySelector('.task-stop');
-      if (fresh) actions.appendChild(fresh);
+      const btn = document.createElement('button');
+      btn.className = 'ghost danger task-stop'; btn.type = 'button';
+      btn.textContent = '停止任务';
+      btn.onclick = async () => {
+        try {
+          const r = await api('/api/cancel', 'POST', { id: j.id });
+          toast(r && r.cancelled ? '已请求停止' : '任务不存在或已结束');
+          refreshTasks();
+        } catch (e) { toast('停止失败: ' + e.message); }
+      };
+      actions.appendChild(btn);
     }
   }
-  const pre = row.querySelector('.task-console');
+  const pre = els.pre;
   if (pre) {
-    const text = jobLogText(j);
+    const expanded = row.classList.contains('expanded');
+    const text = (expanded && row._logText != null) ? row._logText : cachedJobLogText(row, j);
     if (pre.textContent !== text) {
       const follow = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
       pre.textContent = text;
       if (follow) pre.scrollTop = pre.scrollHeight;
     }
+    if (expanded && (!row._logAt || Date.now() - row._logAt > 1500)) loadTaskLog(row, j);
   }
 }
 
@@ -1604,6 +1762,7 @@ async function refreshTasks() {
     const r = await api('/api/jobs', 'GET', null, 20000);
     setStatus(true, '', 'jobs');
     const jobs = r.jobs || [];
+    jobsRequestFailed = false;
     const active = jobs.filter(j => !j.done).length;
     const badge = $('task-badge');
     badge.hidden = active === 0;
@@ -1636,15 +1795,20 @@ async function refreshTasks() {
     for (const key of tracked) if (!liveIds.has(key)) jobParams.delete(key);
 
     // 按 id 复用行，避免每秒重建导致点击落空/掉帧
-    const existing = new Map([...list.children].map(r => [r.dataset.id, r]));
     const keep = new Set();
     for (const j of jobs) {
       keep.add(j.id);
-      const row = existing.get(j.id);
+      const row = taskRows.get(j.id);
       if (row) updateTaskRow(row, j);
-      else list.appendChild(taskRow(j, false));
+      else {
+        const created = taskRow(j, false);
+        taskRows.set(j.id, created);
+        list.appendChild(created);
+      }
     }
-    for (const [id, row] of existing) if (!keep.has(id)) row.remove();
+    for (const [id, row] of taskRows) {
+      if (!keep.has(id)) { row.remove(); taskRows.delete(id); }
+    }
 
     for (const j of jobs) {
       if (!j.done) handleActiveJobPrompt(j);
@@ -1688,6 +1852,7 @@ async function refreshTasks() {
     firstTaskSync = false;   
     return jobs;
   } catch (e) {
+    jobsRequestFailed = true;
     setStatus(false, '任务监测连接失败: ' + e.message, 'jobs');
     return null;   
   } finally {
@@ -1762,7 +1927,6 @@ function stopMonitor() {
   monitorRunning = false;
   monitorKick = false;
   clearTimeout(monitorTimer); monitorTimer = null;
-  stopStatus();
 }
 function scheduleMonitor(delay) {
   clearTimeout(monitorTimer);
@@ -1776,7 +1940,7 @@ async function monitorTick() {
   let idle = false;
   try {
     const jobs = await refreshTasks();
-    idle = !anyActiveJobs(jobs);
+    idle = jobs === null ? jobsRequestFailed : !anyActiveJobs(jobs);
     // 请求在飞期间启动过新任务：即使旧响应显示空闲，也不能停轮询。
     if (idle && activeTab !== 'tasks' && !monitorKick) { stopMonitor(); return; }
     monitorKick = false;
@@ -1797,10 +1961,15 @@ function startMonitor(skipRefresh) {
   }
   monitorRunning = true;
   monitorDelay = POLL_ACTIVE_MS;
-  startStatus();
   if (!skipRefresh) refreshTasks();
   scheduleMonitor(monitorDelay);
 }
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !monitorRunning) return;
+  monitorDelay = POLL_ACTIVE_MS;
+  refreshTasks();
+  scheduleMonitor(POLL_ACTIVE_MS);
+});
 
 async function startJob(endpoint, payload, title) {
   try {
@@ -1826,22 +1995,19 @@ async function startJob(endpoint, payload, title) {
 
 
 // webview 恢复勾选不触发 change，故主动复位：覆盖默认关，自动重命名默认开。
-for (const id of ['overwrite', 'ar-overwrite']) $(id).checked = false;
-for (const id of ['auto-rename', 'ar-auto-rename']) $(id).checked = true;
-
-$('overwrite').addEventListener('change', (e) => {
-  if (e.target.checked) $('auto-rename').checked = false;
-});
-$('auto-rename').addEventListener('change', (e) => {
-  if (e.target.checked) $('overwrite').checked = false;
-});
-
-$('ar-overwrite').addEventListener('change', (e) => {
-  if (e.target.checked) $('ar-auto-rename').checked = false;
-});
-$('ar-auto-rename').addEventListener('change', (e) => {
-  if (e.target.checked) $('ar-overwrite').checked = false;
-});
+// 两组（解压/压缩）覆盖与自动重命名互斥，同一套逻辑。
+for (const [overwriteId, renameId] of [
+  ['overwrite', 'auto-rename'], ['ar-overwrite', 'ar-auto-rename']
+]) {
+  $(overwriteId).checked = false;
+  $(renameId).checked = true;
+  $(overwriteId).addEventListener('change', (e) => {
+    if (e.target.checked) $(renameId).checked = false;
+  });
+  $(renameId).addEventListener('change', (e) => {
+    if (e.target.checked) $(overwriteId).checked = false;
+  });
+}
 
 $('btn-list').onclick = () => onExtractPrimary();
 $('codepage').onchange = () => {
@@ -2002,7 +2168,7 @@ async function onBatchExtract() {
     return;
   }
   // 缓存密码只对含该绑定的包有效，否则会串到无关包
-  const cachedPwd = sessionPassword && paths.includes(sessionPasswordPath) ? sessionPassword : '';
+  const cachedPwd = sessionPassword && (!sessionPasswordPath || paths.includes(sessionPasswordPath)) ? sessionPassword : '';
   const cachedEnc = cachedPwd ? sessionPasswordEncoding : '';
   batchExtracting = true; syncExtractMode();
   try {
@@ -2309,34 +2475,39 @@ $('parallel-limit').onchange = async () => {
 };
 
 // —— 职责：fnOS 文件选择器与内置浏览器 ——
-const PICK_CANCELLED = 'cancelled';
 const PICK_FAILED = 'failed';
+// 统一写回选择器/浏览器选中的路径
+function applyPicked(target, picked, append) {
+  if (!target || !picked.length) return;
+  if (target === $('open-path')) {
+    // 选中的包进 chip（显示文件名），输入框不堆路径；已选的继续保留
+    addExtractPicked(picked);
+    target.value = '';
+    invalidateListing();
+  } else if (target.id === 'src-path') {
+    sources = [...new Set([...sources, ...picked])];
+    target.value = '';
+    refreshSources();
+  } else {
+    const base = append ? target.value.split(',').map(s => s.trim()).filter(Boolean) : [];
+    target.value = [...new Set([...base, ...picked])].join(', ');
+  }
+}
 async function pickInto(target, directory, multiple) {
+  // 独立 Web 无宿主选择器：交给内置浏览器，别再调用会空返的 pickFile
+  if (app.isStandaloneWeb) return PICK_FAILED;
   let picked;
   try {
     
     picked = await app.pickFile({ multiple: !!multiple, directory: !!directory });
   } catch (e) {
     
-    if (e && e.message === 'cancel') return PICK_CANCELLED;
+    if (e && e.message === 'cancel') return;
     
     toast('打开选择器失败，请手动输入路径');
     return PICK_FAILED;
   }
-  if (picked && picked.length) {
-    if (target === $('open-path')) {
-      // 选中的包进 chip（显示文件名），输入框不堆路径；已选的继续保留
-      addExtractPicked(picked);
-      target.value = '';
-      invalidateListing();
-    } else if (target.id === 'src-path') {
-      sources = [...new Set([...sources, ...picked])];
-      target.value = '';
-      refreshSources();
-    } else {
-      target.value = [...new Set(picked)].join(', ');
-    }
-  }
+  if (picked && picked.length) applyPicked(target, picked, false);
   // 手动关闭返回 undefined，不再补弹
   return picked && picked[0];
 }
@@ -2513,22 +2684,7 @@ $('browse-ok').onclick = () => {
       }
     }
     const picked = [...browseSelection];
-    if (picked.length) {
-      if (browseTarget === $('src-path')) {
-        
-        sources = [...new Set([...sources, ...picked])];
-        browseTarget.value = '';
-        refreshSources();
-      } else if (browseTarget === $('open-path')) {
-        // 与压缩页一致：选中的包进 chip（显示文件名），输入框不堆路径
-        addExtractPicked(picked);
-        browseTarget.value = '';
-        invalidateListing();
-      } else if (browseTarget) {
-        const existing = browseTarget.value.split(',').map(s => s.trim()).filter(Boolean);
-        browseTarget.value = [...new Set([...existing, ...picked])].join(', ');
-      }
-    }
+    if (picked.length) applyPicked(browseTarget, picked, true);
   } else if (browseTarget) {
     // 选中项优先于路径栏（路径栏仅手输兜底）
     const chosen = !browseDirOnly && browseSelection.size === 1 ? [...browseSelection][0] : null;
@@ -2547,7 +2703,7 @@ for (const [btnId, target, isDir, multi] of [
 ]) {
   const btn = $(btnId);
   if (!btn) continue;
-  if (typeof app.pickFile === 'function') {
+  if (typeof app.pickFile === 'function' && !app.isStandaloneWeb) {
     btn.onclick = () => pickInto(target, isDir, multi).then(p => {
       
       if (p === PICK_FAILED) openBrowser(target, '', multi, isDir);

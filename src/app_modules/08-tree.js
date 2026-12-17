@@ -2,8 +2,14 @@
 let treeRoot = null;
 let treeNodes = new Map();
 let treeCountsStale = false;
-// 按路径读取节点勾选态的自定义视图：始终由节点计数或全选标志实时推导
-const treeStates = { get(path) { const n = treeNodes.get(path); return n ? nodeState(n) : undefined; } };
+// 大目录窗口化渲染：超过阈值时只挂载视口附近的行，固定行高 + 上下占位撑起滚动高度。
+const TREE_VIRTUAL_THRESHOLD = 600;
+const TREE_WINDOW_BUFFER = 12;
+let treeFlat = [];
+let treeVirtual = false;
+let treeWinStart = -1;
+let treeWinEnd = -1;
+let treeScrollRaf = 0;
 // 复用 Collator，万级成员每次新建太贵
 const NAME_COLLATOR = new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' });
 
@@ -183,15 +189,15 @@ function syncTreeHeader() {
   syncExtractMode();
   updateSelCount();
 }
-function makeTreeRow(node, depth, sel) {
+function makeTreeRow(node, depth) {
   const row = document.createElement('div');
   row.className = 'file-row tree-row';
   row.dataset.path = node.path;
   row.dataset.depth = depth;
   row.style.paddingLeft = (6 + depth * 16) + 'px';
   // 缓存行内引用，避免勾选/展开时再 querySelector 整树
-  if (!sel) { sel = document.createElement('input'); sel.type = 'checkbox'; }
-  const emptyDir = node.folder && !node._treeTotal;
+  const sel = document.createElement('input'); sel.type = 'checkbox';
+  const emptyDir = node.folder && !node._leafTotal;
   sel.disabled = !!emptyDir;
   sel.setAttribute('aria-label', '选择 ' + node.name);
   const st = nodeState(node);
@@ -235,9 +241,16 @@ function sortKids(node) {
 
 function toggleTreeNode(node) {
   node._expanded = !node._expanded;
+  if (treeVirtual) { renderTree(); return; }
   const fl = $('filelist');
   const row = node._row;
   if (!row || !fl.contains(row)) { renderTree(); return; }
+  // 普通渲染下展开后若可见行数跨过阈值，切到窗口化，别一次性挂满整棵树
+  if (node._expanded && treeNodes.size > TREE_VIRTUAL_THRESHOLD &&
+      flattenVisibleTree().length > TREE_VIRTUAL_THRESHOLD) {
+    renderTree();
+    return;
+  }
   const depth = Number(row.dataset.depth || 0);
   
   let next = row.nextElementSibling;
@@ -265,23 +278,87 @@ function toggleTreeNode(node) {
 
 // 显式栈代替递归防深目录爆栈；先攒 DocumentFragment 再入 DOM 减少重排
 
-function renderTree() {
-  const fl = $('filelist'); const top = fl.scrollTop;
-  fl.innerHTML = '';
-  const frag = document.createDocumentFragment();
-  
+function flattenVisibleTree() {
+  const out = [];
+  if (!treeRoot) return out;
   const stack = [];
   for (const c of sortKids(treeRoot).reverse()) stack.push([c, 0]);
   while (stack.length) {
     const [node, depth] = stack.pop();
-    frag.appendChild(makeTreeRow(node, depth));
+    out.push([node, depth]);
     if (node.children.size && node._expanded) {
       for (const c of sortKids(node).reverse()) stack.push([c, depth + 1]);
     }
   }
-  fl.appendChild(frag);
-  fl.scrollTop = top;
-  
+  return out;
+}
+
+function treeRowHeight(fl) {
+  const css = getComputedStyle(fl).getPropertyValue('--tree-row-h');
+  const n = parseFloat(css);
+  return n > 0 ? n : 36;
+}
+
+// 按滚动位置只渲染窗口内可见行；上下占位块保持总滚动高度与行号对齐。
+function renderTreeWindow(force) {
+  const fl = $('filelist');
+  const len = treeFlat.length;
+  if (!treeVirtual) return;
+  const rowH = treeRowHeight(fl);
+  const viewH = fl.clientHeight || 320;
+  const totalH = len * rowH;
+  const maxTop = Math.max(0, totalH - viewH);
+  const top = Math.min(Math.max(0, fl.scrollTop), maxTop);
+  let start = Math.max(0, Math.floor(top / rowH) - TREE_WINDOW_BUFFER);
+  let end = Math.min(len, Math.ceil((top + viewH) / rowH) + TREE_WINDOW_BUFFER);
+  if (start > len) start = len;
+  if (end < start) end = start;
+  if (!force && start === treeWinStart && end === treeWinEnd) return;
+  treeWinStart = start; treeWinEnd = end;
+  const frag = document.createDocumentFragment();
+  if (start > 0) {
+    const pad = document.createElement('div');
+    pad.className = 'tree-pad';
+    pad.style.height = (start * rowH) + 'px';
+    frag.appendChild(pad);
+  }
+  for (let i = start; i < end; i++) {
+    const [node, depth] = treeFlat[i];
+    frag.appendChild(makeTreeRow(node, depth));
+  }
+  if (end < len) {
+    const pad = document.createElement('div');
+    pad.className = 'tree-pad';
+    pad.style.height = ((len - end) * rowH) + 'px';
+    frag.appendChild(pad);
+  }
+  fl.replaceChildren(frag);
+  if (fl.scrollTop !== top) fl.scrollTop = top;
+}
+
+function onTreeScroll() {
+  if (!treeVirtual || treeScrollRaf) return;
+  treeScrollRaf = requestAnimationFrame(() => {
+    treeScrollRaf = 0;
+    if (treeVirtual) renderTreeWindow(false);
+  });
+}
+
+function renderTree() {
+  const fl = $('filelist'); const top = fl.scrollTop;
+  treeFlat = flattenVisibleTree();
+  treeVirtual = treeFlat.length > TREE_VIRTUAL_THRESHOLD;
+  fl.classList.toggle('tree-virtual', treeVirtual);
+  if (!treeVirtual) {
+    fl.innerHTML = '';
+    const frag = document.createDocumentFragment();
+    for (const [node, depth] of treeFlat) frag.appendChild(makeTreeRow(node, depth));
+    fl.appendChild(frag);
+    fl.scrollTop = top;
+  } else {
+    treeWinStart = -1; treeWinEnd = -1;
+    renderTreeWindow(true);
+  }
   syncTreeHeader();
 }
 
@@ -291,6 +368,8 @@ function renderListing() {
     treeRoot = null;
     treeNodes = new Map();
     treeCountsStale = false;
+    treeFlat = []; treeVirtual = false;
+    $('filelist').classList.remove('tree-virtual');
     $('filelist').innerHTML = '';
     $('list-summary').textContent = '';
     syncExtractMode();
@@ -338,3 +417,14 @@ $('sel-all').onchange = () => {
   treeCountsStale = !checked;
   refreshTreeChecks();
 };
+
+// 虚拟列表滚动/尺寸变化时重算窗口；无虚拟列表时零开销。
+{
+  const fl = $('filelist');
+  if (fl) fl.addEventListener('scroll', onTreeScroll, { passive: true });
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('resize', () => {
+      if (treeVirtual) { treeWinStart = -1; treeWinEnd = -1; renderTreeWindow(true); }
+    });
+  }
+}

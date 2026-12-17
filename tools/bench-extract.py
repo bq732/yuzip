@@ -14,7 +14,8 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, os.pardir, "src")
-ROOT = os.environ.get("YUZIP_TMP") or tempfile.mkdtemp(prefix="yuzip-bench-", dir="/tmp")
+import testlib
+ROOT = testlib.make_root("yuzip-bench-", ("YUZIP_TMP",))
 _VAR_DIR = os.path.join(ROOT, "_var")
 os.environ.setdefault("TRIM_PKGVAR", _VAR_DIR)
 os.environ.setdefault("YUZIP_TEMP_JOURNAL", os.path.join(_VAR_DIR, "tempfiles.journal"))
@@ -26,19 +27,9 @@ sys.path.insert(0, SRC)
 import server as server  # noqa: E402
 
 
-def _find_7z():
-    return os.environ.get("YUZIP_7Z") or next(
-        (p for p in (shutil.which(n) for n in ("7zz", "7zzs", "7z", "7za")) if p),
-        "/tmp/7zmac/7zz")
-
-
 def _setup_vol(real):
-    names = {re.escape(os.path.basename(real)),
-             re.escape(os.path.basename(os.path.dirname(real))) or "tmp"}
-    alt = "|".join(sorted(names))
-    server.VOL_RE = re.compile(r"^/(private/)?(" + alt + r")(/|$)")
-    server.VOL_ROOT_RE = re.compile(r"^/(private/)?(" + alt + r")$")
-    server.SEVENZ = _find_7z()
+    testlib.allow_test_root(server, real)
+    testlib.require_7z(server)
 
 
 def _job():
@@ -94,6 +85,10 @@ def main():
     _t0 = time.perf_counter()
     ap = argparse.ArgumentParser()
     ap.add_argument("--size-mb", type=int, default=64, help="大文件样本大小（MiB）")
+    ap.add_argument("--baseline", help="与基线 JSON 比较，任一用例耗时超过基线×(1+阈值) 则非零退出")
+    ap.add_argument("--save-baseline", help="把本次耗时写入基线 JSON（如 baseline.json）")
+    ap.add_argument("--max-regress", type=float, default=0.5,
+                    help="允许的耗时回退比例（默认 0.5 即 1.5 倍）")
     ap.add_argument("--one", nargs=3, metavar=("NAME", "ARCHIVE", "DEST"),
                     help=argparse.SUPPRESS)
     ap.add_argument("--params", default="{}", help=argparse.SUPPRESS)
@@ -118,6 +113,7 @@ def main():
     _setup_vol(os.path.realpath(ROOT))
     samples = _make_samples(args.size_mb)
     results = {}
+    failed = []
     print("%-12s %9s %9s %10s" % ("sample", "seconds", "cpu", "peak_rss"))
     for name in ("zip-big", "targz-big", "7z-big", "zip-aes", "zip-many"):
         path, params = samples[name]["path"], samples[name]["params"]
@@ -129,13 +125,33 @@ def main():
                            capture_output=True, text=True, env=env)
         if r.returncode != 0:
             print("%-12s FAILED: %s" % (name, (r.stderr or r.stdout).strip().splitlines()[-1:]))
+            failed.append(name)
             continue
         stats = json.loads(r.stdout.strip().splitlines()[-1])
         results[name] = stats
         print("%-12s %9.3f %9.3f %8.1f MB" % (name, stats["seconds"], stats["cpu"],
                                               stats["rss_kb"] / 1024))
-    return results
+    status = 0
+    if failed:
+        print("failed samples: %s" % ", ".join(failed), file=sys.stderr)
+        status = 1
+    if args.save_baseline:
+        with open(args.save_baseline, "w", encoding="utf-8") as fh:
+            json.dump({k: {"seconds": v["seconds"]} for k, v in results.items()}, fh,
+                      indent=2, sort_keys=True)
+    if args.baseline:
+        with open(args.baseline, encoding="utf-8") as fh:
+            base = json.load(fh)
+        for name, cur in results.items():
+            if name not in base:
+                continue
+            limit = base[name]["seconds"] * (1 + args.max_regress)
+            if cur["seconds"] > limit:
+                print("REGRESSION %-12s %.3fs > %.3fs (baseline %.3fs)"
+                      % (name, cur["seconds"], limit, base[name]["seconds"]), file=sys.stderr)
+                status = 1
+    return status
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main() or 0)

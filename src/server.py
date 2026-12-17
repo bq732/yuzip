@@ -1,90 +1,64 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""YuZip 后端：fnOS 网关后的 Unix-socket HTTP 服务，仅用标准库；旧式编码名的 ZIP 走 zipfile 以便按代码页修复乱码。"""
+"""YuZip 后端兼容入口：实现已拆分到 ``yuzip_server`` 包。
 
-import bisect
-import base64
+旧脚本与回归测试仍 ``import server``，并常通过 ``server.XXX = ...`` 做模块级重绑；
+本模块用 ``__getattr__/__setattr__`` 把符号读写转发给真正拥有它的职责模块。
+"""
+
 import collections
-import contextlib
-import ctypes
-import ctypes.util
-import glob
-import queue as _queue
-import hashlib
-import hmac
-import io as _io
-import json
 import os
-import re
-import shutil
-import signal
-import socket
-import socketserver
-import struct
-import subprocess
-import sys
 import tempfile
-import threading
-import time
-import urllib.parse
-import uuid
-import zipfile
-import zlib
-from concurrent.futures import ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler
+import types
+import sys as _sys
 
-_CACHE_LOCK = threading.RLock()
-_EVP_AES = None
-_EVP_AES_FAILED = False   # 初始化失败后不再重试，避免每次解密都去 dlopen
+from yuzip_server import _OWNERS
+from yuzip_server.http_server import main
 
-# 魔数集中定义，避免散落各难以调参。
-LOG_CHUNK = 1 << 16
-LOG_TAIL = 8
-LOG_BUFFER_MAX = 65536
-LOG_KEEP_TAIL = 4096
-POLL_TICK = 0.5
-ZIP_PREFIX_SCAN = 16 * 1024 * 1024
-PROGRESS_RE = re.compile(rb"(\d{1,3})\s*%")  # 进度百分比正则（预编译，避免每块重编译）
 
-APP_NAME = "com.yu.yuzip"
-APPDEST = os.environ.get("TRIM_APPDEST", os.path.dirname(os.path.abspath(__file__)))
-WWW_DIR = os.environ.get("YUZIP_WWW", os.path.join(APPDEST, "www"))
-SEVENZ = os.environ.get("YUZIP_7Z", os.path.join(APPDEST, "bin", "7zzs"))
-GATEWAY_PREFIX = os.environ.get("GATEWAY_PREFIX", "/app/com-yu-yuzip").rstrip("/")
-SOCKET_PATH = os.environ.get("SOCKET_PATH", os.path.join(APPDEST, "app.sock"))
-# socket 访问模式：默认仅属主可访问，网关以其他用户运行时可用环境变量放宽。
-SOCKET_MODE = int(os.environ.get("YUZIP_SOCKET_MODE", "0o600"), 8)
-API_SOCKET = "/var/run/trim_open_gateway_apiscope.socket"
+class _ServerModule(types.ModuleType):
+    """把模块属性读写转发到拥有该符号的职责模块。"""
 
-VOL_RE = re.compile(r"^/vol\d+(/|$)")
-VOL_ROOT_RE = re.compile(r"^/vol\d+$")
+    def __getattribute__(self, name):
+        if not name.startswith("__"):
+            md = types.ModuleType.__getattribute__(self, "__dict__")
+            owners = md.get("_OWNERS")
+            if owners is not None:
+                owner = owners.get(name)
+                if owner is not None:
+                    return getattr(owner, name)
+        return types.ModuleType.__getattribute__(self, name)
 
-# 拆分到 yuzip_server/ 后按固定顺序 exec 合并（而非 import）：网关与回归脚本仍以单一 server 模块取符号，
-# 且测试在模块级重绑 SEVENZ/VAULT_FILE/check_acl，只有共用同一份 globals() 才能让重绑生效。
-_FRAGMENT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "yuzip_server")
-_FRAGMENTS = (
-    "core.py",
-    "http_helpers.py",
-    "pathutil.py",
-    "codec.py",
-    "acl.py",
-    "vault.py",
-    "settings.py",
-    "runner.py",
-    "zipwrite.py",
-    "format.py",
-    "listing.py",
-    "jobs.py",
-    "splitstream.py",
-    "extract.py",
-    "nested.py",
-    "archive.py",
-    "http_server.py",
-)
-for _fragment in _FRAGMENTS:
-    _fragment_path = os.path.join(_FRAGMENT_DIR, _fragment)
-    with open(_fragment_path, "r", encoding="utf-8") as _fh:
-        exec(compile(_fh.read(), _fragment_path, "exec"), globals())
+    def __getattr__(self, name):
+        owner = _OWNERS.get(name)
+        if owner is not None:
+            return getattr(owner, name)
+        raise AttributeError("module %r has no attribute %r" % (self.__name__, name))
+
+    def __setattr__(self, name, value):
+        owner = _OWNERS.get(name)
+        if owner is not None:
+            setattr(owner, name, value)
+            return
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name):
+        owner = _OWNERS.get(name)
+        if owner is not None:
+            delattr(owner, name)
+            return
+        super().__delattr__(name)
+
+    def __dir__(self):
+        return sorted(set(super().__dir__()) | set(_OWNERS))
+
+
+_mod = _sys.modules.get(__name__)
+if _mod is not None:
+    _mod.__class__ = _ServerModule
+    # 让 mock.patch.object 把转发符号视为模块自带属性，退出时能按原值恢复
+    for _sym, _owner in _OWNERS.items():
+        _mod.__dict__.setdefault(_sym, getattr(_owner, _sym))
 
 if __name__ == "__main__":
     main()

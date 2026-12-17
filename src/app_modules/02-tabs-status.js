@@ -21,7 +21,7 @@ function showTab(name) {
   if (name === 'settings') loadVault();
   else if (changed) maskVaultPasswords();
   if (name === 'tasks') startMonitor();
-  else if (!monitorRunning) stopStatus();   
+  else if (!monitorRunning) stopMonitor();
 }
 for (const t of document.querySelectorAll('.tab')) {
   t.onclick = () => showTab(t.dataset.tab);
@@ -54,31 +54,10 @@ function setStatus(ok, text, source) {
   el.hidden = !failed;
   el.textContent = failed || '';
 }
-// 仅在任务页/监测时探活，否则空闲约1200次/小时无用请求；单飞防慢网堆叠
-
-let statusInFlight = false;
-async function checkStatus() {
-  if (document.hidden || statusInFlight) return;
-  if (activeTab !== 'tasks' && !monitorRunning) return;
-  statusInFlight = true;
-  try {
-    await api('/api/ping');
-    setStatus(true, '', 'ping');
-  } catch (e) {
-    setStatus(false, '连接失败: ' + e.message, 'ping');
-  } finally {
-    statusInFlight = false;
-  }
-}
-let checkStatusTimer = null;
-function startStatus() {
-  if (checkStatusTimer == null) checkStatusTimer = setInterval(checkStatus, 3000);
-}
-function stopStatus() {
-  clearInterval(checkStatusTimer); checkStatusTimer = null;
-}
+// 服务状态并入任务轮询（monitorTick）：任务页/监控期间每轮 /api/jobs 的结果已能反映连接状态，
+// 不再另跑 3s 一次的 /api/ping 定时器，避免两条轮询并存与慢网堆叠。
 window.addEventListener('pagehide', () => {
-  if (!document.persisted) { stopStatus(); stopMonitor(); }
+  if (!document.persisted) stopMonitor();
 });
 window.addEventListener('pageshow', (e) => {
   if (e.persisted) startMonitor();

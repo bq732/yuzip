@@ -1,32 +1,37 @@
 // —— 职责：fnOS 文件选择器与内置浏览器 ——
-const PICK_CANCELLED = 'cancelled';
 const PICK_FAILED = 'failed';
+// 统一写回选择器/浏览器选中的路径
+function applyPicked(target, picked, append) {
+  if (!target || !picked.length) return;
+  if (target === $('open-path')) {
+    // 选中的包进 chip（显示文件名），输入框不堆路径；已选的继续保留
+    addExtractPicked(picked);
+    target.value = '';
+    invalidateListing();
+  } else if (target.id === 'src-path') {
+    sources = [...new Set([...sources, ...picked])];
+    target.value = '';
+    refreshSources();
+  } else {
+    const base = append ? target.value.split(',').map(s => s.trim()).filter(Boolean) : [];
+    target.value = [...new Set([...base, ...picked])].join(', ');
+  }
+}
 async function pickInto(target, directory, multiple) {
+  // 独立 Web 无宿主选择器：交给内置浏览器，别再调用会空返的 pickFile
+  if (app.isStandaloneWeb) return PICK_FAILED;
   let picked;
   try {
     
     picked = await app.pickFile({ multiple: !!multiple, directory: !!directory });
   } catch (e) {
     
-    if (e && e.message === 'cancel') return PICK_CANCELLED;
+    if (e && e.message === 'cancel') return;
     
     toast('打开选择器失败，请手动输入路径');
     return PICK_FAILED;
   }
-  if (picked && picked.length) {
-    if (target === $('open-path')) {
-      // 选中的包进 chip（显示文件名），输入框不堆路径；已选的继续保留
-      addExtractPicked(picked);
-      target.value = '';
-      invalidateListing();
-    } else if (target.id === 'src-path') {
-      sources = [...new Set([...sources, ...picked])];
-      target.value = '';
-      refreshSources();
-    } else {
-      target.value = [...new Set(picked)].join(', ');
-    }
-  }
+  if (picked && picked.length) applyPicked(target, picked, false);
   // 手动关闭返回 undefined，不再补弹
   return picked && picked[0];
 }
@@ -203,22 +208,7 @@ $('browse-ok').onclick = () => {
       }
     }
     const picked = [...browseSelection];
-    if (picked.length) {
-      if (browseTarget === $('src-path')) {
-        
-        sources = [...new Set([...sources, ...picked])];
-        browseTarget.value = '';
-        refreshSources();
-      } else if (browseTarget === $('open-path')) {
-        // 与压缩页一致：选中的包进 chip（显示文件名），输入框不堆路径
-        addExtractPicked(picked);
-        browseTarget.value = '';
-        invalidateListing();
-      } else if (browseTarget) {
-        const existing = browseTarget.value.split(',').map(s => s.trim()).filter(Boolean);
-        browseTarget.value = [...new Set([...existing, ...picked])].join(', ');
-      }
-    }
+    if (picked.length) applyPicked(browseTarget, picked, true);
   } else if (browseTarget) {
     // 选中项优先于路径栏（路径栏仅手输兜底）
     const chosen = !browseDirOnly && browseSelection.size === 1 ? [...browseSelection][0] : null;
@@ -237,7 +227,7 @@ for (const [btnId, target, isDir, multi] of [
 ]) {
   const btn = $(btnId);
   if (!btn) continue;
-  if (typeof app.pickFile === 'function') {
+  if (typeof app.pickFile === 'function' && !app.isStandaloneWeb) {
     btn.onclick = () => pickInto(target, isDir, multi).then(p => {
       
       if (p === PICK_FAILED) openBrowser(target, '', multi, isDir);

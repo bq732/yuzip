@@ -1,16 +1,24 @@
 # —— 职责：任务队列：任务视图、worker、提交与调度 ——
+
+import collections
+import threading
+import time
+import uuid
+
+from . import config as _yz_config
+
 def sweep_jobs():
     """清理旧的已完成任务，使长时间运行的服务不会无限膨胀。"""
     now = time.time()
-    with JOBS_LOCK:
-        dead = [jid for jid, j in JOBS.items()
-                if j.get("done") and now - j.get("finished", now) > JOB_KEEP_SECONDS]
+    with _yz_core.JOBS_LOCK:
+        dead = [jid for jid, j in _yz_core.JOBS.items()
+                if j.get("done") and now - j.get("finished", now) > _yz_core.JOB_KEEP_SECONDS]
         for jid in dead:
-            JOBS.pop(jid, None)
-        if len(JOBS) > JOB_MAX:
-            finished = sorted((j.get("finished", 0), jid) for jid, j in JOBS.items() if j.get("done"))
-            for _, jid in finished[:len(JOBS) - JOB_MAX]:
-                JOBS.pop(jid, None)
+            _yz_core.JOBS.pop(jid, None)
+        if len(_yz_core.JOBS) > _yz_core.JOB_MAX:
+            finished = sorted((j.get("finished", 0), jid) for jid, j in _yz_core.JOBS.items() if j.get("done"))
+            for _, jid in finished[:len(_yz_core.JOBS) - _yz_core.JOB_MAX]:
+                _yz_core.JOBS.pop(jid, None)
 
 def _seal_job_params(params):
     """把提交参数里明文密码换成密文再存入 job，避免明文在 job 内存驻留 1 小时；体积超限确认后需原密码重提，故不能丢弃，且绝不进入 job_view。"""
@@ -19,7 +27,7 @@ def _seal_job_params(params):
     sealed = dict(params)
     pwd = sealed.get("password")
     if isinstance(pwd, str) and pwd:
-        sealed["password"] = _vault_enc(pwd)
+        sealed["password"] = _yz_vault._vault_enc(pwd)
         # 标记过 Vault 条目 id：确认重提时据此还原，避免误把用户明文密码当密文。
         sealed["_sealedPassword"] = True
     return sealed
@@ -30,13 +38,18 @@ def _unseal_job_params(params):
         return None
     out = dict(params)
     if out.pop("_sealedPassword", False):
-        out["password"] = _vault_dec(out.get("password"))
+        out["password"] = _yz_vault._vault_dec(out.get("password"))
     return out
+
+def ephemeral_job(kind="list"):
+    """临时任务载体：供不经过 worker 的同步接口（列目录/批量预检）直接调用。"""
+    return {"id": "-", "kind": kind, "progress": 0, "log": [],
+            "proc": None, "procs": [], "cancelled": False}
 
 def new_job(kind, title="", uid=None, params=None):
     jid = uuid.uuid4().hex[:12]
-    with JOBS_LOCK:
-        JOBS[jid] = {
+    with _yz_core.JOBS_LOCK:
+        _yz_core.JOBS[jid] = {
             "id": jid, "kind": kind, "title": title or kind, "done": False, "ok": False,
             "progress": 0, "stage": "", "log": collections.deque(maxlen=300), "error": None, "result": None,
             "proc": None, "procs": [], "cancelled": False,
@@ -49,8 +62,8 @@ def new_job(kind, title="", uid=None, params=None):
     return jid
 
 def job_view(jid, uid=None):
-    with JOBS_LOCK:
-        job = JOBS.get(jid)
+    with _yz_core.JOBS_LOCK:
+        job = _yz_core.JOBS.get(jid)
         if not job:
             return None
         owner = job.get("uid")
@@ -77,82 +90,114 @@ def job_view(jid, uid=None):
                                 "message": wait.get("message") or ""} if wait else None),
         }
 
+def _job_result_summary(result):
+    """列表轮询只回结果里的展示字段，避免大结果/日志整包往返。"""
+    if not isinstance(result, dict):
+        return None
+    keys = ("dest", "files", "volumes", "output", "note", "filenameEncoding")
+    out = {k: result[k] for k in keys if k in result}
+    return out or None
+
+def _light_job_view(job):
+    """轻量任务视图：不含 log/result/params，调用方已持有 JOBS_LOCK。"""
+    wait = job.get("_pwd_wait")
+    view = {
+        "id": job["id"], "kind": job["kind"], "title": job.get("title", job["kind"]),
+        "done": job["done"], "ok": job["ok"], "progress": job["progress"],
+        "stage": job.get("stage", ""),
+        "error": job["error"],
+        "cancelled": job.get("cancelled", False),
+        "queued": job.get("queued", False),
+        "started": job.get("started", 0),
+        "elapsed": round((job.get("finished") or time.time()) - job.get("started", 0), 1),
+        "needPassword": job.get("needPassword", False),
+        "needConfirm": job.get("needConfirm", False),
+        "confirmResolved": job.get("confirmResolved", None),
+        "passwordPrompt": ({"id": wait.get("promptId"), "name": wait.get("name") or "",
+                            "message": wait.get("message") or ""} if wait else None),
+    }
+    summary = _job_result_summary(job.get("result"))
+    if summary is not None:
+        view["summary"] = summary
+    return view
+
 def list_jobs(uid=None):
     """当前用户保留任务的快照，最新的在前，供监控面板使用。"""
-    with JOBS_LOCK:
-        ids = list(JOBS)
-    views = [job_view(jid, uid) for jid in ids]
-    views = [v for v in views if v]
+    uid_s = str(uid) if uid is not None else None
+    with _yz_core.JOBS_LOCK:
+        views = []
+        for job in _yz_core.JOBS.values():
+            owner = job.get("uid")
+            if owner is not None and (uid_s is None or str(owner) != uid_s):
+                continue
+            views.append(_light_job_view(job))
     views.sort(key=lambda v: v.get("started", 0), reverse=True)
     return views
 
 def worker(jid, fn, params):
-    with JOBS_LOCK:
-        job = JOBS.get(jid)
+    with _yz_core.JOBS_LOCK:
+        job = _yz_core.JOBS.get(jid)
     if job is None:
         return
-    _job_update(job, queued=False)
+    _yz_core._job_update(job, queued=False)
     # 排队中被取消则不起子进程，覆盖「已出队未开始」竞态。
     if job.get("cancelled"):
-        _job_update(job, error="任务已取消", done=True, finished=time.time(),
+        _yz_core._job_update(job, error="任务已取消", done=True, finished=time.time(),
                     proc=None, procs=[])
         return
     try:
         result = fn(job, params)
-        _job_update(job, result=result, ok=True, progress=100)
-    except PasswordRequired as exc:
-        _job_update(job, error=str(exc), needPassword=True)
-        log("job %s needs password" % jid)
-    except SizeConfirmRequired as exc:
-        _job_update(job, error=str(exc), needConfirm=True,
+        _yz_core._job_update(job, result=result, ok=True, progress=100)
+    except _yz_http_helpers.PasswordRequired as exc:
+        _yz_core._job_update(job, error=str(exc), needPassword=True)
+        _yz_http_helpers.log("job %s needs password" % jid)
+    except _yz_extract.SizeConfirmRequired as exc:
+        _yz_core._job_update(job, error=str(exc), needConfirm=True,
                     result={"sizeBytes": exc.size_bytes})
-        log("job %s needs size confirm" % jid)
+        _yz_http_helpers.log("job %s needs size confirm" % jid)
     except Exception as exc:
-        _run_partial_cleanup(job)
+        _yz_extract._discard_job_stage(job)
         if job.get("cancelled"):
             msg = "任务已取消"
         else:
             msg = "%s: %s" % (type(exc).__name__, exc)
-        _job_update(job, error=msg)
-        log("job %s failed: %s" % (jid, msg))
+        _yz_core._job_update(job, error=msg)
+        _yz_http_helpers.log("job %s failed: %s" % (jid, msg))
     finally:
-        _job_pop(job, "_partial_cleanup")
-        _job_update(job, done=True, finished=time.time(), proc=None, procs=[])
-        _release_claim(_job_pop(job, "_claim"))
-        for tmp in _job_pop(job, "tempfiles", []):
-            _unlink_quiet(tmp)
+        _yz_core._job_update(job, done=True, finished=time.time(), proc=None, procs=[])
+        _yz_archive._release_claim(_yz_core._job_pop(job, "_claim"))
+        _yz_vault._unlink_many_quiet(_yz_core._job_pop(job, "tempfiles", []))
 
 def submit_job(jid, fn, params):
     """将任务排队，并在对应类别的槽位空闲时启动它。"""
-    kind = job_slot_kind(fn, params)
-    with PARALLEL_LOCK:
-        _JOB_QUEUE.append((jid, fn, params, kind))
+    kind = _yz_core.job_slot_kind(fn, params)
+    with _yz_core.PARALLEL_LOCK:
+        _yz_core._JOB_QUEUE.append((jid, fn, params, kind))
         pump_jobs_locked()
 
 def pump_jobs():
-    with PARALLEL_LOCK:
+    with _yz_core.PARALLEL_LOCK:
         pump_jobs_locked()
 
 def pump_jobs_locked():
     """按类别启动任务，调用方须持有 PARALLEL_LOCK；扫整队挑第一个能进槽的任务而非 popleft，heavy 占满时后面的 light 仍能启动。"""
-    global _RUNNING, _RUNNING_LIGHT
-    heavy_cap = heavy_limit()
+    heavy_cap = _yz_core.heavy_limit()
     started = True
-    while started and _JOB_QUEUE:
+    while started and _yz_core._JOB_QUEUE:
         started = False
         # 每轮按 heavy 占用重算 light 配额，启动后 break 重来。
-        light_lim = light_limit(_RUNNING)
-        for item in list(_JOB_QUEUE):
+        light_lim = _yz_core.light_limit(_yz_core._RUNNING)
+        for item in list(_yz_core._JOB_QUEUE):
             jid, fn, params, kind = item
             if kind == "heavy":
-                if _RUNNING >= heavy_cap:
+                if _yz_core._RUNNING >= heavy_cap:
                     continue
-                _RUNNING += 1
+                _yz_core._RUNNING += 1
             else:
-                if _RUNNING_LIGHT >= light_lim:
+                if _yz_core._RUNNING_LIGHT >= light_lim:
                     continue
-                _RUNNING_LIGHT += 1
-            _JOB_QUEUE.remove(item)
+                _yz_core._RUNNING_LIGHT += 1
+            _yz_core._JOB_QUEUE.remove(item)
             started = True
             _spawn_worker(jid, fn, params, kind)
             break
@@ -162,22 +207,20 @@ def _spawn_worker(jid, fn, params, kind):
         try:
             worker(jid, fn, params)
         finally:
-            global _RUNNING, _RUNNING_LIGHT
-            with PARALLEL_LOCK:
+            with _yz_core.PARALLEL_LOCK:
                 if kind == "heavy":
-                    _RUNNING -= 1
+                    _yz_core._RUNNING -= 1
                 else:
-                    _RUNNING_LIGHT -= 1
+                    _yz_core._RUNNING_LIGHT -= 1
                 pump_jobs_locked()
     threading.Thread(target=run, daemon=True).start()
 
 def job_queue_info():
-    with PARALLEL_LOCK:
-        return {"max": get_parallel(), "running": _RUNNING,
-                "queued": len(_JOB_QUEUE),
-                "lightMax": light_limit(_RUNNING), "lightRunning": _RUNNING_LIGHT}
+    with _yz_core.PARALLEL_LOCK:
+        return {"max": _yz_core.get_parallel(), "running": _yz_core._RUNNING,
+                "queued": len(_yz_core._JOB_QUEUE),
+                "lightMax": _yz_core.light_limit(_yz_core._RUNNING), "lightRunning": _yz_core._RUNNING_LIGHT}
 
 
 # MP4 头伪装 ZIP 时，从文件头往后有界扫描 PK 魔数的上限（16 MiB）。
-MP4_ZIP_SCAN_LIMIT = ZIP_PREFIX_SCAN
-
+MP4_ZIP_SCAN_LIMIT = _yz_config.ZIP_PREFIX_SCAN

@@ -2,30 +2,15 @@
 import os, sys, tempfile, shutil, collections, subprocess, gzip, re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, os.pardir, "src"))
+import testlib
 os.environ["YUZIP_DEV_NO_ACL"] = "1"
 # 运行数据须在 import server 前隔离，否则写入真实库/日志。
-_var = tempfile.mkdtemp(prefix="yuzip-test-var-")
-import atexit as _atexit, shutil as _shutil
-_atexit.register(_shutil.rmtree, _var, True)
-os.environ["TRIM_PKGVAR"] = _var
-os.environ["YUZIP_TEMP_JOURNAL"] = os.path.join(_var, "tempfiles.journal")
-os.environ["YUZIP_VAULT"] = os.path.join(_var, "passwords.json")
-os.environ["YUZIP_PARALLEL_FILE"] = os.path.join(_var, "parallel.json")
+_var = testlib.isolate(testlib.test_var(), os.path.join(HERE, os.pardir, "src"))
 import server
 
-SEVENZ = os.environ.get("YUZIP_7Z") or next(
-    (p for p in (shutil.which(n) for n in ("7zz", "7zzs", "7z", "7za")) if p),
-    "/tmp/7zmac/7zz")
-if not os.path.exists(SEVENZ):
-    sys.exit("set YUZIP_7Z to a 7-Zip executable (7zz)")
-server.SEVENZ = SEVENZ
+SEVENZ = testlib.require_7z(server)
 ROOT = os.environ.get("YUZIP_TMP", "/tmp/e2e2")
-_real = os.path.realpath(ROOT)
-_names = {re.escape(os.path.basename(_real)), re.escape(os.path.basename(os.path.dirname(_real))) or "tmp"}
-_alt = "|".join(sorted(_names))
-server.VOL_RE = re.compile(r"^/(private/)?(" + _alt + r")(/|$)")
-server.VOL_ROOT_RE = re.compile(r"^/(private/)?(" + _alt + r")$")
+_real = testlib.allow_test_root(server, ROOT)
 
 PASS = []
 def check(name, cond, detail=""):

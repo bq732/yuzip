@@ -281,11 +281,22 @@ button.icon{padding:7px 10px;line-height:1}
 /* 文件列表 */
 .list-tools{display:flex;align-items:center;gap:12px;margin-bottom:9px}
 .filelist{
+  --tree-row-h:36px;
   border:1px solid var(--line);border-radius:var(--r-md);
   max-height:300px;overflow:auto;background:var(--bg-sunken);
   /* 独立滚动区 */
   overscroll-behavior:contain;
 }
+/* 大目录虚拟列表：固定行高保证上下占位块与滚动位置精确对齐；小列表保持原样。 */
+.filelist.tree-virtual .file-row{
+  height:var(--tree-row-h);box-sizing:border-box;padding-top:0;padding-bottom:0;
+  overflow:hidden;transition:none;white-space:nowrap;
+}
+.filelist.tree-virtual .file-row .file-name{
+  display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  -webkit-line-clamp:unset;word-break:normal;
+}
+.tree-pad{flex:none;width:100%}
 .file-row{
   display:flex;flex-direction:row;align-items:center;gap:9px;
   padding:8px 12px;margin:0;
@@ -547,7 +558,7 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
   .action-options{gap:12px;justify-content:space-between}
   .action-bar .wide{margin-top:14px;padding:14px;font-size:15px}
 
-  .filelist{max-height:52vh}
+  .filelist{max-height:52vh;--tree-row-h:44px}
   .file-row{padding:12px 11px;font-size:14px}
   /* 超长名折两行，全文见悬停。 */
   .file-name{

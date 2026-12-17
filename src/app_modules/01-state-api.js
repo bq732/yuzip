@@ -36,8 +36,7 @@ function cachedPasswordFor(path) {
   }
   return { password: '', passwordEncoding: '' };
 }
-// 密码框排队，避免回调串台
-let pendingQueue = [];
+// 当前密码框请求（队列由 04-password.js 管理）
 let pending = null;
 // 按任务 ID 存参数，避免串台
 const jobParams = new Map();

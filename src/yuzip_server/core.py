@@ -1,9 +1,22 @@
 # —— 职责：任务与并发基础：uid 校验、任务锁辅助、并行配置、并发槽位与 LRU 缓存 ——
+
+import collections
+import json
+import os
+import re
+import tempfile
+import threading
+import time
+
+from . import config as _yz_config
+
 def valid_uid(uid):
     """网关 uid 必须是纯数字，避免 isdigit 接受 unicode 数字后 int() 行为不一致。"""
     return bool(re.fullmatch(r"[0-9]+", str(uid or "")))
 JOBS = {}
 JOBS_LOCK = threading.Lock()
+# 同步重接口（列目录/预检/探测）共用的 7z 并发槽位；多包预检内部也逐包占用同一上限。
+HEAVY_SYNC = threading.BoundedSemaphore(2)
 
 
 def _job_update(job, **fields):
@@ -78,7 +91,7 @@ DEFAULT_PARALLEL = 3
 PARALLEL_MIN, PARALLEL_MAX = 1, 16
 # 持久化在运行数据目录（TRIM_PKGVAR 由 fnOS 注入）。
 PARALLEL_FILE = os.environ.get("YUZIP_PARALLEL_FILE", os.path.join(
-    os.environ.get("TRIM_PKGVAR") or APPDEST,
+    os.environ.get("TRIM_PKGVAR") or _yz_config.APPDEST,
     "parallel.json"))
 PARALLEL_LOCK = threading.Lock()
 # 内存缓存一份，避免 /api/jobs 每秒轮询都读盘。
@@ -134,7 +147,7 @@ def get_parallel():
             n = int(json.load(fh).get("max"))
         _PARALLEL_CACHE = max(PARALLEL_MIN, min(PARALLEL_MAX, n))
     except Exception as exc:
-        log("读取并发配置失败，使用默认值: %s" % exc)
+        _yz_http_helpers.log("读取并发配置失败，使用默认值: %s" % exc)
         _PARALLEL_CACHE = DEFAULT_PARALLEL
     return _PARALLEL_CACHE
 
@@ -166,7 +179,7 @@ def available_mb():
     """Linux 可用内存 MB，取不到返回 None。缓存 2 秒，避免轮询反复读 /proc。"""
     global _MEM_CACHE
     now = time.monotonic()
-    with _CACHE_LOCK:
+    with _yz_config._CACHE_LOCK:
         if _MEM_CACHE and now - _MEM_CACHE[0] < 2.0:
             return _MEM_CACHE[1]
     value = None
@@ -178,7 +191,7 @@ def available_mb():
                     break
     except (OSError, ValueError, IndexError):
         value = None
-    with _CACHE_LOCK:
+    with _yz_config._CACHE_LOCK:
         _MEM_CACHE = (now, value)
     return value
 
@@ -202,11 +215,14 @@ def heavy_limit():
     return max(1, limit)
 
 def parse_threads(value):
-    """把前端线程数参数收敛成 int；0/空/非法都视为「自动」（0）。"""
+    """把前端线程数参数收敛成 int；0/空/非法都视为「自动」（0），数值夹在 1..16×核数。"""
     try:
-        return int(value) if value not in (None, "", 0, "0") else 0
+        if value in (None, "", 0, "0"):
+            return 0
+        n = int(value)
     except (TypeError, ValueError):
         return 0
+    return max(1, min(n, 16 * cpu_count()))
 
 def job_slot_kind(fn, params):
     """按格式/线程数判断槽位类别：heavy 自身多线程占满核，light 单线程可多开。不嗅探文件。"""

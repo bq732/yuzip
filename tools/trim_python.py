@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""裁剪运行时为纯标准库最小集；保留全部标准库（白名单易漏、二进制/libpython 裁不动）。用法: python3 trim_python.py <src> <dst>。"""
+"""裁剪运行时为最小标准库集；删除本服务不用的大块标准库与测试数据，保留 CPython 运行必需项。
+
+用法: python3 trim_python.py <src> <dst>。
+"""
 import os
 import shutil
 import subprocess
@@ -10,11 +13,28 @@ import sys
 DROP_DIRS = {
     "site-packages", "ensurepip", "idlelib", "tkinter", "turtledemo",
     "lib2to3", "pydoc_data", "test",
+    # 依赖闭包与宿主导入观测均不使用的标准库（刻意保留 _sysconfigdata__*、
+    # _pylong.py、asyncio/unittest/xml 等运行时或闭包必需模块）。
+    "wsgiref", "zoneinfo", "curses", "dbm", "sqlite3", "tomllib", "__phello__",
 }
 # 删除的文件前缀。
 DROP_FILE_PREFIXES = (
-    "turtle.py", "turtledemo", "_tkinter",
+    "turtle.py", "turtledemo", "_tkinter", "_dbm.", "_crypt.",
 )
+# 删除的精确文件（纯标准库中本服务与宿主导入均不需要的模块/数据）。
+DROP_FILES = {
+    "pickletools.py", "_pyio.py", "mailbox.py", "optparse.py", "configparser.py",
+    "imaplib.py", "smtplib.py", "nntplib.py", "ftplib.py", "cgi.py", "aifc.py",
+    "trace.py", "pstats.py", "stringprep.py", "modulefinder.py", "telnetlib.py",
+    "profile.py", "wave.py", "compileall.py", "sunau.py", "fileinput.py",
+    "_markupbase.py", "poplib.py", "LICENSE.txt", "timeit.py", "symtable.py",
+    "cgitb.py", "tabnanny.py", "pyclbr.py", "filecmp.py", "graphlib.py",
+    "mailcap.py", "pipes.py", "shelve.py", "zipapp.py", "sndhdr.py", "uu.py",
+    "netrc.py", "cProfile.py", "sched.py", "pty.py", "getpass.py", "xdrlib.py",
+    "chunk.py", "imghdr.py", "colorsys.py", "crypt.py", "nturl2path.py",
+    "this.py", "antigravity.py", "sre_constants.py", "sre_compile.py",
+    "sre_parse.py", "__hello__.py",
+}
 
 
 def clear_xattrs(path):
@@ -31,7 +51,8 @@ def clear_xattrs(path):
 def _skip(name, is_dir):
     if is_dir:
         return name in DROP_DIRS or name == "__pycache__" or name.startswith("config-")
-    return name.startswith(DROP_FILE_PREFIXES) or name.endswith(".pyc")
+    return (name in DROP_FILES or name.startswith(DROP_FILE_PREFIXES)
+            or name.endswith(".pyc"))
 
 
 def copy_tree_without_symlinks(src, dst):

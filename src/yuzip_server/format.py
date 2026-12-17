@@ -1,4 +1,11 @@
 # —— 职责：格式探测：tar/gzip/7z/zip 头部识别与回退 ——
+
+import os
+import struct
+import zlib
+
+from . import config as _yz_config
+
 def _head_bytes(path, n=512):
     try:
         with open(path, "rb") as f:
@@ -65,20 +72,20 @@ def detect_format(path):
     try:
         st = os.stat(path)
         key = (st.st_size, st.st_mtime_ns)
-        with _CACHE_LOCK:
-            found, hit = _lru_get(_FORMAT_CACHE, path)
+        with _yz_config._CACHE_LOCK:
+            found, hit = _yz_core._lru_get(_yz_core._FORMAT_CACHE, path)
             if found and hit[0] == key:
                 return hit[1]
     except OSError:
         key = None
     fmt = _detect_format_uncached(path)
     if key is not None:
-        with _CACHE_LOCK:
+        with _yz_config._CACHE_LOCK:
             # 双重检查：并发探测同一路径时只写一次，避免淘汰互相覆盖。
-            found, hit = _lru_get(_FORMAT_CACHE, path)
+            found, hit = _yz_core._lru_get(_yz_core._FORMAT_CACHE, path)
             if found and hit[0] == key:
                 return hit[1]
-            _lru_put(_FORMAT_CACHE, path, (key, fmt), _FORMAT_CACHE_MAX)
+            _yz_core._lru_put(_yz_core._FORMAT_CACHE, path, (key, fmt), _yz_core._FORMAT_CACHE_MAX)
     return fmt
 
 # 魔数认不出时的后缀兜底；复合后缀在前（.tar.gz 先于 .gz）。
@@ -188,7 +195,7 @@ def _detect_format_uncached(path):
     if head.startswith(b"MSCF"):
         return "cab"
     # 头部魔数认不出：先认 ZIP 与光盘镜像，再扫描 EXE 外壳后的 7z/RAR，避免命中镜像里的文件；ZIP 前面拼多长的前缀仍是 ZIP（见 zip_prefix_offset）。
-    if zip_prefix_offset(path) >= 0:
+    if _yz_splitstream.zip_prefix_offset(path) >= 0:
         return "zip"
     try:
         with open(path, "rb") as f:
@@ -199,7 +206,7 @@ def _detect_format_uncached(path):
         pass
     if _has_prefixed_7z(path):
         return "7z"
-    rar_offset = rar_prefix_offset(path)
+    rar_offset = _yz_splitstream.rar_prefix_offset(path)
     if rar_offset >= 0:
         with open(path, "rb") as f:
             f.seek(rar_offset)

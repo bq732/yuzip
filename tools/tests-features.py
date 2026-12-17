@@ -21,31 +21,16 @@ from unittest.mock import patch
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT_SRC = os.path.join(HERE, os.pardir, "src")
 ROOT_APP = os.path.join(HERE, os.pardir)
-sys.path.insert(0, ROOT_SRC)
+import testlib
+ROOT = testlib.make_root("YuZip-feat-", ("YUZIP_FEATURE_TMP", "YUZIP_TMP"))
+testlib.fresh_dir(ROOT)
+_VAR = testlib.isolate(os.path.join(ROOT, "var"), ROOT_SRC)
 if not os.environ.get("TRIM_API_TOKEN"):
     os.environ["YUZIP_DEV_NO_ACL"] = "1"
-ROOT = os.environ.get("YUZIP_FEATURE_TMP") or os.environ.get("YUZIP_TMP") or tempfile.mkdtemp(prefix="YuZip-feat-", dir="/tmp")
-if not (os.environ.get("YUZIP_FEATURE_TMP") or os.environ.get("YUZIP_TMP")):
-    import atexit
-    atexit.register(shutil.rmtree, ROOT, True)
-_VAR = os.path.join(ROOT, "var")
-os.environ["TRIM_PKGVAR"] = _VAR
-os.environ["YUZIP_TEMP_JOURNAL"] = os.path.join(_VAR, "tempfiles.journal")
-os.environ["YUZIP_VAULT"] = os.path.join(_VAR, "passwords.json")
-os.environ["YUZIP_PARALLEL_FILE"] = os.path.join(_VAR, "parallel.json")
 import server as server  # noqa: E402
 
-server.SEVENZ = os.environ.get("YUZIP_7Z") or next(
-    (p for p in (shutil.which(n) for n in ("7zz", "7zzs", "7z", "7za")) if p),
-    "/tmp/7zmac/7zzs")
-if not os.path.exists(server.SEVENZ):
-    sys.exit("set YUZIP_7Z to a 7-Zip executable")
-
-_real = os.path.realpath(ROOT)
-_names = sorted({os.path.basename(_real), os.path.basename(os.path.dirname(_real)) or "tmp"}, key=len, reverse=True)
-_alt = "|".join(re.escape(n) for n in _names)
-server.VOL_RE = re.compile(r"^/(private/)?(" + _alt + r")(/|$)")
-server.VOL_ROOT_RE = re.compile(r"^/(private/)?(" + _alt + r")$")
+testlib.require_7z(server, "/tmp/7zmac/7zzs")
+_real = testlib.allow_test_root(server, ROOT)
 
 ok, fail = [], []
 
@@ -80,12 +65,7 @@ def raises(exc_type, fn, needle=None):
 
 def fresh_dir(path):
     """清空测试目录；拒绝删除 /、$HOME 或测试根之外的路径。"""
-    real = os.path.realpath(path)
-    dangerous = real in ("/", os.path.expanduser("~"), os.path.dirname(_real))
-    if dangerous or not (real == _real or real.startswith(_real + os.sep)):
-        raise AssertionError("refuse to remove non-test path: %s" % path)
-    shutil.rmtree(path, ignore_errors=True)
-    return path
+    return testlib.fresh_dir(path, _real)
 
 
 def make_zip(path, entries):
@@ -155,7 +135,6 @@ def run_extract_with_prompts(params, answers):
     return j, box, waits
 
 
-fresh_dir(ROOT)
 os.makedirs(ROOT + "/src", exist_ok=True)
 with open(ROOT + "/src/hello.txt", "w", encoding="utf-8") as fh:
     fh.write("hello feature")
@@ -228,13 +207,13 @@ def _candidates_utf8_only():
     server.vault_remember(3100, "密码甲", "a")
     server.vault_remember(3100, "密码乙", "b")
     s = settings(autoPassword=True)
-    cands = server.password_candidates(3100, "输入密码", "", s)
+    cands = server.password_candidates(3100, "输入密码", s)
     assert [(c["password"], c["encoding"], c["source"]) for c in cands] == [
         ("输入密码", "utf-8", "input"), ("密码甲", "utf-8", "vault"), ("密码乙", "utf-8", "vault")
     ], cands
     off = settings(autoPassword=False)
-    assert server.password_candidates(3100, "输入密码", "", off) == []
-    assert server.password_candidates(None, "abc", "", s) == [{"password": "abc", "encoding": "utf-8", "source": "input"}]
+    assert server.password_candidates(3100, "输入密码", off) == []
+    assert server.password_candidates(None, "abc", s) == [{"password": "abc", "encoding": "utf-8", "source": "input"}]
     return "UTF-8 input + vault candidate order"
 check("password candidates: input + vault (UTF-8)", _candidates_utf8_only)
 

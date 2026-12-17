@@ -1,0 +1,17 @@
+{
+  "7z-big": {
+    "seconds": 0.052
+  },
+  "targz-big": {
+    "seconds": 0.056
+  },
+  "zip-aes": {
+    "seconds": 0.016
+  },
+  "zip-big": {
+    "seconds": 0.036
+  },
+  "zip-many": {
+    "seconds": 0.159
+  }
+}

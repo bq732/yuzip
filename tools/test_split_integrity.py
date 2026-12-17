@@ -1,29 +1,21 @@
-"""拆包完整性测试：保证 server.py 与 yuzip_server/ 分片的合并契约成立。
+"""拆包完整性测试：保证 server.py 门面与 yuzip_server/ 模块包的契约成立。
 
-背景：后端从单文件拆为 17 个职责模块，运行时由 server.py 用 exec 按固定
-顺序合并进同一 globals()。本测试防止以下回归：
-  - 分片丢失 / 顺序被改 / 顶层定义与入口重复或遗漏；
-  - exec 合并后关键符号缺失、模块级重绑无法穿透；
+背景：后端拆为 17 个职责模块 + 公共 config，由 yuzip_server/__init__.py 按固定
+顺序导入并注入兄弟模块别名；server.py 保留旧的 ``import server`` 用法并把
+模块级重绑转发给真正拥有符号的模块。本测试防止以下回归：
+  - 模块丢失 / 清单与目录不一致 / 顶层定义重复或遗漏；
+  - 包导入后关键符号缺失、模块级重绑无法穿透；
   - app.js 分片重新拼接后与运行时文件不一致。
 全部基于当前源码自身对比，不依赖任何外部备份文件，可在 CI 直接运行。
 """
 import ast
-import atexit
 import os
-import shutil
-import sys
-import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, os.pardir)
 SRC = os.path.join(ROOT, "src")
-sys.path.insert(0, SRC)
-_var = tempfile.mkdtemp(prefix="yuzip-integrity-")
-atexit.register(shutil.rmtree, _var, True)
-os.environ["TRIM_PKGVAR"] = _var
-os.environ["YUZIP_TEMP_JOURNAL"] = os.path.join(_var, "tempfiles.journal")
-os.environ["YUZIP_VAULT"] = os.path.join(_var, "passwords.json")
-os.environ["YUZIP_PARALLEL_FILE"] = os.path.join(_var, "parallel.json")
+import testlib
+_var = testlib.isolate(testlib.test_var("yuzip-integrity-"), SRC)
 
 PASS = []
 
@@ -48,61 +40,64 @@ def top_defs(src):
     return out
 
 
-def fragments_in_order(server_src):
-    for node in ast.parse(server_src).body:
-        if isinstance(node, ast.Assign):
-            for t in node.targets:
-                if isinstance(t, ast.Name) and t.id == "_FRAGMENTS":
-                    return [e.value for e in node.value.elts]
-    raise AssertionError("server.py 未定义 _FRAGMENTS")
+EXPECTED_MODULES = sorted((
+    "__init__.py", "config.py",
+    "core.py", "http_helpers.py", "pathutil.py", "codec.py", "acl.py",
+    "vault.py", "settings.py", "runner.py", "zipwrite.py", "format.py",
+    "listing.py", "jobs.py", "splitstream.py", "extract.py", "nested.py",
+    "archive.py", "http_server.py",
+))
 
 
 def main():
     server_path = os.path.join(SRC, "server.py")
-    server_src = open(server_path, encoding="utf-8").read()
-    frags = fragments_in_order(server_src)
-    disk = sorted(n for n in os.listdir(os.path.join(SRC, "yuzip_server")) if n.endswith(".py"))
-    check("分片清单与目录一致", sorted(frags) == disk, (frags, disk))
+    pkg_dir = os.path.join(SRC, "yuzip_server")
+    disk = sorted(n for n in os.listdir(pkg_dir) if n.endswith(".py"))
+    check("模块清单与目录一致", disk == EXPECTED_MODULES, (disk, EXPECTED_MODULES))
 
-    # 1) 分片存在、语法合法、定义不重复。
-    head_defs = top_defs(server_src)
+    # 1) 模块存在、语法合法、顶层定义不重复。
     seen = {}
-    for name in frags:
-        p = os.path.join(SRC, "yuzip_server", os.path.basename(name))
-        check("分片存在：" + name, os.path.isfile(p))
-        frag_src = open(p, encoding="utf-8").read()
+    for name in EXPECTED_MODULES:
+        p = os.path.join(pkg_dir, name)
+        check("模块存在：" + name, os.path.isfile(p))
+        mod_src = open(p, encoding="utf-8").read()
         try:
-            ast.parse(frag_src)
+            ast.parse(mod_src)
         except SyntaxError as exc:
-            raise AssertionError("分片语法错误 %s: %s" % (name, exc))
-        for key in top_defs(frag_src):
-            check("定义不重复：" + key[1], key not in seen and key not in head_defs, key)
+            raise AssertionError("模块语法错误 %s: %s" % (name, exc))
+        if name == "__init__.py":
+            continue
+        for key in top_defs(mod_src):
+            check("定义不重复：" + key[1], key not in seen, (key, seen.get(key), name))
             seen[key] = name
 
-    # 2) 合并后关键符号齐全，模块级重绑能穿透。
+    # 2) 包导入后关键符号齐全，模块级重绑能穿透到符号归属模块。
     import importlib.util
+    import sys
     spec = importlib.util.spec_from_file_location("server_integrity", server_path)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     critical = ("SEVENZ", "VOL_RE", "VAULT_FILE", "_VAULT_KEY", "check_acl",
                 "cpu_count", "available_mb", "EXTRACT_MAX_BYTES", "submit_job",
                 "do_archive", "do_extract", "Handler", "main")
     for key in critical:
         check("关键符号存在：" + key, hasattr(mod, key))
+    import yuzip_server.config as cfg
     orig = mod.SEVENZ
     try:
         mod.SEVENZ = "/sentinel/7zz"
-        # 只查 __dict__ 测不到函数可见性；run7z 全局读 SEVENZ 才是要点。
-        check("模块级重绑穿透", mod.run7z.__globals__["SEVENZ"] == "/sentinel/7zz")
+        # 重绑必须落到真正拥有 SEVENZ 的 config 模块，run7z 才看得到新值。
+        check("模块级重绑穿透", cfg.SEVENZ == "/sentinel/7zz")
+        check("函数可见新值", mod.run7z.__globals__["_yz_config"] is cfg)
     finally:
         mod.SEVENZ = orig
 
     # 3) app.js 分片拼接与运行时逐字节一致。
     mod_dir = os.path.join(SRC, "app_modules")
-    js_names = sorted(n for n in os.listdir(mod_dir) if n.endswith(".js"))
+    import build_appjs
+    rebuilt, js_names = build_appjs.build()
     check("app.js 分片非空", len(js_names) > 0, js_names)
-    chunks = [open(os.path.join(mod_dir, n), encoding="utf-8").read() for n in js_names]
-    rebuilt = "\n".join(chunks)
     current = open(os.path.join(SRC, "app.js"), encoding="utf-8").read()
     check("app.js 拼接一致", rebuilt == current)
     for n in js_names:

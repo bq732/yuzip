@@ -4,6 +4,8 @@ function rememberJob(id) {
   if (seenJobs.size > SEEN_JOBS_MAX) seenJobs.delete(seenJobs.values().next().value);
 }
 const seenJobs = new Set();
+// 任务行长期复用：只增删变化项，避免每次轮询重建 Map。
+const taskRows = new Map();
 // 内层包密码提示去重：同一 promptId 只弹一次；用户取消=跳过该内层包
 const promptedJobPrompts = new Set();
 function handleActiveJobPrompt(j) {
@@ -27,6 +29,7 @@ function handleActiveJobPrompt(j) {
   });
 }
 let jobsInFlight = false;     // 上一个任务请求未回来时跳过本次轮询
+let jobsRequestFailed = false; // 上一次任务列表请求失败
 let monitorTimer = null;      // 面板打开时轮询任务列表（setTimeout 链，空闲退避）
 let monitorRunning = false;
 let monitorKick = false;
@@ -40,7 +43,7 @@ function describe(j) {
   // 进行中任务无 result，不能落到“完成”兜底，否则被误读为已结束
   
   if (!j.done) return j.stage || '';
-  const r = j.result || {};
+  const r = j.summary || j.result || {};
   if (j.cancelled) return '已停止';
   if (j.confirmResolved === 'continued') return '已确认继续解压，任务已重新提交';
   if (j.confirmResolved === 'cancelled') return '已取消解压';
@@ -86,7 +89,7 @@ function taskMetaText(j) {
   if (!j.done && j.stage) s += j.stage + ' · ';
   s += pct + '%';
   if (j.started) s += ' · 用时 ' + fmtElapsed(j.elapsed);
-  if (!j.done) s += ' · 正在处理，可随时停止';
+  if (!j.done && !j.queued) s += ' · 正在处理，可随时停止';
   return s;
 }
 
@@ -129,7 +132,11 @@ function taskRow(j, expanded) {
   logToggle.onclick = () => {
     const expanded = row.classList.toggle('expanded');
     logToggle.textContent = expanded ? '收起输出' : '查看输出';
-    if (expanded) { const pre = row.querySelector('.task-console'); if (pre) pre.scrollTop = pre.scrollHeight; }
+    if (expanded) {
+      const pre = row.querySelector('.task-console');
+      if (pre) pre.scrollTop = pre.scrollHeight;
+      loadTaskLog(row, j);
+    }
   };
   actions.appendChild(logToggle);
   // 轮询只回末尾日志，复制时才取完整
@@ -140,7 +147,10 @@ function taskRow(j, expanded) {
     let text = '';
     try {
       const r = await api('/api/job/log?id=' + encodeURIComponent(j.id));
-      if (r && Array.isArray(r.log) && r.log.length) text = formatLogSizes(r.log.join('\n'));
+      if (r && Array.isArray(r.log) && r.log.length) {
+        text = formatLogSizes(r.log.join('\n'));
+        row._logText = text;
+      }
     } catch (e) {  }
     if (!text) {
       const pre = row.querySelector('.task-console');
@@ -187,51 +197,124 @@ function taskRow(j, expanded) {
   return row;
 }
 
+// 列表接口不再携带日志；展开时按需取全文，并限制轮询频率。
+async function loadTaskLog(row, j) {
+  if (!j || !j.id || j.id === '-') return;
+  row._logAt = Date.now();
+  try {
+    const r = await api('/api/job/log?id=' + encodeURIComponent(j.id));
+    if (!row.isConnected) return;
+    const text = (r && Array.isArray(r.log) && r.log.length)
+      ? formatLogSizes(r.log.join('\n'))
+      : (j.error || '暂无输出');
+    row._logText = text;
+    const pre = row.querySelector('.task-console');
+    if (pre && row.classList.contains('expanded')) {
+      const follow = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
+      if (pre.textContent !== text) {
+        pre.textContent = text;
+        if (follow) pre.scrollTop = pre.scrollHeight;
+      }
+    }
+  } catch (e) {}
+}
+
 // 只更新变化部分，保留展开态/滚动位/焦点
+function rowEls(row) {
+  // 行内结构静态，缓存查询结果，避免每轮每行 6 次 querySelector。
+  if (!row._els) {
+    row._els = {
+      status: row.querySelector('.task-status'), fill: row.querySelector('.task-fill'),
+      meta: row.querySelector('.task-meta'), detail: row.querySelector('.task-detail'),
+      actions: row.querySelector('.task-actions'), pre: row.querySelector('.task-console'),
+    };
+  }
+  return row._els;
+}
+
+function cachedJobLogText(row, j) {
+  const log = j.log || [];
+  const sig = log.length + '|' + (log.length ? log[log.length - 1] : '') + '|' + (j.error || '');
+  if (row._rawLogSig !== sig) {
+    row._rawLogSig = sig;
+    row._rawLogText = jobLogText(j);
+  }
+  return row._rawLogText;
+}
+
 function updateTaskRow(row, j) {
   const st = jobStatus(j);
-  row.className = 'task-row ' + st.cls + (row.classList.contains('expanded') ? ' expanded' : '');
-  const status = row.querySelector('.task-status');
+  const nextCls = 'task-row ' + st.cls + (row.classList.contains('expanded') ? ' expanded' : '');
+  if (row.className !== nextCls) row.className = nextCls;
+  const els = rowEls(row);
+  const status = els.status;
   if (status && (status.className !== 'task-status ' + st.cls || status.textContent !== st.text)) {
     status.className = 'task-status ' + st.cls; status.textContent = st.text;
   }
-  const fill = row.querySelector('.task-fill');
+  const fill = els.fill;
   if (fill) {
     fill.className = 'task-fill' + (j.cancelled ? ' cancelled' : '');
     fill.style.width = (j.progress || 0) + '%';
   }
-  const meta = row.querySelector('.task-meta');
+  const meta = els.meta;
   if (meta) {
     const t = taskMetaText(j);
     if (meta.textContent !== t) meta.textContent = t;
   }
-  const detail = row.querySelector('.task-detail');
+  const detail = els.detail;
   if (detail) { const t = describe(j); if (detail.textContent !== t) detail.textContent = t; }
-  const actions = row.querySelector('.task-actions');
+  const actions = els.actions;
   if (actions) {
     const wantRetry = !!(j.done && j.needPassword && !j.ok);
-    const hasRetry = !!actions.querySelector('.task-retry');
+    let retryBtn = actions.querySelector('.task-retry');
+    if (wantRetry && !retryBtn) {
+      retryBtn = document.createElement('button');
+      retryBtn.className = 'ghost task-retry'; retryBtn.type = 'button';
+      retryBtn.textContent = '重新输入密码';
+      retryBtn.onclick = () => retryPasswordJob(j.id, j.kind);
+      const stop = actions.querySelector('.task-stop');
+      if (stop) actions.insertBefore(retryBtn, stop); else actions.appendChild(retryBtn);
+    } else if (!wantRetry && retryBtn) {
+      retryBtn.remove();
+    }
     const wantConfirm = !!(j.done && j.needConfirm && !j.ok);
-    const hasConfirm = !!actions.querySelector('.task-confirm');
-    if (wantRetry !== hasRetry || wantConfirm !== hasConfirm) {
-      const fresh = taskRow(j, row.classList.contains('expanded')).querySelector('.task-actions');
-      actions.replaceChildren(...fresh.children);
+    let confirmBtn = actions.querySelector('.task-confirm');
+    if (wantConfirm && !confirmBtn) {
+      confirmBtn = document.createElement('button');
+      confirmBtn.className = 'ghost task-confirm'; confirmBtn.type = 'button';
+      confirmBtn.textContent = '查看并确认';
+      confirmBtn.onclick = () => retrySizeConfirm(j.id, j.error);
+      const stop = actions.querySelector('.task-stop');
+      if (stop) actions.insertBefore(confirmBtn, stop); else actions.appendChild(confirmBtn);
+    } else if (!wantConfirm && confirmBtn) {
+      confirmBtn.remove();
     }
     const stop = actions.querySelector('.task-stop');
     if (stop && j.done) stop.remove();
     if (!stop && !j.done) {
-      const fresh = taskRow(j, false).querySelector('.task-stop');
-      if (fresh) actions.appendChild(fresh);
+      const btn = document.createElement('button');
+      btn.className = 'ghost danger task-stop'; btn.type = 'button';
+      btn.textContent = '停止任务';
+      btn.onclick = async () => {
+        try {
+          const r = await api('/api/cancel', 'POST', { id: j.id });
+          toast(r && r.cancelled ? '已请求停止' : '任务不存在或已结束');
+          refreshTasks();
+        } catch (e) { toast('停止失败: ' + e.message); }
+      };
+      actions.appendChild(btn);
     }
   }
-  const pre = row.querySelector('.task-console');
+  const pre = els.pre;
   if (pre) {
-    const text = jobLogText(j);
+    const expanded = row.classList.contains('expanded');
+    const text = (expanded && row._logText != null) ? row._logText : cachedJobLogText(row, j);
     if (pre.textContent !== text) {
       const follow = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
       pre.textContent = text;
       if (follow) pre.scrollTop = pre.scrollHeight;
     }
+    if (expanded && (!row._logAt || Date.now() - row._logAt > 1500)) loadTaskLog(row, j);
   }
 }
 
@@ -245,6 +328,7 @@ async function refreshTasks() {
     const r = await api('/api/jobs', 'GET', null, 20000);
     setStatus(true, '', 'jobs');
     const jobs = r.jobs || [];
+    jobsRequestFailed = false;
     const active = jobs.filter(j => !j.done).length;
     const badge = $('task-badge');
     badge.hidden = active === 0;
@@ -277,15 +361,20 @@ async function refreshTasks() {
     for (const key of tracked) if (!liveIds.has(key)) jobParams.delete(key);
 
     // 按 id 复用行，避免每秒重建导致点击落空/掉帧
-    const existing = new Map([...list.children].map(r => [r.dataset.id, r]));
     const keep = new Set();
     for (const j of jobs) {
       keep.add(j.id);
-      const row = existing.get(j.id);
+      const row = taskRows.get(j.id);
       if (row) updateTaskRow(row, j);
-      else list.appendChild(taskRow(j, false));
+      else {
+        const created = taskRow(j, false);
+        taskRows.set(j.id, created);
+        list.appendChild(created);
+      }
     }
-    for (const [id, row] of existing) if (!keep.has(id)) row.remove();
+    for (const [id, row] of taskRows) {
+      if (!keep.has(id)) { row.remove(); taskRows.delete(id); }
+    }
 
     for (const j of jobs) {
       if (!j.done) handleActiveJobPrompt(j);
@@ -329,6 +418,7 @@ async function refreshTasks() {
     firstTaskSync = false;   
     return jobs;
   } catch (e) {
+    jobsRequestFailed = true;
     setStatus(false, '任务监测连接失败: ' + e.message, 'jobs');
     return null;   
   } finally {
@@ -403,7 +493,6 @@ function stopMonitor() {
   monitorRunning = false;
   monitorKick = false;
   clearTimeout(monitorTimer); monitorTimer = null;
-  stopStatus();
 }
 function scheduleMonitor(delay) {
   clearTimeout(monitorTimer);
@@ -417,7 +506,7 @@ async function monitorTick() {
   let idle = false;
   try {
     const jobs = await refreshTasks();
-    idle = !anyActiveJobs(jobs);
+    idle = jobs === null ? jobsRequestFailed : !anyActiveJobs(jobs);
     // 请求在飞期间启动过新任务：即使旧响应显示空闲，也不能停轮询。
     if (idle && activeTab !== 'tasks' && !monitorKick) { stopMonitor(); return; }
     monitorKick = false;
@@ -438,10 +527,15 @@ function startMonitor(skipRefresh) {
   }
   monitorRunning = true;
   monitorDelay = POLL_ACTIVE_MS;
-  startStatus();
   if (!skipRefresh) refreshTasks();
   scheduleMonitor(monitorDelay);
 }
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !monitorRunning) return;
+  monitorDelay = POLL_ACTIVE_MS;
+  refreshTasks();
+  scheduleMonitor(POLL_ACTIVE_MS);
+});
 
 async function startJob(endpoint, payload, title) {
   try {
@@ -467,22 +561,19 @@ async function startJob(endpoint, payload, title) {
 
 
 // webview 恢复勾选不触发 change，故主动复位：覆盖默认关，自动重命名默认开。
-for (const id of ['overwrite', 'ar-overwrite']) $(id).checked = false;
-for (const id of ['auto-rename', 'ar-auto-rename']) $(id).checked = true;
-
-$('overwrite').addEventListener('change', (e) => {
-  if (e.target.checked) $('auto-rename').checked = false;
-});
-$('auto-rename').addEventListener('change', (e) => {
-  if (e.target.checked) $('overwrite').checked = false;
-});
-
-$('ar-overwrite').addEventListener('change', (e) => {
-  if (e.target.checked) $('ar-auto-rename').checked = false;
-});
-$('ar-auto-rename').addEventListener('change', (e) => {
-  if (e.target.checked) $('ar-overwrite').checked = false;
-});
+// 两组（解压/压缩）覆盖与自动重命名互斥，同一套逻辑。
+for (const [overwriteId, renameId] of [
+  ['overwrite', 'auto-rename'], ['ar-overwrite', 'ar-auto-rename']
+]) {
+  $(overwriteId).checked = false;
+  $(renameId).checked = true;
+  $(overwriteId).addEventListener('change', (e) => {
+    if (e.target.checked) $(renameId).checked = false;
+  });
+  $(renameId).addEventListener('change', (e) => {
+    if (e.target.checked) $(overwriteId).checked = false;
+  });
+}
 
 $('btn-list').onclick = () => onExtractPrimary();
 $('codepage').onchange = () => {

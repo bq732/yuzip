@@ -3,15 +3,9 @@ import os, sys, json, tempfile
 from contextlib import contextmanager
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, os.pardir, "src"))
+import testlib
 # 运行数据须在 import server 前隔离，否则写入真实密码库/日志。
-_var = tempfile.mkdtemp(prefix="yuzip-test-var-")
-import atexit as _atexit, shutil as _shutil
-_atexit.register(_shutil.rmtree, _var, True)
-os.environ["TRIM_PKGVAR"] = _var
-os.environ["YUZIP_TEMP_JOURNAL"] = os.path.join(_var, "tempfiles.journal")
-os.environ["YUZIP_VAULT"] = os.path.join(_var, "passwords.json")
-os.environ["YUZIP_PARALLEL_FILE"] = os.path.join(_var, "parallel.json")
+_var = testlib.isolate(testlib.test_var(), os.path.join(HERE, os.pardir, "src"))
 import server as server
 
 # ACL mock 环境。
@@ -90,7 +84,7 @@ def post(path, data, uid="1000"):
     server.Handler.do_POST(h)
     return h
 
-def new_pending_job(params, uid="1000", kind="/api/extract", title="t"):
+def new_pending_job(params, uid="1000", kind="extract", title="t"):
     jid = server.new_job(kind, title, uid, params)
     with server.JOBS_LOCK:
         j = server.JOBS[jid]
@@ -116,7 +110,7 @@ h2 = post("/api/resolve-confirm", {"id": jid, "action": "continued"})
 check("already-resolved rejected", h2.code == 400, h2.response_json())
 
 # 2) continue：带 sizeConfirmed，路由正确
-jid2 = new_pending_job({"path": "/vol1/b.zip", "fmt": "zip"}, kind="/api/extract", title="b")
+jid2 = new_pending_job({"path": "/vol1/b.zip", "fmt": "zip"}, kind="extract", title="b")
 with no_worker() as calls:
     h = post("/api/resolve-confirm", {"id": jid2, "action": "continued"})
     check("continue returns ok", h.code == 200 and h.response_json().get("action") == "continued", h.response_json())
@@ -136,14 +130,14 @@ check("old job needConfirm cleared", not j2["needConfirm"])
 check("new job params stored", server.JOBS[new_id].get("params", {}).get("sizeConfirmed") is True)
 
 # 3) continue 路由 archive
-jid3 = new_pending_job({"path": "/vol1/c.7z", "fmt": "7z"}, kind="/api/archive", title="c")
+jid3 = new_pending_job({"path": "/vol1/c.7z", "fmt": "7z"}, kind="archive", title="c")
 with no_worker() as calls:
     h = post("/api/resolve-confirm", {"id": jid3, "action": "continued"})
     check("archive continue ok", h.code == 200)
     check("archive routes to do_archive", calls[0][1] is server.do_archive, calls[0][1])
 
 # 4) 非待确认/不存在 id 被拒
-jid4 = server.new_job("/api/extract", "normal", "1000", {"path": "/vol1/n.zip"})
+jid4 = server.new_job("extract", "normal", "1000", {"path": "/vol1/n.zip"})
 h = post("/api/resolve-confirm", {"id": jid4, "action": "continued"})
 check("non-pending job rejected", h.code == 400, h.response_json())
 h = post("/api/resolve-confirm", {"id": "nonexistent", "action": "continued"})
