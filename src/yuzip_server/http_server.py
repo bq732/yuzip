@@ -330,6 +330,8 @@ def _post_batch_extract(handler, data, uid):
         for key in ("recursiveExtract", "pairVolumes", "cleanupNested"):
             if type(opts.get(key)) is bool:
                 prefs[key] = opts[key]
+        if isinstance(opts.get("keepOriginal"), bool):
+            prefs["deleteOriginal"] = not opts["keepOriginal"]
     batch = _yz_batch.ExtractionBatch(uid, ids, prefs)
     batch.settings_snapshot = dict(base_settings)
     batch.options = dict(opts) if isinstance(opts, dict) else {}
