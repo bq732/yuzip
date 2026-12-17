@@ -28,23 +28,25 @@ def clear_xattrs(path):
         pass
 
 
+def _skip(name, is_dir):
+    if is_dir:
+        return name in DROP_DIRS or name == "__pycache__" or name.startswith("config-")
+    return name.startswith(DROP_FILE_PREFIXES) or name.endswith(".pyc")
+
+
 def copy_tree_without_symlinks(src, dst):
-    """递归复制目录，遇到符号链接则解引用为实体文件/目录。"""
+    """递归复制并过滤无关内容；遇到符号链接则解引用为实体文件/目录。"""
     os.makedirs(dst, exist_ok=True)
     for name in os.listdir(src):
         s = os.path.join(src, name)
+        target = os.path.realpath(s) if os.path.islink(s) else s
+        if _skip(name, os.path.isdir(target)):
+            continue
         d = os.path.join(dst, name)
-        if os.path.islink(s):
-            # fnpack 不支持符号链接，解引用。
-            target = os.path.realpath(s)
-            if os.path.isdir(target):
-                copy_tree_without_symlinks(target, d)
-            else:
-                shutil.copy2(target, d)
-        elif os.path.isdir(s):
-            shutil.copytree(s, d, symlinks=False)
+        if os.path.isdir(target):
+            copy_tree_without_symlinks(target, d)
         else:
-            shutil.copy2(s, d)
+            shutil.copy2(target, d)
 
 
 def trim(src, dst):
@@ -72,28 +74,6 @@ def trim(src, dst):
     stdlib_src = os.path.join(lib_src, "python3.12")
     stdlib_dst = os.path.join(dst, "lib", "python3.12")
     copy_tree_without_symlinks(stdlib_src, stdlib_dst)
-    for name in list(os.listdir(stdlib_dst)):
-        p = os.path.join(stdlib_dst, name)
-        if os.path.isdir(p) and name in DROP_DIRS:
-            shutil.rmtree(p)
-        elif os.path.isfile(p) and name.startswith(DROP_FILE_PREFIXES):
-            os.unlink(p)
-        elif name.startswith("config-") and os.path.isdir(p):
-            shutil.rmtree(p)
-    # lib-dynload 按前缀过滤（之前漏过这里的 .so）。
-    dynload = os.path.join(stdlib_dst, "lib-dynload")
-    if os.path.isdir(dynload):
-        for name in os.listdir(dynload):
-            if name.startswith(DROP_FILE_PREFIXES):
-                os.unlink(os.path.join(dynload, name))
-    # 清理字节码缓存。
-    for root, dirs, files in os.walk(stdlib_dst, topdown=False):
-        for d in dirs:
-            if d == "__pycache__":
-                shutil.rmtree(os.path.join(root, d))
-        for f in files:
-            if f.endswith(".pyc"):
-                os.unlink(os.path.join(root, f))
 
     # 4) 清 macOS 扩展属性。
     clear_xattrs(dst)

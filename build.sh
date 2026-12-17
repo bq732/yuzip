@@ -147,19 +147,7 @@ fi
 
 # 打包前校验 app.js 与分片一致，防直接改生成物导致漂移（同 CI）。
 log "checking app.js is in sync with app_modules/"
-"$PY" - "$ROOT" <<'PY'
-import os, sys
-root = sys.argv[1]
-modules = os.path.join(root, "src", "app_modules")
-names = sorted(n for n in os.listdir(modules) if n.endswith(".js"))
-if not names:
-    sys.exit("app_modules/ 没有分片文件")
-with open(os.path.join(root, "src", "app.js"), encoding="utf-8") as fh:
-    current = fh.read()
-rebuilt = "\n".join(open(os.path.join(modules, n), encoding="utf-8").read() for n in names)
-if rebuilt != current:
-    sys.exit("src/app.js 与分片拼接结果不一致：请运行 tools/build_appjs.py 重新生成")
-PY
+"$PY" "$ROOT/tools/build_appjs.py" --check
 
 # stage-<arch>/ 为 fnpack 要求布局，产物不入库。
 make_stage() {

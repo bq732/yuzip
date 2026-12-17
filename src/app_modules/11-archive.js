@@ -1,10 +1,12 @@
 // —— 职责：解压/压缩表单、格式选项与卷预设 ——
-const DEBUG_KEEP_LIST = new URLSearchParams(location.search).has('debug');
 let extracting = false;
 let archiving = false;
 async function startExtractNow(automatic = false) {
+  if (extracting || batchExtracting) {
+    if (automatic) { setAutoStartPending(currentExtractPath()); toast('当前有任务进行中，请稍后手动开始'); }
+    return;
+  }
   if (!automatic && extractSelection().length >= 2) return onBatchExtract();
-  if (extracting || batchExtracting) return;
   const path = currentExtractPath();
   if (!path) { toast('请先打开一个压缩包'); return; }
   const originalListing = listing;
@@ -26,8 +28,10 @@ async function startExtractNow(automatic = false) {
     }
     // 成员必须属当前路径，否则会全量解压
     const cached = cachedPasswordFor(path);
-    const members = (listing && listing.path === path && listing.selected && listing.selected.length)
-      ? listing.selected : null;
+    const sel = (listing && listing.path === path && !listing.selectAll) ? listing.selected : null;
+    const members = sel
+      ? (sel instanceof Set ? (sel.size ? [...sel] : null) : (sel.length ? sel : null))
+      : null;
     const payload = {
       path, dest: $('extract-dest').value.trim() || null,
       codepage: $('codepage').value, overwrite: $('overwrite').checked,
@@ -87,7 +91,6 @@ function syncListCardMode() {
   if (!card) return;
   const batch = extractSelection().length >= 2;
   card.classList.toggle('batch-mode', batch);
-  if (DEBUG_KEEP_LIST) { card.hidden = false; return; }
   card.hidden = batch ? false : !listing;
 }
 function syncExtractMode() {
@@ -167,7 +170,7 @@ async function onBatchExtract() {
     }
     
     const backendSplits = (pre && pre.splitVolumes) || [];
-    if (paths.length > 1 && backendSplits.length) {
+    if (backendSplits.length) {
       showAlert('无法批量解压', '预检发现分卷包（' + backendSplits.length + ' 个）。分卷包不支持多选，请只选择单个 .001 头文件单独解压。');
       return;
     }
@@ -221,7 +224,7 @@ async function onBatchExtract() {
     });
     startMonitor(); // 内部会首次 refreshTasks，勿重复轮询
     const count = (res && res.count) || ids.length;
-    toast('任务已提交 ' + count + ' 个' + ($('auto-rename').checked ? '；同名文件将自动重命名' : ''));
+    toast('任务已提交 ' + count + ' 个' + (batchPayload.autoRename ? '；同名文件将自动重命名' : ''));
   } finally {
     batchExtracting = false;
     syncExtractMode();
@@ -235,7 +238,7 @@ function addSourcesFromInput() {
 }
 $('btn-add-src').onclick = addSourcesFromInput;
 $('src-path').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') { e.preventDefault(); addSourcesFromInput(); }
+  if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); addSourcesFromInput(); }
 });
 $('src-path').addEventListener('input', syncArchiveButton);
 $('archive-fmt').onchange = () => { syncArchiveFormatOptions(); syncArchiveButton(); };
@@ -279,7 +282,7 @@ function selectedVolumeValue() {
   const v = $('volume').value;
   if (v === 'custom') {
     const n = ($('volume-size').value || '').trim();
-    if (!n || !(Number(n) > 0)) return '';
+    if (!/^[1-9]\d*$/.test(n)) return '';
     return n + $('volume-unit').value;
   }
   return v === '0' ? '' : v;
@@ -395,6 +398,17 @@ $('btn-archive').onclick = async () => {
   
   const curFmt = $('archive-fmt').value;
   if (SINGLE_STREAM_FORMATS.includes(curFmt)) {
+    // 手输路径可能还没统计过：先补齐大小/类型，再判断目录与多源
+    const unknown = allSources.filter(s => !sourceStats[s]);
+    if (unknown.length) {
+      try {
+        const items = await statPaths(unknown);
+        items.forEach((it, i) => {
+          sourceStats[unknown[i]] = it;
+          if (it.path) sourceStats[it.path] = it;
+        });
+      } catch (e) {  }
+    }
     const anyDir = allSources.some(s => sourceStats[s] && sourceStats[s].dir);
     if (allSources.length > 1 || anyDir) {
       toast(curFmt + ' 只能压缩单个文件，目录或多个文件请改用 tar.' + curFmt);

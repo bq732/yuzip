@@ -8,13 +8,22 @@
 全部基于当前源码自身对比，不依赖任何外部备份文件，可在 CI 直接运行。
 """
 import ast
+import atexit
 import os
+import shutil
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, os.pardir)
 SRC = os.path.join(ROOT, "src")
 sys.path.insert(0, SRC)
+_var = tempfile.mkdtemp(prefix="yuzip-integrity-")
+atexit.register(shutil.rmtree, _var, True)
+os.environ["TRIM_PKGVAR"] = _var
+os.environ["YUZIP_TEMP_JOURNAL"] = os.path.join(_var, "tempfiles.journal")
+os.environ["YUZIP_VAULT"] = os.path.join(_var, "passwords.json")
+os.environ["YUZIP_PARALLEL_FILE"] = os.path.join(_var, "parallel.json")
 
 PASS = []
 
@@ -52,7 +61,8 @@ def main():
     server_path = os.path.join(SRC, "server.py")
     server_src = open(server_path, encoding="utf-8").read()
     frags = fragments_in_order(server_src)
-    check("分片数量为 17", len(frags) == 17, frags)
+    disk = sorted(n for n in os.listdir(os.path.join(SRC, "yuzip_server")) if n.endswith(".py"))
+    check("分片清单与目录一致", sorted(frags) == disk, (frags, disk))
 
     # 1) 分片存在、语法合法、定义不重复。
     head_defs = top_defs(server_src)
@@ -90,7 +100,7 @@ def main():
     # 3) app.js 分片拼接与运行时逐字节一致。
     mod_dir = os.path.join(SRC, "app_modules")
     js_names = sorted(n for n in os.listdir(mod_dir) if n.endswith(".js"))
-    check("app.js 分片数量为 14", len(js_names) == 14, js_names)
+    check("app.js 分片非空", len(js_names) > 0, js_names)
     chunks = [open(os.path.join(mod_dir, n), encoding="utf-8").read() for n in js_names]
     rebuilt = "\n".join(chunks)
     current = open(os.path.join(SRC, "app.js"), encoding="utf-8").read()

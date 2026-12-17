@@ -1,6 +1,4 @@
 # —— 职责：解压后的可选处理：嵌套递归解压、清理中间包、成功后删除原包 ——
-import re as _nested_re
-
 # 默认只检查常规归档。额外按内容识别的隐写载体可单独选择保留。
 NESTED_ARCHIVE_EXTS = frozenset((
     "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz",
@@ -15,7 +13,8 @@ NESTED_SKIP_EXTS = frozenset((
 ))
 _NESTED_MISSING = object()
 _NESTED_TRANSIENT_KEYS = (
-    "_partial_cleanup", "_smart_note", "_smart_merged_path", "_last_new_files", "_claim",
+    "_partial_cleanup", "_smart_note", "_smart_merged_path", "_last_new_files",
+    "_claim", "_split_direct_cache",
 )
 
 
@@ -32,7 +31,8 @@ def _restore_nested_transients(job, saved):
 
 
 def _nested_short_error(exc, limit=120):
-    text = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
+    raw = str(exc).strip()
+    text = raw.splitlines()[0] if raw else type(exc).__name__
     return text[:limit]
 
 
@@ -55,14 +55,14 @@ def _nested_archive_candidates(new_files, settings, job):
                 continue
             low = os.path.basename(path).lower()
             # .part2.rar 等后续分卷由 .part1.rar/.rar 代表，不单独作为候选。
-            if (_nested_re.search(r"\.part[0-9]+\.rar$", low)
-                    and not _nested_re.search(r"\.part1\.rar$", low)):
+            if (re.search(r"\.part[0-9]+\.rar$", low)
+                    and not re.search(r"\.part1\.rar$", low)):
                 continue
             ext = _nested_extension(path)
             if ext in NESTED_SKIP_EXTS:
                 continue
             hidden = ext not in NESTED_ARCHIVE_EXTS
-            if hidden and (not scan_hidden or _nested_re.fullmatch(r"[rz][0-9]{2,}|[0-9]{3}", ext)):
+            if hidden and (not scan_hidden or re.fullmatch(r"[rz][0-9]{2,}|[0-9]{3}", ext)):
                 continue  # 后续分卷不单独探测
             if ext == "001" and not os.path.exists(path[:-4] + ".002"):
                 continue
@@ -93,13 +93,13 @@ def _cleanup_nested_archive(arc, allowed_new_files):
     elif low.endswith(".zip"):
         base = arc[:-4]
         for p in allowed:
-            if _nested_re.match(r"^" + _nested_re.escape(base) + r"\.z\d\d$", p, _nested_re.I):
+            if re.match(r"^" + re.escape(base) + r"\.z\d\d$", p, re.I):
                 targets.append(p)
-    elif _nested_re.search(r"\.part1\.rar$", low):
+    elif re.search(r"\.part1\.rar$", low):
         base = arc[:-len(".part1.rar")]
         for p in allowed:
-            if p != arc and _nested_re.match(
-                    r"^" + _nested_re.escape(base) + r"\.part\d+\.rar$", p, _nested_re.I):
+            if p != arc and re.match(
+                    r"^" + re.escape(base) + r"\.part\d+\.rar$", p, re.I):
                 targets.append(p)
     removed = 0
     for p in targets:
@@ -110,6 +110,30 @@ def _cleanup_nested_archive(arc, allowed_new_files):
         except OSError:
             pass
     return removed
+
+
+def _nested_params(path, parent_params):
+    """内层包参数：默认继承外层覆盖/重命名/密码/编码/线程，按内层格式只保留有效的参数。"""
+    fmt = detect_with_fallback(path)[0] or ""
+    # 覆盖与自动重命名由前端保证互斥，这里原样继承外层值。
+    overwrite = bool(parent_params.get("overwrite"))
+    auto_rename = bool(parent_params.get("autoRename"))
+    return {
+        "path": path,
+        "uid": parent_params.get("uid"),
+        "dest": "",
+        # 代码页只影响 ZIP/TAR 旧式文件名修复；密码编码只用于 ZIP。
+        "codepage": (parent_params.get("codepage") or "") if fmt in ("zip", "tar") else "",
+        "threads": parent_params.get("threads") or 0,
+        "overwrite": overwrite,
+        "autoRename": auto_rename,
+        "sizeConfirmed": False,
+        "_nested": True,
+        # 7z/RAR 也接受密码；密码编码仅 ZIP 有效。
+        "password": (parent_params.get("password") or "") if fmt in ("zip", "7z", "rar", "rar5") else "",
+        "passwordEncoding": ((parent_params.get("passwordEncoding") or "")
+                             if fmt == "zip" else ""),
+    }
 
 
 def _run_nested_level(job, parent_params, archives, depth, settings, stats, parent_new_files):
@@ -136,19 +160,7 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
         stats["attempted"] += 1
         _job_update(job, stage="正在解压内层包（第 %d 层）：%s" % (depth, rel), progress=0)
         _job_log(job, "发现内层压缩包（第 %d 层）：%s" % (depth, rel))
-        sub_params = {
-            "path": arc,
-            "uid": parent_params.get("uid"),
-            "dest": "",
-            "codepage": "",
-            "threads": parent_params.get("threads") or 0,
-            "overwrite": False,
-            "autoRename": False,
-            "sizeConfirmed": False,
-            "_nested": True,
-            "password": parent_params.get("password") or "",
-            "passwordEncoding": parent_params.get("passwordEncoding") or "",
-        }
+        sub_params = _nested_params(arc, parent_params)
         saved = _save_nested_transients(job)
         sub_result = eff_params = sub_new = None
         ok = False

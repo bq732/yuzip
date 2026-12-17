@@ -162,15 +162,15 @@ def safe_join(base, member, base_real=None):
         raise ValueError("压缩包包含越界路径: %s" % member)
     return target_real
 
-def unique_target(path):
+def unique_target(path, reserved=None):
     """被占用时按 7-Zip 规则造不冲突的新名字；序号插在最后一个扩展名前（a.tar.gz → a.tar_1.gz），无扩展名或点开头时接末尾。"""
-    if not os.path.exists(path):
+    if (reserved is None or path not in reserved) and not os.path.exists(path):
         return path
     folder, name = os.path.split(path)
     stem, ext = os.path.splitext(name)
     number = 1
     while True:
         candidate = os.path.join(folder, "%s_%d%s" % (stem, number, ext))
-        if not os.path.exists(candidate):
+        if (reserved is None or candidate not in reserved) and not os.path.exists(candidate):
             return candidate
         number += 1

@@ -33,7 +33,7 @@ function closeModal(id) {
 }
 
 document.addEventListener('keydown', (e) => {
-  const open = MODAL_IDS.filter(id => !$(id).hidden);
+  const open = [...document.querySelectorAll('.modal')].filter(el => !el.hidden).map(el => el.id);
   if (!open.length) return;
   const box = $(open[open.length - 1]).querySelector('.modal-box');
   if (e.key === 'Escape') {

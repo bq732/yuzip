@@ -27,7 +27,6 @@ MODE_FILE = 0o644
 MODE_EXEC = 0o755
 MODE_DIR = 0o755
 
-APP_EXEC_PREFIXES = ()
 APP_EXEC_EXACT = {"bin/7zzs", "runtime/bin/python3.12"}
 APP_ARCHIVE = "app.tgz"
 MANIFEST = "manifest"
@@ -60,7 +59,7 @@ def _mode_for(name: str, kind: str) -> int:
     if kind == "dir":
         return MODE_DIR
     if kind == "app":
-        return MODE_EXEC if (name in APP_EXEC_EXACT or name.startswith(APP_EXEC_PREFIXES)) else MODE_FILE
+        return MODE_EXEC if name in APP_EXEC_EXACT else MODE_FILE
     return MODE_EXEC if name.startswith("cmd/") else MODE_FILE
 
 
@@ -100,6 +99,8 @@ def _write_tar_gz(entries, kind: str) -> bytes:
 def fix_fpk(path: str) -> None:
     with open(path, "rb") as f:
         outer_entries = _read_entries(f.read())
+    if any(m.name == "META-INF" or m.name.startswith("META-INF/") for m, _ in outer_entries):
+        raise RuntimeError("这是已签名包，重写会破坏签名，拒绝处理")
 
     # 1) 重写 app.tgz（权限位）
     app_md5 = ""
@@ -129,10 +130,12 @@ def fix_fpk(path: str) -> None:
     # 3) 重写外层 .fpk
     out_bytes = _write_tar_gz(outer_entries, "top")
     dirname = os.path.dirname(os.path.abspath(path)) or "."
+    mode = os.stat(path).st_mode & 0o777
     fd, tmp = tempfile.mkstemp(prefix=".fpk-fix-", suffix=".fpk", dir=dirname)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(out_bytes)
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except Exception:
         try:

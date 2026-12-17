@@ -86,7 +86,7 @@ def update_settings(patch, uid=None):
         updated = dict(current)
         for key, value in patch.items():
             if key not in FEATURE_DEFAULTS:
-                continue
+                raise ValueError("未知设置项: %s" % key)
             updated[key] = _coerce_setting(key, value)
         directory = os.path.dirname(path) or "."
         os.makedirs(directory, exist_ok=True)
@@ -158,7 +158,7 @@ def _password_sources(uid, password, settings):
         try:
             for item in vault_list(uid):
                 pwd = item.get("password") if isinstance(item, dict) else ""
-                if isinstance(pwd, str) and pwd and all(pwd != b for b, _ in sources):
+                if isinstance(pwd, str) and pwd and all(pwd != existing for existing, _ in sources):
                     sources.append((pwd, "vault"))
         except Exception as exc:
             log("读取密码库失败: %s" % exc)
@@ -287,6 +287,23 @@ def _encrypted_7z_member(listing):
 def _list_with_verified_password(job, params):
     """7z 的文件名可见不代表密码正确。用 t 测试加密成员，不向目标目录写文件。"""
     listing = do_list(job, params)
+    if is_zip(listing["path"]):
+        # ZIP 列目录不校验密码：有加密成员时必须实测密码，避免预检把错密码/缺密码包判为正常。
+        password = params.get("password") or ""
+        try:
+            with zip_open(listing["path"]) as zf:
+                encrypted_zip = any((zi.flag_bits & 1) and not zi.is_dir() for zi in zf.infolist())
+        except Exception:
+            encrypted_zip = False
+        if encrypted_zip:
+            if not password:
+                raise PasswordRequired("该压缩包已加密，需要密码才能继续")
+            verdict = candidate_password_ok(
+                job, listing["path"],
+                {"password": password, "encoding": params.get("passwordEncoding") or "utf-8"},
+                params.get("uid"))
+            if verdict is False:
+                raise PasswordRequired("密码错误，请检查密码后重试")
     member = _encrypted_7z_member(listing)
     if not member:
         return listing

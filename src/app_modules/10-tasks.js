@@ -29,6 +29,7 @@ function handleActiveJobPrompt(j) {
 let jobsInFlight = false;     // 上一个任务请求未回来时跳过本次轮询
 let monitorTimer = null;      // 面板打开时轮询任务列表（setTimeout 链，空闲退避）
 let monitorRunning = false;
+let monitorKick = false;
 
 const POLL_ACTIVE_MS = 600;
 let monitorDelay = POLL_ACTIVE_MS;
@@ -139,7 +140,7 @@ function taskRow(j, expanded) {
     let text = '';
     try {
       const r = await api('/api/job/log?id=' + encodeURIComponent(j.id));
-      if (r && Array.isArray(r.log) && r.log.length) text = r.log.join('\n');
+      if (r && Array.isArray(r.log) && r.log.length) text = formatLogSizes(r.log.join('\n'));
     } catch (e) {  }
     if (!text) {
       const pre = row.querySelector('.task-console');
@@ -150,11 +151,11 @@ function taskRow(j, expanded) {
     copyText(text).then(() => toast('输出已复制')).catch(() => toast('复制失败，请长按输出内容手动复制'));
   };
   actions.appendChild(copy);
-  if (j.done && j.needPassword && !j.ok && jobParams.has(j.id)) {
+  if (j.done && j.needPassword && !j.ok) {
     const retry = document.createElement('button');
     retry.className = 'ghost task-retry'; retry.type = 'button';
     retry.textContent = '重新输入密码';
-    retry.onclick = () => retryPasswordJob(j.id);
+    retry.onclick = () => retryPasswordJob(j.id, j.kind);
     actions.appendChild(retry);
   }
   if (j.done && j.needConfirm && !j.ok) {
@@ -169,8 +170,11 @@ function taskRow(j, expanded) {
     stop.className = 'ghost danger task-stop'; stop.type = 'button';
     stop.textContent = '停止任务';
     stop.onclick = async () => {
-      try { await api('/api/cancel', 'POST', { id: j.id }); toast('已请求停止'); refreshTasks(); }
-      catch (e) { toast('停止失败: ' + e.message); }
+      try {
+        const r = await api('/api/cancel', 'POST', { id: j.id });
+        toast(r && r.cancelled ? '已请求停止' : '任务不存在或已结束');
+        refreshTasks();
+      } catch (e) { toast('停止失败: ' + e.message); }
     };
     actions.appendChild(stop);
   }
@@ -205,7 +209,7 @@ function updateTaskRow(row, j) {
   if (detail) { const t = describe(j); if (detail.textContent !== t) detail.textContent = t; }
   const actions = row.querySelector('.task-actions');
   if (actions) {
-    const wantRetry = !!(j.done && j.needPassword && !j.ok && jobParams.has(j.id));
+    const wantRetry = !!(j.done && j.needPassword && !j.ok);
     const hasRetry = !!actions.querySelector('.task-retry');
     const wantConfirm = !!(j.done && j.needConfirm && !j.ok);
     const hasConfirm = !!actions.querySelector('.task-confirm');
@@ -231,18 +235,20 @@ function updateTaskRow(row, j) {
   }
 }
 
+// 并发调用时返回 null（上一请求未回则跳过，避免乱序与重复处理），调用方需处理 null。
 async function refreshTasks() {
-  if (jobsInFlight) return null;   // 上一请求未回则跳过，避免乱序与重复处理
+  if (jobsInFlight) return null;
   jobsInFlight = true;
   try {
     // 请求发出后才提交的新任务可能不在本次响应中，必须保留其密码重试参数。
     const tracked = [...jobParams.keys()];
     const r = await api('/api/jobs', 'GET', null, 20000);
+    setStatus(true, '', 'jobs');
     const jobs = r.jobs || [];
-    const running = jobs.filter(j => !j.done && !j.queued).length;
+    const active = jobs.filter(j => !j.done).length;
     const badge = $('task-badge');
-    badge.hidden = running === 0;
-    badge.textContent = running;
+    badge.hidden = active === 0;
+    badge.textContent = active;
     $('tasks-empty').hidden = jobs.length > 0;
     const qi = $('queue-info');
     if (qi) {
@@ -343,23 +349,30 @@ function retryTarget(params) {
       path = payload.paths.find(p => String(p).split('/').pop() === wanted);
     }
     if (!path) path = payload.paths[0];
-    const single = Object.assign({}, payload, { path, paths: undefined, autoRename: true });
+    const single = Object.assign({}, payload, { path, paths: undefined, autoRename: payload.autoRename });
     delete single.paths;
     return { endpoint: '/api/extract', payload: single, title: '解压 ' + String(path).split('/').pop() };
   }
   return { endpoint: params.endpoint, payload, title: params.title };
 }
 
-function retryPasswordJob(id) {
+function retryPasswordJob(id, kind) {
   const params = jobParams.get(id);
-  if (!params) { toast('无法重试：该任务的参数已不在当前会话中'); return; }
-  askPassword('重新输入该任务的密码', (pwd, encoding) => {
-    const { endpoint, payload: retryPayload, title } = retryTarget(params);
-    const taskPath = (retryPayload && retryPayload.path) || currentExtractPath();
-    // 不覆盖用户为另一个包设置的会话密码
-    if (!sessionPasswordPath || sessionPasswordPath === taskPath) setSessionPassword(pwd, encoding, taskPath);
-    startJob(endpoint, withPassword(retryPayload, pwd, encoding), title);
-  }, passwordModeForEndpoint(params.endpoint), null);
+  const target = params ? retryTarget(params) : null;
+  const mode = passwordModeForEndpoint(target ? target.endpoint : kind);
+  askPassword('重新输入该任务的密码', async (pwd, encoding) => {
+    try {
+      const r = await api('/api/job-retry', 'POST', { id, password: pwd, passwordEncoding: encoding || '' });
+      if (!r || !r.id) return;
+      const taskPath = (target && target.payload && target.payload.path) || '';
+      // 不覆盖用户为另一个包设置的会话密码；刷新后无参数则作为通用密码
+      if (!sessionPasswordPath || !taskPath || sessionPasswordPath === taskPath) {
+        setSessionPassword(pwd, encoding, taskPath);
+      }
+      rememberJob(r.id);
+      startMonitor();
+    } catch (e) { toast('重试失败: ' + e.message); }
+  }, mode, null);
 }
 
 // 服务端按 id 存参数，前端重开后仍可处理，不依赖 jobParams
@@ -388,7 +401,9 @@ function anyActiveJobs(jobs) {
 }
 function stopMonitor() {
   monitorRunning = false;
+  monitorKick = false;
   clearTimeout(monitorTimer); monitorTimer = null;
+  stopStatus();
 }
 function scheduleMonitor(delay) {
   clearTimeout(monitorTimer);
@@ -403,7 +418,9 @@ async function monitorTick() {
   try {
     const jobs = await refreshTasks();
     idle = !anyActiveJobs(jobs);
-    if (idle && activeTab !== 'tasks') { stopMonitor(); return; }
+    // 请求在飞期间启动过新任务：即使旧响应显示空闲，也不能停轮询。
+    if (idle && activeTab !== 'tasks' && !monitorKick) { stopMonitor(); return; }
+    monitorKick = false;
   } catch (e) {
     idle = true;
     setStatus(false, '任务监测连接失败: ' + e.message, 'jobs');
@@ -411,17 +428,18 @@ async function monitorTick() {
   monitorDelay = idle ? Math.min(monitorDelay * 2, 5000) : POLL_ACTIVE_MS;
   scheduleMonitor(monitorDelay);
 }
-function startMonitor() {
+function startMonitor(skipRefresh) {
   if (monitorRunning) {
     // 新任务要尽快反映，把退避定时器拨回活跃间隔
     monitorDelay = POLL_ACTIVE_MS;
+    monitorKick = true;
     if (monitorTimer != null) scheduleMonitor(POLL_ACTIVE_MS);
     return;
   }
   monitorRunning = true;
   monitorDelay = POLL_ACTIVE_MS;
   startStatus();
-  refreshTasks();
+  if (!skipRefresh) refreshTasks();
   scheduleMonitor(monitorDelay);
 }
 
@@ -429,16 +447,15 @@ async function startJob(endpoint, payload, title) {
   try {
     const r = await api(endpoint, 'POST', Object.assign({}, payload, { title }));
     if (r.id) jobParams.set(r.id, { endpoint, payload, title });
-    // 逐个登记 ids[]，失败重试才能按 id 找回参数
-    if (Array.isArray(r.ids)) for (const id of r.ids) jobParams.set(id, { endpoint, payload, title });
     startMonitor();  // 内部会首次 refreshTasks，勿再重复轮询
-    return r.id || (Array.isArray(r.ids) && r.ids[0]) || null;
+    return r.id || null;
   } catch (e) {
     if (e.needPassword) {
-      clearSessionPassword();   
+      const bindPath = (payload && (payload.path || (payload.paths && payload.paths[0]))) || '';
+      if (!sessionPasswordPath || sessionPasswordPath === bindPath) clearSessionPassword();
       askPassword(e.message, (pwd, encoding) => {
         
-        setSessionPassword(pwd, encoding, (payload && payload.path) || '');
+        setSessionPassword(pwd, encoding, bindPath);
         startJob(endpoint, withPassword(payload, pwd, encoding), title);
       }, passwordModeForEndpoint(endpoint));
       return null;
@@ -471,10 +488,6 @@ $('btn-list').onclick = () => onExtractPrimary();
 $('codepage').onchange = () => {
   const paths = extractSelection();
   // 批量改编码不能走单路径 /api/list，清空列表让用户重新批量解压
-  if (paths.length >= 2) {
-    if (listing) { listing = null; renderListing(); }
-    syncListCardMode();
-    return;
-  }
+  if (paths.length >= 2) { invalidateListing(); return; }
   if (paths.length === 1) doList();
 };

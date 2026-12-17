@@ -24,13 +24,23 @@ ROOT_APP = os.path.join(HERE, os.pardir)
 sys.path.insert(0, ROOT_SRC)
 if not os.environ.get("TRIM_API_TOKEN"):
     os.environ["YUZIP_DEV_NO_ACL"] = "1"
+ROOT = os.environ.get("YUZIP_FEATURE_TMP") or os.environ.get("YUZIP_TMP") or tempfile.mkdtemp(prefix="YuZip-feat-", dir="/tmp")
+if not (os.environ.get("YUZIP_FEATURE_TMP") or os.environ.get("YUZIP_TMP")):
+    import atexit
+    atexit.register(shutil.rmtree, ROOT, True)
+_VAR = os.path.join(ROOT, "var")
+os.environ["TRIM_PKGVAR"] = _VAR
+os.environ["YUZIP_TEMP_JOURNAL"] = os.path.join(_VAR, "tempfiles.journal")
+os.environ["YUZIP_VAULT"] = os.path.join(_VAR, "passwords.json")
+os.environ["YUZIP_PARALLEL_FILE"] = os.path.join(_VAR, "parallel.json")
 import server as server  # noqa: E402
 
-server.SEVENZ = os.environ.get("YUZIP_7Z", "/tmp/7zmac/7zzs")
+server.SEVENZ = os.environ.get("YUZIP_7Z") or next(
+    (p for p in (shutil.which(n) for n in ("7zz", "7zzs", "7z", "7za")) if p),
+    "/tmp/7zmac/7zzs")
 if not os.path.exists(server.SEVENZ):
     sys.exit("set YUZIP_7Z to a 7-Zip executable")
 
-ROOT = os.environ.get("YUZIP_FEATURE_TMP") or os.environ.get("YUZIP_TMP") or tempfile.mkdtemp(prefix="YuZip-feat-")
 _real = os.path.realpath(ROOT)
 _names = sorted({os.path.basename(_real), os.path.basename(os.path.dirname(_real)) or "tmp"}, key=len, reverse=True)
 _alt = "|".join(re.escape(n) for n in _names)
@@ -69,6 +79,11 @@ def raises(exc_type, fn, needle=None):
 
 
 def fresh_dir(path):
+    """清空测试目录；拒绝删除 /、$HOME 或测试根之外的路径。"""
+    real = os.path.realpath(path)
+    dangerous = real in ("/", os.path.expanduser("~"), os.path.dirname(_real))
+    if dangerous or not (real == _real or real.startswith(_real + os.sep)):
+        raise AssertionError("refuse to remove non-test path: %s" % path)
     shutil.rmtree(path, ignore_errors=True)
     return path
 

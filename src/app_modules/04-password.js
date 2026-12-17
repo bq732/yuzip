@@ -55,7 +55,7 @@ async function askPassword(desc, onOk, mode, onCancel, opts) {
         ? '自研 AES 写入器，密码必须使用创建压缩包时使用的编码。'
         : '非 ZIP 格式的密码固定按 UTF-8 处理，无需选择编码。';
     
-    pwdEncHint.hidden = !!(archiveMode && caps && caps.passwordEncoding);
+    pwdEncHint.hidden = !!(archiveMode && caps && !caps.passwordEncoding);
   }
   
   const saveWrap = $('pwd-save-wrap');
@@ -101,7 +101,7 @@ function drainPasswordQueue() {
   if (next) askPassword(next.desc, next.onOk, next.mode, next.onCancel, next.opts);
 }
 $('pwd-cancel').onclick = closePrompt;
-$('pwd-input').onkeydown = (e) => { if (e.key === 'Enter') $('pwd-ok').click(); };
+$('pwd-input').onkeydown = (e) => { if (e.key === 'Enter' && !e.isComposing) $('pwd-ok').click(); };
 $('pwd-input').addEventListener('input', syncPwdClear);
 $('pwd-clear').onclick = () => {
   $('pwd-input').value = '';
@@ -120,10 +120,10 @@ $('pwd-ok').onclick = () => {
     || !!(pending._opts && pending._opts.canClear));
   if (!pwd && !canEmpty) { toast('请输入密码'); return; }
   const encoding = $('pwd-encoding') ? $('pwd-encoding').value : '';
-  const saveToVault = $('pwd-save-wrap') && !$('pwd-save-wrap').hidden && $('pwd-save').checked;
+  const saveToVault = !!($('pwd-save-wrap') && !$('pwd-save-wrap').hidden && $('pwd-save').checked);
   const fn = pending;
   closeModal('pwd-modal'); pending = null;
-  if (fn) fn(pwd, encoding, saveToVault);
+  if (fn) fn(pwd, encoding);
   
   if (saveToVault && pwd) {
     
@@ -132,7 +132,6 @@ $('pwd-ok').onclick = () => {
       else if (r && r.ok) toast('已存入密码库');
     });
   }
-  if (saveToVault && pwd) invalidateVault();
   // drain 内会查 pending，避免抢占同步新开的输入框
   drainPasswordQueue();
 };

@@ -225,7 +225,6 @@ button.icon{padding:7px 10px;line-height:1}
   display:flex;gap:10px;align-items:center;flex-wrap:wrap;
   margin-top:12px;padding-top:12px;border-top:1px solid var(--line);
 }
-.open-actions .grow{flex:1 1 100%;min-width:0}
 .muted,.hint{color:var(--muted);font-size:12px}
 
 .action-bar{margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}
@@ -243,10 +242,8 @@ button.icon{padding:7px 10px;line-height:1}
   display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));
   gap:12px;margin-top:14px;
 }
-.grid:first-of-type{margin-top:0}
 /* 带浏览按钮的输入行独占整行，防按钮换行。 */
 .grid .grow{grid-column:1/-1}
-.grid label.check.inline{align-self:center;padding-top:14px}
 
 /* 源文件标签 */
 .chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:9px}
@@ -268,11 +265,11 @@ button.icon{padding:7px 10px;line-height:1}
 }
 .chip-x:hover{color:var(--danger)}
 .chip.cant-volume{opacity:.55;border-style:dashed}
-.grid label.is-muted,.pw-picker.is-muted,.field.is-muted{opacity:.55}
+.grid label.is-muted,.settings-list label.is-muted,.modal-box label.is-muted,.field.is-muted{opacity:.55}
 /* is-muted 需真置灰：pw-picker 类在子元素上。 */
 .pw-picker button.is-muted{opacity:.55;cursor:not-allowed}
 .field.is-muted select{cursor:not-allowed}
-.grid label.is-muted select,.pw-picker.is-muted button{cursor:not-allowed}
+.grid label.is-muted select,.settings-list label.is-muted,.modal-box label.is-muted,.pw-picker button.is-muted{cursor:not-allowed}
 
 /* 仅选中“自定义…”时显示。 */
 #volume-custom[hidden]{display:none}
@@ -306,8 +303,6 @@ button.icon{padding:7px 10px;line-height:1}
   user-select:none;text-align:center;
 }
 .tree-row .file-name{cursor:pointer}
-.file-name.folder::before{content:"▸ ";color:var(--accent)}
-.tree-row .file-name.folder::before{content:""}
 .file-name.bad{color:var(--warn)}
 .file-size{flex:none;font-variant-numeric:tabular-nums}
 .empty{text-align:center;padding:22px;color:var(--muted)}
@@ -539,7 +534,6 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
   .path-row button,.src-row button{flex:1 1 auto}
   .open-actions{gap:8px}
   /* 只约束直接子级提示，避免影响嵌套的密码提示。 */
-  .open-actions > .hint{flex:1 1 100%}
   /* 备注只作短标识，不必占满整行。 */
   .vault-add{display:grid;grid-template-columns:minmax(0,1fr) auto}
   #vault-pass{grid-column:1/-1;min-width:0}

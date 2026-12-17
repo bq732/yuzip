@@ -6,6 +6,8 @@ sys.path.insert(0, os.path.join(HERE, os.pardir, "src"))
 os.environ["YUZIP_DEV_NO_ACL"] = "1"
 # 运行数据须在 import server 前隔离，否则写入真实库/日志。
 _var = tempfile.mkdtemp(prefix="yuzip-test-var-")
+import atexit as _atexit, shutil as _shutil
+_atexit.register(_shutil.rmtree, _var, True)
 os.environ["TRIM_PKGVAR"] = _var
 os.environ["YUZIP_TEMP_JOURNAL"] = os.path.join(_var, "tempfiles.journal")
 os.environ["YUZIP_VAULT"] = os.path.join(_var, "passwords.json")

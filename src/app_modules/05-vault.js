@@ -1,19 +1,23 @@
 // —— 职责：密码库读取、渲染与增删改 ——
-function invalidateVault() { vaultLoaded = false; vaultPromise = null; }
+let vaultSeq = 0;
+function invalidateVault() { vaultSeq++; vaultLoaded = false; vaultPromise = null; }
 
 function reloadVault() { invalidateVault(); return loadVault(); }
 function loadVault() {
   if (vaultLoaded) return Promise.resolve();
-  if (vaultPromise) return vaultPromise;   
+  if (vaultPromise) return vaultPromise;
+  const seq = ++vaultSeq;
   vaultPromise = api('/api/vault', 'POST', { action: 'list' }).then((r) => {
+    if (seq !== vaultSeq) return;
     vault = r.items || [];
     renderVault();
     vaultLoaded = true;
   }).catch((e) => {
-    vaultLoaded = false;   
+    if (seq !== vaultSeq) return;
+    vaultLoaded = false;
     toast('密码库读取失败: ' + e.message);
   }).finally(() => {
-    vaultPromise = null;
+    if (seq === vaultSeq) vaultPromise = null;
   });
   return vaultPromise;
 }
@@ -100,7 +104,7 @@ $('vault-edit-save').onclick = async () => {
     toast('已修改');
   } catch (e) { toast('修改失败: ' + e.message); }
 };
-$('vault-edit-pass').onkeydown = (e) => { if (e.key === 'Enter') $('vault-edit-save').click(); };
+$('vault-edit-pass').onkeydown = (e) => { if (e.key === 'Enter' && !e.isComposing) $('vault-edit-save').click(); };
 
 $('btn-vault-add').onclick = async () => {
   const pw = $('vault-pass').value;

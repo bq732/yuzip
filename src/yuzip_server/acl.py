@@ -2,6 +2,7 @@
 # ACL 读模式短 TTL 缓存：browse 大目录每条目一次 unix-socket 往返，串行千级要数秒；写/删每次实时查询以收紧安全面。
 ACL_CACHE_TTL = float(os.environ.get("YUZIP_ACL_CACHE_TTL", "10"))
 ACL_POOL_SIZE = int(os.environ.get("YUZIP_ACL_POOL_SIZE", "16"))
+ACL_CACHE_MAX = 1024
 _ACL_CACHE = {}
 _ACL_CACHE_LOCK = threading.Lock()
 
@@ -28,8 +29,13 @@ def _acl_cached(cache_key):
 def _acl_cache_store(cache_key, value):
     if ACL_CACHE_TTL <= 0:
         return
+    now = time.monotonic()
     with _ACL_CACHE_LOCK:
-        _ACL_CACHE[cache_key] = (time.monotonic() + ACL_CACHE_TTL, value)
+        for key in [k for k, (expires, _) in _ACL_CACHE.items() if expires <= now]:
+            _ACL_CACHE.pop(key, None)
+        while len(_ACL_CACHE) >= ACL_CACHE_MAX:
+            _ACL_CACHE.pop(next(iter(_ACL_CACHE)), None)
+        _ACL_CACHE[cache_key] = (now + ACL_CACHE_TTL, value)
 
 def check_acl(path, uid, mode="read"):
     """为网关用户调用 trim.file.checkUserACL：True 允许、False 拒绝；默认失败关闭，只有开发开关且无 token 时返回 None。"""
@@ -66,16 +72,16 @@ def check_acl(path, uid, mode="read"):
     ).encode("utf-8") + body
     try:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(5)
-        s.connect(API_SOCKET)
-        s.sendall(req)
-        chunks = []
-        while True:
-            chunk = s.recv(65536)
-            if not chunk:
-                break
-            chunks.append(chunk)
-        s.close()
+        with contextlib.closing(s):
+            s.settimeout(5)
+            s.connect(API_SOCKET)
+            s.sendall(req)
+            chunks = []
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
         raw = b"".join(chunks)
         payload = raw.split(b"\r\n\r\n", 1)[-1]
         result = json.loads(payload.decode("utf-8", "replace"))

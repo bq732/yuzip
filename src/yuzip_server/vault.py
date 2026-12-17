@@ -12,7 +12,7 @@ def mask_secrets(argv):
             out.append(arg)
     return " ".join(out)
 
-# 密码库：按网关用户分别存储，权限 0600，绝不以明文回传浏览器。
+# 密码库：按网关用户分别存储，权限 0600。
 
 VAULT_FILE = os.environ.get("YUZIP_VAULT", os.path.join(
     os.environ.get("TRIM_PKGVAR") or APPDEST,
@@ -112,7 +112,6 @@ def _vault_dec(value):
     if not value.startswith("enc:"):
         return value
     try:
-        import base64
         raw = base64.b64decode(value[4:])
         if len(raw) <= 16:
             return ""
@@ -124,7 +123,6 @@ def _vault_dec(value):
         return ""
 
 def _vault_enc(text):
-    import base64
     if not isinstance(text, str) or not text:
         return text
     key = _vault_key_bytes()
@@ -247,4 +245,3 @@ def vault_forget(uid, entry_id):
         data[key] = items
         _vault_save(data)
     return True
-

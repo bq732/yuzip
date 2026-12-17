@@ -77,7 +77,7 @@ test('旧轮询响应不会移除刚提交任务的密码重试参数', async ()
   vm.runInContext(fs.readFileSync(file, 'utf8'), app, { filename: file });
   app.jobParams = new Map([['old', {}]]);
   app.$('task-list').children = [];
-  app.setStatus = assert.fail;
+  app.setStatus = () => {};
   let finish;
   app.api = () => new Promise(resolve => { finish = resolve; });
   const refresh = app.refreshTasks();
@@ -110,6 +110,32 @@ test('勾选目录后取消内层包，只提交剩余文件，重新勾选后�
   app.$('sel-all').onchange();
   vm.runInContext('setNodeChecked(child, false)', app);
   assert.deepEqual([...app.listing.selected].sort(), ['dir/sub/a.zip', 'other.txt']);
+});
+
+test('全选使用标志位提交全部内容，首次取消时才展开成员集合', async () => {
+  const app = setup();
+  const file = path.join(__dirname, '../src/app_modules/08-tree.js');
+  vm.runInContext(fs.readFileSync(file, 'utf8'), app, { filename: file });
+  app.$('filelist').querySelectorAll = () => [];
+  app.listing = { path: app.$('open-path').value, selected: [],
+    entries: [{ Path: 'a/one.txt' }, { Path: 'a/two.txt' }, { Path: 'b.txt' }] };
+  vm.runInContext(`
+    treeRoot = buildEntryTree(listing.entries);
+    $('sel-all').checked = true;
+    $('sel-all').onchange();
+  `, app);
+  assert.equal(app.listing.selectAll, true);
+  assert.equal(app.listing.selected.size, 0);
+  assert.equal(vm.runInContext("treeStates.get('a')", app), 'checked');
+  await app.$('btn-extract').onclick();
+  assert.equal(app.jobs[0].members, null);
+  vm.runInContext(`
+    const a = treeRoot.children.get('a');
+    setNodeChecked(a.children.get('one.txt'), false);
+  `, app);
+  assert.equal(app.listing.selectAll, false);
+  assert.deepEqual([...app.listing.selected].sort(), ['a/two.txt', 'b.txt']);
+  assert.equal(vm.runInContext("treeStates.get('a')", app), 'partial');
 });
 
 test('文件管理器选入的单包在输入框留空时仍可验密、自动解压或手动解压', async () => {

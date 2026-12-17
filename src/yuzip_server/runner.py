@@ -57,52 +57,8 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
     cmd = [SEVENZ, args[0], "-y"] + args[1:]
     log("run: %s" % mask_secrets(cmd))
     timeout = timeout if timeout is not None else RUN7Z_TIMEOUT
-    # capture_log=False 时整块读取（逐行解析在 2 万条目时占 57% 耗时）；仍用 Popen 而非 subprocess.run：
-    # 要注册 job["proc"] 供 /api/cancel 终止，并在等待期间轮询 cancelled，避免预扫阶段点停止无响应。
-    if job is None or not capture_log:
-        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True,
-                                errors="surrogateescape")
-        _job_update(job, proc=proc)
-        chunks = []
-        # last[0] 记录最近一次有输出/进度的时刻，用于停滞超时续期。
-        last = [time.monotonic()]
-
-        def _reader():
-            try:
-                while True:
-                    chunk = proc.stdout.read(LOG_CHUNK)
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
-                    last[0] = time.monotonic()
-            except Exception as exc:
-                log("reader thread failed: %s" % exc)  # 静默吞异常会掩盖中途读失败
-
-        reader = threading.Thread(target=_reader, daemon=True)
-        reader.start()
-        try:
-            while reader.is_alive():
-                remaining = last[0] + timeout - time.monotonic()
-                if remaining <= 0:
-                    raise subprocess.TimeoutExpired(cmd, timeout)
-                if job is not None and job.get("cancelled"):
-                    proc.kill()
-                    proc.wait()
-                    raise RuntimeError("任务已取消")
-                reader.join(timeout=min(POLL_TICK, remaining))
-            proc.wait(timeout=max(0.001, last[0] + timeout - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-            # 异常字符串带完整 argv（含 -p明文密码），不能冒泡到 job["error"]。
-            raise RuntimeError("7-Zip 处理停滞超时（超过 %d 秒没有任何输出）" % timeout) from None
-        finally:
-            _job_update(job, proc=None)
-        if job is not None and job.get("cancelled"):
-            raise RuntimeError("任务已取消")
-        return proc.returncode, "".join(chunks)
-    # -bsp1 进度用退格覆盖刷新、无换行，故按二进制块读取：正则从块中取百分比（块间保留尾部防截断），日志按 \n 还原并截掉退格段，避免进度污染日志。
+    # 统一用二进制块读取：capture_log=False 时不解析进度、整块累积（逐行解析在 2 万条目时占 57% 耗时）；
+    # capture_log=True 时用累加器解析 -bsp1 进度（退格刷新取末段、正则取百分比、块间尾部防截断）并还原日志行。
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, bufsize=0)
     _job_update(job, proc=proc)
@@ -115,14 +71,18 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
                 if not chunk:
                     break
                 queue.put(chunk)
+        except Exception as exc:
+            log("reader thread failed: %s" % exc)  # 静默吞异常会掩盖中途读失败
         finally:
             queue.put(None)
 
     threading.Thread(target=_reader, daemon=True).start()
     lines = []
+    chunks = []
+    live_log = bool(capture_log) and job is not None
+    acc = _ProgressLogAccumulator(job, progress_base, progress_span) if live_log else None
     # 停滞超时：每收到一块输出就续期，正常长任务不会被墙钟误杀。
     last = [time.monotonic()]
-    acc = _ProgressLogAccumulator(job, progress_base, progress_span)
 
     def _flush_line(line):
         lines.append(line)
@@ -135,7 +95,7 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(cmd, timeout)
             # 取消自检：/api/cancel 读进程表与这里写 job["proc"] 之间有窄竞态，轮询兜底保证 cancelled 置位后至多 0.5 秒内杀掉子进程。
-            if job.get("cancelled"):
+            if job is not None and job.get("cancelled"):
                 proc.kill()
                 proc.wait()
                 raise RuntimeError("任务已取消")
@@ -146,11 +106,15 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
             if chunk is None:
                 break
             last[0] = time.monotonic()
-            # 进度解析 + 退格日志行 + 尾巴防截断 + logbuf 封顶统一在累加器里。
-            for line in acc.feed(chunk):
+            if acc is not None:
+                # 进度解析 + 退格日志行 + 尾巴防截断 + logbuf 封顶统一在累加器里。
+                for line in acc.feed(chunk):
+                    _flush_line(line)
+            else:
+                chunks.append(chunk)
+        if acc is not None:
+            for line in acc.flush():
                 _flush_line(line)
-        for line in acc.flush():
-            _flush_line(line)
         proc.wait(timeout=max(0.001, last[0] + timeout - time.monotonic()))
     except subprocess.TimeoutExpired:
         proc.kill()
@@ -158,9 +122,13 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
         raise RuntimeError("7-Zip 处理停滞超时（超过 %d 秒没有任何输出）" % timeout)
     finally:
         _job_update(job, proc=None, procs=[])
-    if job.get("cancelled"):
+    if job is not None and job.get("cancelled"):
         raise RuntimeError("任务已取消")
-    return proc.returncode, "\n".join(lines)
+    if acc is not None:
+        return proc.returncode, "\n".join(lines)
+    # text=True 模式默认转换换行符，这里保持同样输出口径。
+    text = b"".join(chunks).decode("utf-8", "surrogateescape")
+    return proc.returncode, text.replace("\r\n", "\n").replace("\r", "\n")
 
 def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
                    collect=False, deadline=None, parse_percent=False,
@@ -270,4 +238,3 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
     finally:
         _job_update(job, proc=None, procs=[])
     return "\n".join(lines)
-

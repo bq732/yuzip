@@ -18,19 +18,13 @@ async function pickInto(target, directory, multiple) {
       // 选中的包进 chip（显示文件名），输入框不堆路径；已选的继续保留
       addExtractPicked(picked);
       target.value = '';
-      if (sessionPassword && sessionPasswordPath
-          && !extractSelection().includes(sessionPasswordPath)) {
-        clearSessionPassword();
-      }
       invalidateListing();
-    } else {
-      target.value = [...new Set(picked)].join(', ');
-    }
-    
-    if (target.id === 'src-path') {
+    } else if (target.id === 'src-path') {
       sources = [...new Set([...sources, ...picked])];
       target.value = '';
       refreshSources();
+    } else {
+      target.value = [...new Set(picked)].join(', ');
     }
   }
   // 手动关闭返回 undefined，不再补弹
@@ -40,6 +34,7 @@ async function pickInto(target, directory, multiple) {
 let browseTarget = null;
 let browsePath = '';
 let browseMulti = false;
+let browseDirOnly = false;
 let browseSelection = new Set();
 function refreshBrowseRows() {
   // 只更新勾选态，避免丢滚动位
@@ -77,9 +72,10 @@ function renderBrowseRoots() {
     list.appendChild(b);
   }
 }
-async function openBrowser(target, startPath, multi) {
+async function openBrowser(target, startPath, multi, isDir) {
   browseTarget = target;
   browseMulti = !!multi;
+  browseDirOnly = !!isDir;
   browseSelection = new Set(
     browseMulti ? target.value.split(',').map(s => s.trim()).filter(Boolean) : []
   );
@@ -121,6 +117,7 @@ async function renderBrowser(path) {
     for (const e of r.entries) {
       const b = document.createElement('button');
       b.className = 'browse-item'; b.type = 'button';
+      if (!e.dir && browseDirOnly) continue;
       b.dataset.browsePath = e.path;
       b.dataset.browseName = e.name;
       if (e.dir) {
@@ -193,7 +190,7 @@ $('btn-browse-current-folder').onclick = () => {
   refreshBrowseRows();
 };
 function closeBrowseModal() {
-  closeModal('browse-modal'); browseTarget = null; browseSelection.clear();
+  closeModal('browse-modal'); browseTarget = null; browseDirOnly = false; browseSelection.clear();
 }
 $('browse-cancel').onclick = closeBrowseModal;
 $('browse-ok').onclick = () => {
@@ -224,11 +221,11 @@ $('browse-ok').onclick = () => {
     }
   } else if (browseTarget) {
     // 选中项优先于路径栏（路径栏仅手输兜底）
-    const chosen = browseSelection.size === 1 ? [...browseSelection][0] : null;
+    const chosen = !browseDirOnly && browseSelection.size === 1 ? [...browseSelection][0] : null;
     browseTarget.value = chosen || typed || browsePath;
   }
   // 单选/多选写回后都刷新展示，勿只对单选生效
-  if (browseTarget === $('open-path')) invalidateListing();
+  if (browseTarget === $('open-path') && !browseMulti) invalidateListing();
   closeBrowseModal();
 };
 
@@ -243,9 +240,9 @@ for (const [btnId, target, isDir, multi] of [
   if (typeof app.pickFile === 'function') {
     btn.onclick = () => pickInto(target, isDir, multi).then(p => {
       
-      if (p === PICK_FAILED) openBrowser(target, '', multi);
+      if (p === PICK_FAILED) openBrowser(target, '', multi, isDir);
     });
   } else {
-    btn.onclick = () => openBrowser(target, '', multi);
+    btn.onclick = () => openBrowser(target, '', multi, isDir);
   }
 }

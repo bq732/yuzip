@@ -1,9 +1,11 @@
 """app/server.py 功能回归（无需 fnOS）：YUZIP_7Z=/path/to/7zz YUZIP_TMP=/tmp/YuZip-test python3 tools/tests-regress.py；zstd 优先 libzstd。"""
-import os, re, sys, json, shutil, subprocess, collections
+import os, re, sys, json, shutil, subprocess, collections, tempfile, atexit
 from contextlib import contextmanager
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.environ.get("YUZIP_TMP", "/tmp/e2e2")
+ROOT = os.environ.get("YUZIP_TMP") or tempfile.mkdtemp(prefix="yuzip-regress-", dir="/tmp")
+if not os.environ.get("YUZIP_TMP"):
+    atexit.register(shutil.rmtree, ROOT, True)
 # 运行数据须在 import server 前隔离：vault/core 导入时即按 TRIM_PKGVAR 求值，晚设会写进真实环境。
 _VAR_DIR = os.path.join(ROOT, "_acl_var")
 os.environ["TRIM_PKGVAR"] = _VAR_DIR
@@ -480,15 +482,12 @@ check("plain mp4 not detected as zip", _plain_mp4)
 # 密码库
 import tempfile as _tf
 _VTMP = _tf.mkdtemp(prefix="YuZip-vault-")
-import atexit as _atexit
-_atexit.register(shutil.rmtree, _VTMP, True)  # 退出即删，别在 TMPDIR 堆一地残留目录
+atexit.register(shutil.rmtree, _VTMP, True)  # 退出即删，别在 TMPDIR 堆一地残留目录
 server.VAULT_FILE = os.path.join(_VTMP, "passwords.json")
 server.VAULT_KEY_FILE = server.VAULT_FILE + ".key"
 server._VAULT_KEY = None
 server.vault_remember(1000, "s3cret", "公司资料包")
 # 头信息加密的 7z：没有密码就无法列出内容。
-server.do_archive(job(), {"sources": [ROOT + "/src"], "output": ROOT + "/enc.7z",
-                          "fmt": "7z", "password": "hdrpass"})
 subprocess.run([server.SEVENZ, "a", "-t7z", "-p" + "hdrpass", "-mhe=on",
                         ROOT + "/enc.7z", ROOT + "/src"],
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -1026,6 +1025,35 @@ def build_aes_zip(path, name, plain, pw, pw_enc='utf-8', corrupt_mac=False,
     return write_file(path, lfh + cd + eocd, 'wb')
 
 
+def _build_aes_zip_multi(path, entries, pw, pw_enc='utf-8'):
+    """手工构造多条目 WinZip AES 包，用于验证多成员并行解压。"""
+    import struct, hashlib, hmac, zlib
+    parts, cds, offset = [], [], 0
+    for name, plain in entries:
+        derived = hashlib.pbkdf2_hmac('sha1', pw.encode(pw_enc), AES_SALT, 1000, 66)
+        key, mac, ver = derived[:32], derived[32:64], derived[64:66]
+        co = zlib.compressobj(9, zlib.DEFLATED, -15)
+        enc_ct = server._AES_CTR(key).decrypt(co.compress(plain) + co.flush())
+        auth = hmac.new(mac, enc_ct, hashlib.sha1).digest()[:10]
+        data = AES_SALT + ver + enc_ct + auth
+        nameb = name.encode('utf-8')
+        aesextra = struct.pack('<HHH2sBH', 0x9901, 7, 1, b'AE', 3, 8)
+        crc = zlib.crc32(plain) & 0xffffffff
+        lfh = struct.pack('<4s5H3L2H', b'PK\x03\x04', 20, 0x9, 99, 0, 0,
+                          crc, len(data), len(plain), len(nameb), len(aesextra)) + nameb + aesextra + data
+        cd = struct.pack('<4s6H3L5H2L', b'PK\x01\x02', 20, 20, 0x9, 99, 0, 0,
+                         crc, len(data), len(plain), len(nameb), len(aesextra),
+                         0, 0, 0, 0, offset) + nameb + aesextra
+        parts.append(lfh)
+        cds.append(cd)
+        offset += len(lfh)
+    body = b''.join(parts)
+    cd = b''.join(cds)
+    eocd = struct.pack('<4s4H2LH', b'PK\x05\x06', 0, 0, len(entries), len(entries),
+                       len(cd), len(body), 0)
+    return write_file(path, body + cd + eocd, 'wb')
+
+
 def _test_aes_gbk_password():
     """GBK 编码密码的 WinZip AES 条目应能按所选编码解密。"""
     pw = '上老王论坛当老王'
@@ -1073,6 +1101,38 @@ def _test_aes_memory_extract():
                                        server.os.fsdecode('测试.url'.encode('utf-8'))) )
     return 'memory'
 check('AES small member decrypts in memory', _test_aes_memory_extract)
+
+def _test_parallel_zip_extract():
+    """多成员 ZIP 并行解压（codepage 与 AES 两条路径）结果与单线程一致。"""
+    for threads in (1, 4):
+        dest = new_dir(ROOT + '/par_gbk_%d' % threads)
+        j = job()
+        r = server.do_extract(j, {'path': ROOT + '/gbk.zip', 'dest': dest, 'threads': threads})
+        files = {}
+        for root, _dirs, names in os.walk(r['dest']):
+            for n in names:
+                p = os.path.join(root, n)
+                files[os.path.relpath(p, r['dest'])] = open(p, 'rb').read()
+        if threads == 1:
+            base_files, base_count = files, r['files']
+        else:
+            assert files == base_files and r['files'] == base_count, '并行解压结果不一致'
+    entries = [('a%d.txt' % i, ('secret %d\n' % i).encode()) for i in range(5)]
+    zp = ROOT + '/par_aes.zip'
+    _build_aes_zip_multi(zp, entries, '测试密码', 'gbk')
+    for threads in (1, 4):
+        dest = new_dir(ROOT + '/par_aes_%d' % threads)
+        r = server.do_extract(job(), {'path': zp, 'dest': dest, 'password': '测试密码',
+                                      'passwordEncoding': 'gbk', 'threads': threads,
+                                      'overwrite': True})
+        assert r['files'] == 5, r
+        assert sorted(os.listdir(r['dest'])) == sorted(e[0] for e in entries), r
+        for name, plain in entries:
+            assert open(os.path.join(r['dest'], name), 'rb').read() == plain, name
+    return '并行解压结果与单线程一致'
+
+
+check('parallel zip extraction', _test_parallel_zip_extract)
 
 def _test_aes_wrong_password():
     """密码或编码不对时应在校验阶段明确报密码错误。"""
@@ -2294,6 +2354,20 @@ def _test_light_limit():
 check('light limit shrink', _test_light_limit)
 
 
+def _test_heavy_limit():
+    """heavy 上限按可用内存预算收缩，最低保留 1 个；取不到内存时只用配置值。"""
+    with reassign(server, get_parallel=lambda: 4, available_mb=lambda: None):
+        assert server.heavy_limit() == 4
+        server.available_mb = lambda: server.HEAVY_TASK_MB * 2 + 1
+        assert server.heavy_limit() == 2
+        server.available_mb = lambda: 1
+        assert server.heavy_limit() == 1
+    return 'heavy 并行上限按内存预算正确收缩'
+
+
+check('heavy limit shrink', _test_heavy_limit)
+
+
 def _test_slot_scheduling():
     """两类槽位独立：7z 堵住 heavy 时，后面的 zip 仍能拿到 light 槽运行。"""
     launched = []
@@ -2713,7 +2787,7 @@ check('cancelled job aborts extract', _test_cancel_aborts_extract)
 
 
 def _test_large_listing_fast():
-    """3 万成员的大包列表必须在一秒级返回（文件树性能）。"""
+    """3 万成员的大包列表需在数秒内返回（防 O(n²) 退化）。"""
     import time as _t, zipfile as _zip
     big = ROOT + '/many.zip'
     if not os.path.exists(big):
@@ -2726,7 +2800,7 @@ def _test_large_listing_fast():
     cost = _t.time() - t0
     assert info['count'] >= 30000, info['count']
     # 阈值需容忍慢 CI/VM，但仍抓 O(n²) 退化（几十秒级）；回显耗时方便看趋势，不把抖动当回归。
-    assert cost < 20, '3 万成员列表耗时 %.1fs，疑似严重退化' % cost
+    assert cost < 10, '3 万成员列表耗时 %.1fs，疑似严重退化' % cost
     return '%d 项，%.2fs' % (info['count'], cost)
 
 
@@ -2757,6 +2831,35 @@ def _test_failed_extract_cleans_partial():
 
 
 check('failed extract cleans partial outputs', _test_failed_extract_cleans_partial)
+
+
+def _test_cleanup_only_archive_members():
+    """失败清理只删归档成员对应的新增路径，保留并发/用户新增的无关文件与目录。"""
+    root = new_dir(ROOT + '/cleanup_allow')
+    dest = root + '/root'
+    os.makedirs(dest, exist_ok=True)
+    write_file(dest + '/KEEP.txt', 'KEEP\n')
+    before = server._snapshot_entries(dest)
+    j = job()
+    j['_partial_cleanup'] = (dest, before[0], before[1], True, (set(), set()))
+    server._set_cleanup_allowed(j, ['root/a.txt', 'root/sub/new.txt'], 'root')
+    write_file(dest + '/a.txt', 'partial')
+    write_file(dest + '/a_1.txt', 'partial')
+    os.makedirs(dest + '/sub', exist_ok=True)
+    write_file(dest + '/sub/new.txt', 'partial')
+    write_file(dest + '/other.txt', 'concurrent')
+    os.makedirs(dest + '/userdir', exist_ok=True)
+    server._run_partial_cleanup(j)
+    files, dirs = server._snapshot_entries(dest)
+    names = sorted(os.fsdecode(os.path.basename(p)) for p in files)
+    assert names == ['KEEP.txt', 'other.txt'], '清理范围不对: %s' % names
+    assert os.path.isdir(dest + '/userdir'), '误删了并发新增目录'
+    assert not os.path.exists(dest + '/sub'), '未清理归档成员对应的空目录'
+    assert open(dest + '/other.txt').read() == 'concurrent'
+    return '只清本次成员路径，无关文件保留'
+
+
+check('cleanup only removes archive members', _test_cleanup_only_archive_members)
 
 
 def _test_tar_guard_reuses_list():

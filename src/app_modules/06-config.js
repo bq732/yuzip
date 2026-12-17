@@ -107,9 +107,10 @@ function showAlertNow(title, message, onClose) {
 $('alert-ok').onclick = () => {
   closeModal('alert-modal');
   const cb = alertOnClose; alertOnClose = null;
-  if (cb) cb();
-  const next = alertQueue.shift();
-  if (next) showAlertNow(next.title, next.message, next.onClose);
+  try { if (cb) cb(); } finally {
+    const next = alertQueue.shift();
+    if (next) showAlertNow(next.title, next.message, next.onClose);
+  }
 };
 
 

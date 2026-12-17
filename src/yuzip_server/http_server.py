@@ -1,6 +1,8 @@
 # —— 职责：HTTP 服务：Handler 路由、UnixServer、启动清理与 main ——
 # 静态资源缓存：开页即读盘并全量重下在 NAS 下拖慢首屏；按 (mtime_ns, size) 缓存内容、配 If-Modified-Since 回 304，文件一变缓存键随之变化。
 _STATIC_CACHE = {}
+# 列表/预检/探测走线程内同步执行，单独限并发，避免占满线程拖垮任务队列。
+_HEAVY_API = threading.BoundedSemaphore(2)
 
 def _static_file(target):
     """返回 (mtime_ns, size, etag, mime, data) 或 None（读取失败）。"""
@@ -28,6 +30,41 @@ def _static_file(target):
     result = (st.st_mtime_ns, st.st_size, etag, mime, data)
     _STATIC_CACHE[target] = result
     return result
+
+def _resubmit_job(job, params, uid, **overrides):
+    """按任务种类重建并提交新任务，返回新任务 id。"""
+    kind = job["kind"].lstrip("/")
+    if kind.startswith("api/"):
+        kind = kind[4:]
+    route_fn = {"extract": do_extract, "archive": do_archive}.get(kind)
+    if route_fn is None:
+        raise ValueError("该任务类型不支持重试")
+    submit_params = dict(params)
+    submit_params["uid"] = uid
+    submit_params.update(overrides)
+    new_id = new_job(job["kind"], job.get("title", ""), uid, submit_params)
+    submit_job(new_id, route_fn, submit_params)
+    return new_id
+
+
+def retry_job_with_password(jid, uid, password, encoding):
+    """为缺密码任务补密码并重提，返回新任务 id；锁内消费待重试标记，重复请求不生效。"""
+    if not isinstance(password, str) or not password:
+        raise ValueError("密码必须是非空字符串")
+    with JOBS_LOCK:
+        job = JOBS.get(jid)
+        if job and job.get("uid") is not None and str(job["uid"]) != str(uid):
+            job = None
+        params = _unseal_job_params(job.get("params")) if job else None
+        if not job or job.get("ok") or not job.get("needPassword") or params is None:
+            job = None
+        else:
+            job.update(needPassword=False, error="密码已提交，任务已重新提交")
+    if job is None:
+        raise ValueError("该任务当前不接受密码重试")
+    return _resubmit_job(job, params, uid, password=password,
+                         passwordEncoding=encoding if isinstance(encoding, str) else "")
+
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -64,9 +101,8 @@ class Handler(BaseHTTPRequestHandler):
                 error(self, 401, "缺少有效的网关用户身份")
                 return
             home = ""
-            for vol in range(1, 10):
-                guess = "/vol%d/%d" % (vol, int(uid))
-                if os.path.isdir(guess):
+            for guess in sorted(glob.glob("/vol*/%d" % int(uid))):
+                if re.fullmatch(r"/vol\d+/%d" % int(uid), guess) and os.path.isdir(guess):
                     home = guess
                     break
             formats = ["7z", "zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "gz", "bz2", "xz"]
@@ -124,7 +160,10 @@ class Handler(BaseHTTPRequestHandler):
             error(self, 403, "forbidden")
             return
         if os.path.isdir(target):
-            target = os.path.join(target, "index.html")
+            target = os.path.realpath(os.path.join(target, "index.html"))
+            if not target.startswith(www_root + os.sep):
+                error(self, 403, "forbidden")
+                return
         if not os.path.isfile(target):
             error(self, 404, "not found")
             return
@@ -240,10 +279,11 @@ class Handler(BaseHTTPRequestHandler):
                 error(self, 400, "paths 必须是非空数组")
                 return
             try:
-                result = precheck_batch(
-                    paths, password=data.get("password") or "",
-                    password_encoding=data.get("passwordEncoding") or "",
-                    codepage=data.get("codepage") or "", uid=uid)
+                with _HEAVY_API:
+                    result = precheck_batch(
+                        paths, password=data.get("password") or "",
+                        password_encoding=data.get("passwordEncoding") or "",
+                        codepage=data.get("codepage") or "", uid=uid)
             except Exception as exc:
                 error(self, 400, str(exc))
                 return
@@ -260,8 +300,8 @@ class Handler(BaseHTTPRequestHandler):
                 params = dict(data)
                 params["path"] = path_item
                 params["uid"] = data["uid"]  # 保持与通用 /api/extract 一致的 int uid
-                # 批量解压强制自动重命名：同名文件夹整套另存为 X_1，说明由 _smart_layout 写进 job["_smart_note"] 并拼进任务状态。
-                params["autoRename"] = True
+                # autoRename 以用户勾选为准；未传时保持旧的批量默认（自动重命名）。
+                params["autoRename"] = bool(data.get("autoRename", True))
                 # 每个子任务用各自压缩包文件名作标题，与单个解压「解压 xxx.zip」一致，队列里一眼看出是哪一包。
                 file_title = "解压 " + os.path.basename(str(path_item))
                 jid = new_job("extract", file_title, uid, params)
@@ -314,7 +354,7 @@ class Handler(BaseHTTPRequestHandler):
                         stopped = True
                     except Exception:
                         pass
-            json_response(self, 200, {"ok": True, "cancelled": stopped})
+            json_response(self, 200, {"ok": True, "cancelled": bool(job), "stopped": stopped})
             return
 
         if path == "/api/resolve-confirm":
@@ -327,34 +367,41 @@ class Handler(BaseHTTPRequestHandler):
                     job = None
                 params = _unseal_job_params(job.get("params")) if job else None
                 is_pending = bool(job and job.get("needConfirm") and not job.get("confirmResolved"))
-            if not job or not is_pending or params is None:
-                error(self, 400, "该任务当前不接受确认处理")
-                return
-            # 兼容两种写法：前端发 "cancelled"、历史接口/测试用 "cancel"，二者都表示取消；其余值才走继续解压分支。
-            if action in ("cancel", "cancelled"):
-                with JOBS_LOCK:
+                if not job or not is_pending or params is None:
+                    job = None
+                elif action in ("cancel", "cancelled"):
+                    # 兼容两种写法：前端发 "cancelled"、历史接口/测试用 "cancel"，二者都表示取消。
                     job.update(confirmResolved="cancelled", cancelled=True,
                                error="任务已取消", done=True, finished=time.time(),
                                needConfirm=False)
+                else:
+                    job.update(confirmResolved="continued", needConfirm=False,
+                               error="用户已确认继续解压，任务已重新提交")
+            if job is None:
+                error(self, 400, "该任务当前不接受确认处理")
+                return
+            if action in ("cancel", "cancelled"):
                 json_response(self, 200, {"ok": True, "action": "cancelled"})
                 return
-            # continue：清掉待确认标记，带 sizeConfirmed 重新入队；job["kind"] 为 extract/archive，去掉 /、api/ 前缀再查路由。
-            _kind = job["kind"].lstrip("/")
-            if _kind.startswith("api/"):
-                _kind = _kind[4:]
-            route_fn = {"extract": do_extract, "archive": do_archive}.get(_kind)
-            if route_fn is None:
-                error(self, 400, "该任务类型不支持继续解压")
+            # continue：待确认标记已在锁内消费，重复请求不会再重提。
+            try:
+                new_id = _resubmit_job(job, params, uid, sizeConfirmed=True)
+            except ValueError as exc:
+                error(self, 400, str(exc))
                 return
-            with JOBS_LOCK:
-                job.update(confirmResolved="continued", needConfirm=False,
-                           error="用户已确认继续解压，任务已重新提交")
-            submit_params = dict(params)
-            submit_params["uid"] = uid
-            submit_params["sizeConfirmed"] = True
-            new_id = new_job(job["kind"], job.get("title", ""), uid, submit_params)
-            submit_job(new_id, route_fn, submit_params)
             json_response(self, 200, {"ok": True, "action": "continued", "id": new_id})
+            return
+
+        if path == "/api/job-retry":
+            # 服务端保留任务参数，刷新后仍可为缺密码任务补密码重提，不依赖前端内存。
+            try:
+                new_id = retry_job_with_password(data.get("id", ""), uid,
+                                                 data.get("password") or "",
+                                                 data.get("passwordEncoding") or "")
+            except ValueError as exc:
+                error(self, 400, str(exc))
+                return
+            json_response(self, 200, {"ok": True, "id": new_id})
             return
 
         if path == "/api/list":
@@ -362,7 +409,8 @@ class Handler(BaseHTTPRequestHandler):
             job = {"id": "-", "kind": "list", "progress": 0, "log": [],
                    "proc": None, "procs": [], "cancelled": False}
             try:
-                result, _auto_src = auto_list_with_password(job, data)
+                with _HEAVY_API:
+                    result, _auto_src = auto_list_with_password(job, data)
             except PasswordRequired as exc:
                 error(self, 401, str(exc), needPassword=True)
                 return
@@ -379,7 +427,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/probe":
             try:
-                result = probe_archive(data.get("path"), uid)
+                with _HEAVY_API:
+                    result = probe_archive(data.get("path"), uid)
             except Exception as exc:
                 error(self, 400, str(exc))
                 return
@@ -469,11 +518,10 @@ _STALE_TEMP_PREFIXES = ("YuZip-split-", "YuZip-tar-", "YuZip-sfx-", ".YuZip-stre
 
 def sweep_stale_tempfiles():
     """删除上次异常退出遗留、且已超过 STALE_TEMP_SECONDS 的临时归档/暂存目录。"""
-    import glob as _glob
     cutoff = time.time() - STALE_TEMP_SECONDS
     tmpdir = tempfile.gettempdir()
     for prefix in _STALE_TEMP_PREFIXES:
-        for path in _glob.glob(os.path.join(tmpdir, prefix + "*")):
+        for path in glob.glob(os.path.join(tmpdir, prefix + "*")):
             try:
                 if os.stat(path).st_mtime >= cutoff:
                     continue

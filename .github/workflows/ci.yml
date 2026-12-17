@@ -31,7 +31,7 @@ jobs:
           echo "YUZIP_7Z=/tmp/7zmac/7zzs" >> "$GITHUB_ENV"
 
       - name: 语法检查（Python）
-        run: python3 -m py_compile src/server.py src/yuzip_server/*.py tools/tests-regress.py tools/tests-features.py tools/test_resolve_confirm.py tools/test_split_bigfile.py tools/test_split_merge.py tools/tests-uninstall.py tools/test_split_integrity.py tools/build_appjs.py tools/trim_python.py
+        run: python3 -m py_compile src/server.py src/yuzip_server/*.py tools/tests-regress.py tools/tests-features.py tools/test_resolve_confirm.py tools/test_split_bigfile.py tools/test_split_merge.py tools/tests-uninstall.py tools/test_split_integrity.py tools/build_appjs.py tools/trim_python.py tools/fix_fpk_modes.py tools/bench-extract.py
 
       - name: 前端语法和自动解压测试（Node）
         run: |
@@ -44,10 +44,7 @@ jobs:
 
       # app.js 须与分片一致，防直接改生成物导致漂移。
       - name: app.js 生成一致性校验
-        run: |
-          cp src/app.js /tmp/app.js.before
-          python3 tools/build_appjs.py
-          cmp -s src/app.js /tmp/app.js.before || { echo "app.js 与分片拼接结果不一致"; exit 1; }
+        run: python3 tools/build_appjs.py --check
 
       # manifest 为权威，i18n 的 changelog/desc 须与之一致。
       - name: 校验 manifest 与 i18n 同步
@@ -91,14 +88,14 @@ jobs:
       - name: 回归测试
         env:
           YUZIP_DEV_NO_ACL: '1'
-          EXPECTED_REGRESS: '217'
+          EXPECTED_REGRESS: '220'
           YUZIP_TMP: /tmp/yuzip-ci
         run: |
           set -euo pipefail
           python3 tools/tests-regress.py | tee /tmp/regress.out
           # pass+skip 须等于 EXPECTED_REGRESS；跳过属环境缺依赖的合法结果，不算失败。
           declared="$EXPECTED_REGRESS"
-          summary=$(grep -oE '^[0-9]+ pass, [0-9]+ fail, [0-9]+ skip' /tmp/regress.out | tail -1)
+          summary=$(grep -oE '^[0-9]+ pass, [0-9]+ fail, [0-9]+ skip' /tmp/regress.out | tail -1 || true)
           pass=$(echo "$summary" | awk '{print $1}')
           fail=$(echo "$summary" | awk '{print $3}')
           skip=$(echo "$summary" | awk '{print $5}')
