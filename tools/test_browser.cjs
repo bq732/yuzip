@@ -83,7 +83,7 @@ const path = require('node:path');
         contentType:'application/javascript',
         body:`export class TrimApp {
           isWeb = !location.search.includes('mobileHost');
-          getPlatformConfig(){ return {theme:window.mode||'dark'} }
+          getPlatformConfig(){ window.themeReads = (window.themeReads || 0)+1; return {theme:window.mode||'dark'} }
           $on(e,f){ if(!this.isWeb) throw Error('mobile'); if(e==='os/theme') window.change=f }
           async pickFile(opts){
             if (!window.pick) throw {msg:'Cancelled'};
@@ -147,6 +147,7 @@ const path = require('node:path');
     assert.equal(await page.locator('.card.folded').count(),2);
     await page.click('.defaults .fold');
     await page.click('.appearance .fold');
+    const themeButton = new Map();
     const appearance = () => page.evaluate(() => {
       const nav = getComputedStyle(document.querySelector('.tabs'), '::before');
       const card = getComputedStyle(document.querySelector('.appearance'));
@@ -158,11 +159,25 @@ const path = require('node:path');
       await page.selectOption('#pref-uiStyle',ui);
       await page.waitForFunction(() => document.querySelector('#appearance-state').textContent === '已保存');
       for (const theme of ['light','dark']) {
+        await page.mouse.move(1,1);
         await page.evaluate(theme => window.change(theme),theme);
         for (const width of [320,390,640,641,768,1366]) {
           await page.setViewportSize({width,height:800});
           await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
           assert.deepEqual(await appearance(),[nav === 'glass',ui === 'glass']);
+          const button = await page.evaluate(() => {
+            const style = getComputedStyle(document.querySelector('#theme-toggle'));
+            return [style.borderRadius,style.color,style.backgroundColor,style.backgroundImage,
+              getComputedStyle(document.querySelector('#theme-toggle svg')).color];
+          });
+          const key = ui + theme + width;
+          if (themeButton.has(key)) assert.deepEqual(button,themeButton.get(key),'导航风格不应改变主题按钮');
+          themeButton.set(key,button);
+          assert.equal(button[0],ui === 'glass' ? '28px' : '8px');
+          if (theme === 'dark' && ui === 'glass') {
+            assert.equal(button[1],'rgb(240, 246, 255)');
+            assert.equal(button[4],'rgb(179, 215, 255)');
+          }
           const geom = await page.evaluate(() => {
             const bar = document.querySelector('.tabs').getBoundingClientRect();
             const toggle = document.querySelector('#theme-toggle').getBoundingClientRect();
@@ -271,9 +286,8 @@ const path = require('node:path');
     });
     await page.goto('http://yuzip.test/index.html?mobileHost=1',{waitUntil:'networkidle'});
     assert.equal(await mode(),'dark');
-    await page.emulateMedia({colorScheme:'dark'});
-    await page.waitForTimeout(60);
     await page.evaluate(() => { window.mode='light'; });
+    await page.emulateMedia({colorScheme:'dark'});
     await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
     await page.emulateMedia({colorScheme:'light'});
     await page.emulateMedia({colorScheme:'dark'});
@@ -288,8 +302,12 @@ const path = require('node:path');
     await page.click('#theme-toggle');
     await page.click('#theme-toggle');
     assert.equal(await mode(),'light');
-    await page.evaluate(() => { window.mode='dark'; });
-    await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark',null,{timeout:6500});
+    const reads = await page.evaluate(() => { window.mode='dark'; return window.themeReads; });
+    await page.waitForTimeout(600);
+    assert.equal(await page.evaluate(() => window.themeReads),reads,'前台空闲时不轮询');
+    assert.equal(await mode(),'light');
+    await page.evaluate(() => document.dispatchEvent(new Event('resume')));
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
     asked.length = 0;
     grants.clear();
     const pick = async (selector, files) => {
