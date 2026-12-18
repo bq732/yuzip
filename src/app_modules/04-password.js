@@ -45,17 +45,26 @@ function bindPasswordVisibility(input, button) {
 trackPasswordIme($('pwd-input'));
 trackPasswordIme($('vault-pass'));
 trackPasswordIme($('vault-edit-pass'));
+trackPasswordIme($('backup-pass'));
 bindPasswordVisibility($('pwd-input'), $('pwd-show'));
 bindPasswordVisibility($('vault-pass'), $('vault-pass-show'));
 bindPasswordVisibility($('vault-edit-pass'), $('vault-edit-pass-show'));
+bindPasswordVisibility($('backup-pass'), $('backup-pass-show'));
 
 // 手输和密码库引用都可以清空。
 let pwdClearAllowed = false;
+function syncPwdSaveLabel() {
+  const wrap = $('pwd-save-label-wrap'), check = $('pwd-save');
+  if (!wrap) return;
+  const show = !!(check && check.checked && $('pwd-save-wrap') && !$('pwd-save-wrap').hidden);
+  wrap.hidden = !show;
+}
 function syncPwdClear() {
   const clearBtn = $('pwd-clear'), input = $('pwd-input');
   const chosen = $('pwd-saved').value;
   if (clearBtn && input) clearBtn.hidden = !pwdClearAllowed || (!input.value && !chosen);
   $('pwd-save-wrap').hidden = !!chosen;
+  syncPwdSaveLabel();
 }
 function withPassword(payload, pwd, encoding) {
   return Object.assign({}, payload, {
@@ -227,6 +236,8 @@ const pwdQueue = createCallbackQueue((item) => {
     saveWrap.hidden = false;
     $('pwd-save').checked = false;
   }
+  if ($('pwd-save-label')) $('pwd-save-label').value = '';
+  syncPwdSaveLabel();
   // 先开弹窗再拉库，避免网络延迟卡住弹框
   openModal('pwd-modal', '#pwd-input');
   const wrap = $('pwd-saved-wrap'), sel = $('pwd-saved');
@@ -272,6 +283,9 @@ function closePrompt() {
   syncPasswordVisibility($('pwd-input'), $('pwd-show'), false);
   $('pwd-input').value = '';
   $('pwd-saved').value = '';
+  $('pwd-save').checked = false;
+  if ($('pwd-save-label')) $('pwd-save-label').value = '';
+  syncPwdSaveLabel();
   closeModal('pwd-modal');
   const canceled = pending; pending = null;
   try {
@@ -282,7 +296,10 @@ function closePrompt() {
 }
 $('pwd-cancel').onclick = closePrompt;
 $('pwd-input').onkeydown = (e) => {
-  if (e.key === 'Enter' && !passwordImeBlocking(e, $('pwd-input'))) $('pwd-ok').click();
+  if (e.key === 'Enter' && !passwordImeBlocking(e, $('pwd-input'))) {
+    e.preventDefault();
+    $('pwd-ok').click();
+  }
 };
 $('pwd-clear').onclick = () => {
   resetPwdSelection();
@@ -309,6 +326,13 @@ $('pwd-saved').onchange = () => {
   selectVaultPassword(id);
 };
 $('pwd-encoding').onchange = onPwdEncodingChange;
+$('pwd-save').onchange = syncPwdSaveLabel;
+$('backup-pass').onkeydown = (e) => {
+  if (e.key === 'Enter' && !passwordImeBlocking(e, $('backup-pass'))) {
+    e.preventDefault();
+    $('backup-ok').click();
+  }
+};
 $('pwd-ok').onclick = async () => {
   if (pwdOkBusy) return;
   const current = pending;
@@ -324,16 +348,22 @@ $('pwd-ok').onclick = async () => {
     if (!pwd && !canEmpty) { toast('请输入密码'); return; }
     const encoding = $('pwd-encoding') ? $('pwd-encoding').value : '';
     const saveToVault = !!($('pwd-save-wrap') && !$('pwd-save-wrap').hidden && $('pwd-save').checked);
+    const vaultLabel = saveToVault
+      ? (($('pwd-save-label') ? $('pwd-save-label').value : '').trim() || vaultTimeLabel())
+      : '';
     const fn = current;
     resetPwdSelection();
     syncPasswordVisibility($('pwd-input'), $('pwd-show'), false);
     $('pwd-input').value = '';
     $('pwd-saved').value = '';
+    $('pwd-save').checked = false;
+    if ($('pwd-save-label')) $('pwd-save-label').value = '';
+    syncPwdSaveLabel();
     closeModal('pwd-modal'); pending = null;
     try {
       if (fn) fn(pwd, encoding);
       if (saveToVault && pwd && !ref) {
-        savePassword(pwd, vaultTimeLabel(), encoding).then((r) => {
+        savePassword(pwd, vaultLabel, encoding).then((r) => {
           if (r && r.existed) toast('该密码已在密码库中');
           else if (r && r.ok) toast('已存入密码库');
         });

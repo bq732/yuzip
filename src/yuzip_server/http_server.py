@@ -617,7 +617,9 @@ def _post_vault(handler, data, uid):
                         raise ValueError("条目编码格式错误")
                     enc = _yz_vault.vault_normalize_encoding(enc_raw, row["password"])
                     if (row["password"], enc) not in seen:
-                        items.append(dict(id=uuid.uuid4().hex[:10], label=row["label"],
+                        label = _yz_vault._vault_unique_label(
+                            _yz_vault._vault_normalize_label(row["label"]), items)
+                        items.append(dict(id=uuid.uuid4().hex[:10], label=label,
                                           password=row["password"], encoding=enc))
                         seen.add((row["password"], enc))
                 if len(items) > _yz_vault.VAULT_MAX:

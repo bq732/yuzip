@@ -1134,6 +1134,90 @@ const path = require('node:path');
     assert(manualSave && manualSave.encoding === 'gbk','手动密码写入密码库应携带弹窗编码');
     console.log('PASS vault encoding, password modal encoding sync and visible Chinese input');
 
+    // 密码库默认时间命名、弹窗备注、自有确认框、统一显示按钮与回车不闪回。
+    const timePattern = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
+    const pwdInputs = ['#pwd-input','#vault-pass','#vault-edit-pass','#backup-pass'];
+    for (const id of pwdInputs) {
+      assert.equal(await page.getAttribute(id,'autocomplete'),'off',id + ' 不应触发浏览器保存/生成密码建议');
+      const btn = id.replace('-input','-show').replace('-pass','-pass-show');
+      assert(await page.locator(btn + ' svg').count(),id + ' 应始终带显示密码图标');
+    }
+    await page.click('#tab-settings');
+    const vaultCard2 = page.locator('#panel-settings .card').filter({has:page.locator('#vault-list')});
+    if (await vaultCard2.evaluate(el => el.classList.contains('folded'))) await vaultCard2.locator('.fold').click();
+    vaultCalls.length = 0;
+    const rowsBefore = await page.locator('#vault-list .vault-row').count();
+    await page.fill('#vault-pass','无备注密码');
+    await page.fill('#vault-label','');
+    await page.click('#btn-vault-add');
+    await page.waitForFunction(n => document.querySelectorAll('#vault-list .vault-row').length === n + 1, rowsBefore);
+    const noLabelSave = vaultCalls.find(c => c.action === 'save' && c.password === '无备注密码');
+    assert(noLabelSave && timePattern.test(noLabelSave.label),'密码库留空备注应按时间命名：' + JSON.stringify(noLabelSave));
+    const newRow = page.locator('#vault-list .vault-row').filter({hasText:noLabelSave.label}).last();
+    await newRow.locator('button[title="删除"]').click();
+    await page.waitForSelector('#size-confirm-modal:visible');
+    assert.equal(await page.textContent('#size-confirm-title'),'删除密码');
+    assert.equal(await page.textContent('#size-confirm-ok'),'删除');
+    await page.click('#size-confirm-cancel');
+    await page.waitForSelector('#size-confirm-modal',{state:'hidden'});
+    assert(!vaultCalls.some(c => c.action === 'delete'),'取消删除不应调用接口');
+    await newRow.locator('button[title="删除"]').click();
+    await page.waitForSelector('#size-confirm-modal:visible');
+    await page.click('#size-confirm-ok');
+    await page.waitForFunction(n => document.querySelectorAll('#vault-list .vault-row').length === n, rowsBefore);
+    assert(vaultCalls.some(c => c.action === 'delete'),'确认删除应调用接口');
+
+    await page.click('#tab-extract');
+    await page.click('#btn-set-password');
+    await page.waitForSelector('#pwd-modal:visible');
+    assert(await page.isHidden('#pwd-save-label-wrap'),'未勾选写入密码库时不显示备注框');
+    await page.check('#pwd-save');
+    assert(await page.isVisible('#pwd-save-label-wrap'),'勾选写入密码库时应提供备注框');
+    await page.fill('#pwd-input','备注密码');
+    await page.fill('#pwd-save-label','弹窗备注');
+    const showBox = await page.locator('#pwd-show').boundingBox();
+    const showStyleBefore = await page.locator('#pwd-show').evaluate(el => getComputedStyle(el).backgroundColor);
+    await page.click('#pwd-show');
+    const showBox2 = await page.locator('#pwd-show').boundingBox();
+    assert.deepEqual(showBox2,showBox,'显示密码按钮切换时不应位移');
+    assert.equal(await page.getAttribute('#pwd-input','type'),'text');
+    assert.equal(await page.getAttribute('#pwd-show','aria-pressed'),'true');
+    assert.notEqual(await page.locator('#pwd-show').evaluate(el => getComputedStyle(el).backgroundColor),showStyleBefore,
+      '明文模式应有明显高亮区分');
+    assert(await page.locator('#pwd-show .eye-off').isVisible(),'明文模式应切换为划线图标');
+    vaultCalls.length = 0;
+    await page.click('#pwd-ok');
+    await page.waitForSelector('#pwd-modal',{state:'hidden'});
+    for (let i = 0; i < 80 && !vaultCalls.some(c => c.action === 'save' && c.password === '备注密码'); i++) {
+      await page.waitForTimeout(25);
+    }
+    const remarkSave = vaultCalls.find(c => c.action === 'save' && c.password === '备注密码');
+    assert(remarkSave && remarkSave.label === '弹窗备注','弹窗备注应随密码写入密码库');
+
+    // 密码框回车：关闭弹窗后不得被同一次回车再次激活触发按钮而闪回。
+    await page.click('#btn-set-password');
+    await page.waitForSelector('#pwd-modal:visible');
+    await page.fill('#pwd-input','回车密码');
+    await page.focus('#pwd-input');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('#pwd-modal',{state:'hidden'});
+    await page.waitForTimeout(180);
+    assert(await page.isHidden('#pwd-modal'),'回车确认后弹窗不应重新弹出');
+    assert.equal(await page.evaluate(() => document.activeElement?.id),'btn-set-password','焦点应回到触发按钮');
+
+    // 备份口令弹窗同样带显示按钮且不走原生表单提交。
+    await page.evaluate(() => Object.defineProperty(window.crypto,'subtle',{value:{},configurable:true}));
+    await page.click('#tab-settings');
+    await page.click('#vault-export');
+    await page.waitForSelector('#backup-modal:visible');
+    assert(await page.locator('#backup-pass-show svg').isVisible());
+    await page.fill('#backup-pass','1234567890');
+    await page.click('#backup-pass-show');
+    assert.equal(await page.getAttribute('#backup-pass','type'),'text');
+    await page.click('#backup-cancel');
+    await page.waitForSelector('#backup-modal',{state:'hidden'});
+    console.log('PASS vault time labels, remark input, own confirm, toggle icons and Enter stability');
+
     assert.deepEqual(errors,[]);
     console.log('PASS four appearance combinations, reload, failed save, fnOS theme, cancel, vault, settings, 9 widths, keep original, 30k tree, paged search, selection, overwrite preview, recovery and mobile theme without event bus');
   } finally {

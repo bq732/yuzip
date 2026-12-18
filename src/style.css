@@ -257,6 +257,9 @@ button.tab:active{transform:scale(.94)}
 /* 表单控件 */
 input,select,button{font:inherit;color:var(--ink);font-family:inherit}
 input[type=password]::-ms-reveal{display:none}
+input[type=password]::-ms-clear{display:none}
+input[type=password]::-webkit-credentials-auto-fill-button{display:none!important;visibility:hidden;pointer-events:none;position:absolute;right:0}
+input[type=password]::-webkit-strong-password-auto-fill-button{display:none!important}
 input[type=text],input[type=password],input[type=number],select{
   border:1px solid var(--line-strong);border-radius:var(--r-sm);
   padding:8px 11px;background:var(--bg-elev);
@@ -302,17 +305,24 @@ label.inline-field select{min-width:88px}
 .ex-pwd,.pw-picker{display:flex;flex-direction:column;align-items:flex-start;gap:2px}
 /* 密码输入右侧清除键：只占输入框内的一小块 */
 .pwd-field{position:relative;display:block}
-.pwd-field input[type=password],.pwd-field input[type=text]{width:100%;padding-right:34px}
-.pwd-field.has-two-actions input{padding-right:62px}
+.pwd-field input[type=password],.pwd-field input[type=text]{width:100%;padding-right:36px}
+.pwd-field.has-two-actions input{padding-right:66px}
 .pwd-clear{
   position:absolute;top:50%;right:6px;transform:translateY(-50%);
-  width:22px;height:22px;padding:0;border:0;border-radius:50%;
+  width:24px;height:24px;padding:0;border:0;border-radius:50%;
+  display:flex;align-items:center;justify-content:center;
   background:transparent;color:var(--muted);font-size:16px;line-height:1;
-  cursor:pointer;
+  cursor:pointer;transition:background .15s var(--ease),color .15s var(--ease);
 }
-.pwd-field.has-two-actions .pwd-show{right:32px}
-.pwd-show.active{color:var(--accent)}
+.pwd-clear svg{display:block;width:16px;height:16px;flex:none;pointer-events:none}
+.pwd-show .eye-off{display:none}
+.pwd-show.active{color:var(--accent);background:var(--accent-weak)}
+.pwd-show.active .eye-on{display:none}
+.pwd-show.active .eye-off{display:inline}
+.pwd-field.has-two-actions .pwd-show{right:34px}
 .pwd-clear:hover{background:var(--line);color:var(--ink)}
+.pwd-show.active:hover{background:color-mix(in srgb,var(--accent) 18%,transparent);color:var(--accent)}
+.pwd-clear:focus-visible,.pwd-show:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 .vault-pass-field{flex:1 1 160px;min-width:0}
 #vault-encoding{flex:0 1 190px;min-width:0}
 .vault-enc{font-size:11px;line-height:1.5;padding:1px 5px;border:1px solid var(--line);border-radius:6px;color:var(--muted)}
@@ -560,7 +570,7 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
 .pwd-saved select{width:100%}
 #pwd-save-wrap{align-self:flex-start}
 /* label 的 display 会压过 hidden，需强制隐藏。 */
-#pwd-save-wrap[hidden]{display:none}
+#pwd-save-wrap[hidden],#pwd-save-label-wrap[hidden]{display:none}
 .modal-actions{
   display:flex;justify-content:flex-end;gap:8px;
   margin-top:6px;padding-top:14px;border-top:1px solid var(--line);

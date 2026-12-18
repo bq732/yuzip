@@ -35,7 +35,7 @@ function createCallbackQueue(deliver) {
 }
 
 
-const MODAL_IDS = ['alert-modal', 'pwd-modal', 'vault-edit-modal', 'browse-modal', 'size-confirm-modal'];
+const MODAL_IDS = ['alert-modal', 'pwd-modal', 'vault-edit-modal', 'backup-modal', 'browse-modal', 'size-confirm-modal'];
 let modalTrigger = null;
 function anyModalOpen() {
   return MODAL_IDS.some(id => !$(id).hidden);
@@ -51,8 +51,11 @@ function openModal(id, focusSelector) {
 function restoreModalFocus() {
   if (anyModalOpen()) return;
   document.body.style.overflow = '';
-  if (modalTrigger && typeof modalTrigger.focus === 'function') modalTrigger.focus();
+  const trigger = modalTrigger;
   modalTrigger = null;
+  if (!trigger || typeof trigger.focus !== 'function') return;
+  // 延迟到当前按键事件结束再归还焦点，避免回车关闭弹窗后同一次回车又激活触发按钮重开弹窗。
+  setTimeout(() => { if (!anyModalOpen()) trigger.focus(); }, 0);
 }
 function closeModal(id) {
   $(id).hidden = true;
@@ -68,6 +71,7 @@ document.addEventListener('keydown', (e) => {
     if (open[open.length - 1] === 'alert-modal') $('alert-ok').click();
     else if (open[open.length - 1] === 'pwd-modal') closePrompt();
     else if (open[open.length - 1] === 'vault-edit-modal') closeVaultEdit();
+    else if (open[open.length - 1] === 'backup-modal') $('backup-cancel').click();
     else if (open[open.length - 1] === 'size-confirm-modal') $('size-confirm-cancel').click();
     else closeBrowseModal();
     return;

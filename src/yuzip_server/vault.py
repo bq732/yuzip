@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -30,6 +31,62 @@ VAULT_KEY_FILE = VAULT_FILE + ".key"
 VAULT_LOCK = threading.RLock()  # 可重入：_vault_key_bytes 会在已持锁的 _vault_load/_vault_save 内被调用
 VAULT_MAX = 200
 _VAULT_KEY = None
+_VAULT_LABEL_BASE = time.time()
+
+
+def vault_time_label(ts=None):
+    """未填写备注时的默认名称，与前端保存密码弹窗的时间命名一致。"""
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() if ts is None else ts))
+
+
+_TIME_LABEL_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+
+
+def _vault_normalize_label(label, ts=None):
+    text = (label or "").strip()
+    return text if text and text != "未命名" else vault_time_label(ts)
+
+
+def _vault_unique_label(label, items, exclude=None):
+    """自动时间名称与现有条目撞名时追加序号；用户自定义备注保持不变。"""
+    if not isinstance(label, str) or not _TIME_LABEL_RE.match(label):
+        return label
+    used = {it.get("label") for it in (items or [])
+            if isinstance(it, dict) and it is not exclude}
+    if label not in used:
+        return label
+    n = 2
+    while "%s (%d)" % (label, n) in used:
+        n += 1
+    return "%s (%d)" % (label, n)
+
+
+def _vault_migrate_labels(data):
+    """旧版本保存的无备注条目（未命名/空）按导入时基准时间顺延命名，避免多条同名。"""
+    changed = False
+    offset = 0
+    for items in data.values():
+        if not isinstance(items, list):
+            continue
+        seen = {(it.get("label") or "").strip() for it in items
+                if isinstance(it, dict) and (it.get("label") or "").strip()
+                and (it.get("label") or "").strip() != "未命名"}
+        for it in items:
+            if not isinstance(it, dict) or "password" not in it:
+                continue
+            raw = (it.get("label") or "").strip()
+            if raw and raw != "未命名":
+                continue
+            name = vault_time_label(_VAULT_LABEL_BASE - offset)
+            while name in seen:
+                offset += 1
+                name = vault_time_label(_VAULT_LABEL_BASE - offset)
+            offset += 1
+            seen.add(name)
+            if it.get("label") != name:
+                it["label"] = name
+                changed = True
+    return changed
 
 
 def vault_normalize_encoding(encoding, password=None):
@@ -180,6 +237,7 @@ def _vault_load():
             if isinstance(it, dict) and "password" in it:
                 it["password"] = _vault_dec(it["password"])
                 it["encoding"] = vault_entry_encoding(it)
+    _vault_migrate_labels(data)
     for owner, items in data.items():
         if not isinstance(items, list):
             continue
@@ -251,7 +309,8 @@ def vault_remember(uid, password, label="", encoding="utf-8"):
             if len(items) >= VAULT_MAX:
                 raise ValueError("密码库已满，请先整理已有条目")
             entry = {"id": uuid.uuid4().hex[:10], "password": password,
-                     "label": (label or "未命名").strip(), "encoding": enc}
+                     "label": _vault_unique_label(_vault_normalize_label(label), items),
+                     "encoding": enc}
             items.append(entry)
         elif entry.get("encoding") != enc:
             entry["encoding"] = enc
@@ -291,7 +350,7 @@ def vault_update(uid, entry_id, password, label, *, merge=True, encoding=None):
         target["password"] = password
         target["encoding"] = new_enc
         if label is not None:
-            target["label"] = (label or "未命名").strip()
+            target["label"] = _vault_unique_label(_vault_normalize_label(label), items, exclude=target)
         data[key] = items
         _vault_save(data)
         return True

@@ -65,11 +65,10 @@ function renderVault() {
     edit.onclick = () => openVaultEdit(v);
     const del = document.createElement('button');
     del.className = 'ghost icon'; del.textContent = '✕'; del.title = '删除';
-    del.onclick = async () => {
-      if (!confirm('删除「' + name.textContent + '」？删除后不可恢复。')) return;
+    del.onclick = () => showConfirm('删除「' + name.textContent + '」？删除后不可恢复。', async () => {
       try { await api('/api/vault', 'POST', { action: 'delete', id: v.id }); await reloadVault(); toast('已删除'); }
       catch (e) { toast('删除失败: ' + e.message); }
-    };
+    }, { title: '删除密码', action: '删除' });
     const main = document.createElement('div');
     main.className = 'vault-main';
     const enc = passwordEncodingValue(v.encoding);
@@ -143,13 +142,16 @@ $('vault-edit-save').onclick = async () => {
   } catch (e) { toast('修改失败: ' + e.message); }
 };
 $('vault-edit-pass').onkeydown = (e) => {
-  if (e.key === 'Enter' && !passwordImeBlocking(e, $('vault-edit-pass'))) $('vault-edit-save').click();
+  if (e.key === 'Enter' && !passwordImeBlocking(e, $('vault-edit-pass'))) {
+    e.preventDefault();
+    $('vault-edit-save').click();
+  }
 };
 
 $('btn-vault-add').onclick = async () => {
   const pw = $('vault-pass').value;
   if (!pw) { toast('请输入密码'); return; }
-  if (await savePassword(pw, $('vault-label').value.trim(),
+  if (await savePassword(pw, $('vault-label').value.trim() || vaultTimeLabel(),
       $('vault-encoding') ? $('vault-encoding').value : '')) {
     toast('已保存到密码库');
     $('vault-pass').value = '';
@@ -188,7 +190,8 @@ async function vaultBackup(file) {
     if (file) {
       const data = await crypto.subtle.decrypt(params, key, decode(backup.data));
       const items = JSON.parse(new TextDecoder().decode(data));
-      if (!confirm('合并导入 ' + items.length + ' 条记录？相同密码与编码保留当前备注。')) return;
+      if (!(await confirmDialog('合并导入 ' + items.length + ' 条记录？相同密码与编码保留当前备注。',
+        { title: '导入密码库', action: '导入' }))) return;
       await api('/api/vault','POST',{action:'import',items});
       await reloadVault();
       toast('导入完成');
@@ -206,14 +209,36 @@ async function vaultBackup(file) {
     }
   } catch(e) { toast('备份操作失败，请核对密码和文件。' + e.message); }
 }
+let backupResolve = null;
+function settleBackup(ok) {
+  if (!backupResolve) return;
+  const input = $('backup-pass');
+  const value = ok ? input.value : '';
+  if (ok && value.length < 10) {
+    toast('备份密码至少 10 个字符');
+    input.focus();
+    return;
+  }
+  closeModal('backup-modal');
+  input.value = '';
+  syncPasswordVisibility(input, $('backup-pass-show'), false);
+  const resolve = backupResolve;
+  backupResolve = null;
+  resolve(value);
+}
+$('backup-ok').onclick = () => settleBackup(true);
+$('backup-cancel').onclick = () => settleBackup(false);
 function backupPassphrase(saving) {
   return new Promise(resolve => {
-    const dialog = document.createElement('dialog');
-    dialog.innerHTML = '<form method="dialog"><label>备份密码<input type="password" required minlength="10" autocomplete="off"></label><p class="hint">至少 10 个字符，请妥善保存。</p><button formnovalidate value="cancel">取消</button> <button class="primary" value="ok">确定</button></form>';
-    if (saving) dialog.querySelector('label').firstChild.textContent = '设置独立的备份密码';
-    document.body.append(dialog);
-    dialog.onclose = () => { resolve(dialog.returnValue === 'ok' ? dialog.querySelector('input').value : ''); dialog.remove(); };
-    dialog.showModal();
+    if (backupResolve) { const prev = backupResolve; backupResolve = null; prev(''); }
+    backupResolve = resolve;
+    $('backup-title').textContent = saving ? '设置备份密码' : '输入备份密码';
+    $('backup-hint').textContent = saving ? '至少 10 个字符，请妥善保存。' : '请输入导出密码库时设置的备份密码。';
+    const input = $('backup-pass');
+    input.value = '';
+    input.placeholder = saving ? '至少 10 个字符' : '备份密码';
+    syncPasswordVisibility(input, $('backup-pass-show'), false);
+    openModal('backup-modal', '#backup-pass');
   });
 }
 $('vault-export').onclick = () => vaultBackup();
