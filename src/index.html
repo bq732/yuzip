@@ -30,7 +30,7 @@
           if (frame) {
             window.startupFrame = frame;
             const scheme = getComputedStyle(frame).colorScheme;
-            if (scheme) root.style.setProperty('--frame-scheme', scheme);
+            if (scheme && scheme !== 'normal') root.style.setProperty('--frame-scheme', scheme);
           }
         }
       } catch { /* 外层不可读也要继续初始化。 */ }
