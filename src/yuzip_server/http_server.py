@@ -304,6 +304,81 @@ class Handler(BaseHTTPRequestHandler):
             json_response(self, 200, {"ok": True, "action": "continued", "id": new_id})
             return
 
+        if path == "/api/retry-password":
+            # 密码错误后按任务 id 重试：参数与大小确认状态都在服务端任务里，页面刷新后也能提交；
+            # 新密码只进入新任务的封存参数，旧任务作废，避免同一条需要密码任务被并发重复提交。
+            jid = data.get("id", "")
+            pwd = data.get("password")
+            pwd_encoding = data.get("passwordEncoding") or ""
+            if not isinstance(jid, str) or not jid:
+                error(self, 400, "缺少任务编号")
+                return
+            if not isinstance(pwd, str) or not pwd:
+                error(self, 400, "请输入密码")
+                return
+            if not isinstance(pwd_encoding, str):
+                error(self, 400, "密码编码必须是字符串")
+                return
+            with JOBS_LOCK:
+                job = JOBS.get(jid)
+                if job and job.get("uid") is not None and str(job["uid"]) != str(uid):
+                    job = None
+                claimable = bool(job and job.get("done") and job.get("needPassword")
+                                 and not job.get("ok") and not job.get("cancelled")
+                                 and not job.get("passwordRetried"))
+                raw_params = dict(job.get("params") or {}) if claimable else None
+                retry_kind = job.get("kind", "") if claimable else ""
+                retry_title = job.get("title", "") if claimable else ""
+                if claimable:
+                    # 幂等占位：并发两个提交只有一个能通过上面的检查。
+                    job["passwordRetried"] = True
+            if not claimable:
+                error(self, 400, "该任务当前不接受重新输入密码")
+                return
+            _kind = str(retry_kind).lstrip("/")
+            if _kind.startswith("api/"):
+                _kind = _kind[4:]
+            route_fn = {"extract": do_extract, "archive": do_archive}.get(_kind)
+            if route_fn is None:
+                with JOBS_LOCK:
+                    job.pop("passwordRetried", None)
+                error(self, 400, "该任务类型不支持重新输入密码")
+                return
+            try:
+                params = _unseal_job_params(raw_params)
+            except Exception:
+                params = None
+            if params is None:
+                with JOBS_LOCK:
+                    job.pop("passwordRetried", None)
+                error(self, 400, "该任务缺少可重试的提交参数")
+                return
+            submit_params = dict(params)
+            # 旧任务已按单包 id 定位，不能再携带批量 paths 导致一次重提整批包。
+            submit_params.pop("paths", None)
+            submit_params["password"] = pwd
+            submit_params["passwordEncoding"] = pwd_encoding
+            submit_params["uid"] = int(uid)
+            new_id = None
+            try:
+                new_id = new_job(retry_kind, retry_title, uid, submit_params)
+                submit_job(new_id, route_fn, submit_params)
+            except Exception as exc:
+                with JOBS_LOCK:
+                    if new_id is not None:
+                        JOBS.pop(new_id, None)
+                    job.pop("passwordRetried", None)
+                error(self, 500, "重新提交密码失败: %s" % exc)
+                return
+            with JOBS_LOCK:
+                if JOBS.get(jid) is job:
+                    JOBS.pop(jid, None)
+            json_response(self, 200, {
+                "ok": True, "id": new_id, "path": submit_params.get("path") or "",
+                "title": retry_title, "kind": retry_kind,
+            })
+            return
+
         if path == "/api/list":
             # 列目录很快，直接返回结果而非任务 ID。
             job = {"id": "-", "kind": "list", "progress": 0, "log": [],

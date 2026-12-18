@@ -71,6 +71,8 @@ def job_view(jid, uid=None):
             "needConfirm": job.get("needConfirm", False),
             # 超限任务是否已被用户处理（继续或取消）：处理后前端不再弹框/标"待确认"，可显示终态，避免僵尸状态。
             "confirmResolved": job.get("confirmResolved", None),
+            # 只回显提交时的路径，供前端重新输入密码时判断会话密码归属，不回显任何密码参数。
+            "path": ((job.get("params") or {}).get("path") or ""),
         }
 
 def list_jobs(uid=None):
@@ -176,5 +178,4 @@ def job_queue_info():
 
 # MP4 头伪装 ZIP 时，从文件头往后有界扫描 PK 魔数的上限（16 MiB）。
 MP4_ZIP_SCAN_LIMIT = ZIP_PREFIX_SCAN
-
 

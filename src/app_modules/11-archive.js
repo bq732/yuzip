@@ -101,8 +101,10 @@ function syncExtractMode() {
   }
   if (exBtn) {
     exBtn.textContent = n >= 2 ? '批量解压' : '开始解压';
-    if (n >= 2) exBtn.disabled = extracting || batchExtracting;
-    else if (!listing) exBtn.disabled = true;
+    // 单包必须等该包内容列出后才可用；换包后旧列表不能让新包误解锁
+    const ready = n === 1 && listing && listing.path === currentExtractPath()
+      && listing.entries && listing.entries.length;
+    exBtn.disabled = extracting || batchExtracting || (n < 2 && !ready);
   }
   if ($('path-hint')) {
     $('path-hint').textContent = $('path-hint').dataset.source === 'file-manager'
@@ -111,10 +113,19 @@ function syncExtractMode() {
   }
 }
 function onExtractPrimary() {
-  const paths = extractSelection();
-  if (!paths.length) { toast('请先选择要解压的压缩包'); return; }
-  if (paths.length >= 2 && !extractTyped().length) {
-    toast('已在批量模式，请在下方点击「批量解压」开始');
+  // 输入框有手输路径：点「打开」= 把这些路径增加到已选列表（chip），不列举内容
+  const typed = extractTyped();
+  if (typed.length) {
+    addExtractPicked(typed);
+    $('open-path').value = '';
+    invalidateListing();
+    return;
+  }
+  // 输入框为空：仅当恰好选中一个包时列举其内容；其余情况按钮本就禁用
+  if (extractPicked.length !== 1) {
+    toast(extractPicked.length > 1
+      ? '已选多个包，请在下方点击「批量解压」开始'
+      : '请先输入路径或选择压缩包');
     return;
   }
   doList();

@@ -1070,19 +1070,22 @@ def _inspect_7z_errors(out):
     text = out or ""
     lowered = text.lower()
     # 只有明确的数据错误文案才算损坏；"sub items errors"/"archives with errors" 是汇总行，密码错与损坏都会出现，据此判定会把真密码错误当损坏。
-    data_error = ("data error" in lowered or "crc failed" in lowered)
+    data_error = ("data error" in lowered or "crc failed" in lowered
+                  or "crc error" in lowered)
     has_pw_hint = ("wrong password" in lowered or "enter password" in lowered)
     # "Data Error in encrypted file. Wrong password?" 是「密码已解开但解密后 CRC 失败」即数据坏；只有无数据错误文案时的密码提示才是真密码错。
     wrong_password = has_pw_hint and not data_error
     no_space = ("no space left" in lowered or "not enough space" in lowered
                 or "there is not enough space" in lowered)
     not_archive = "is not archive" in lowered
-    # "ERROR: ... Wrong password? : 943.mp4" → 取冒号后的成员名。
+    # 7-Zip 26.x 普通 CRC 失败只打印 "ERROR: CRC Failed : big.bin"，旧逻辑只认 data error 会漏掉，
+    # 结果把真数据损坏误判成密码错并整包清理；Data Error 与 CRC Failed 两类都要收集冒号后的成员名。
     failed = []
     for line in text.splitlines():
-        if "data error" in line.lower() and " : " in line:
+        low = line.lower()
+        if ("data error" in low or "crc failed" in low or "crc error" in low) and " : " in line:
             name = line.rsplit(" : ", 1)[-1].strip()
-            if name:
+            if name and name not in failed:
                 failed.append(name)
     count = len(failed)
     if not count:
@@ -1099,6 +1102,27 @@ def _count_new_files(dest, before):
     files_after = _snapshot_entries(dest)[0]
     return sum(1 for path, state in files_after.items()
                if files_before.get(path) != state)
+
+def _discard_corrupt_outputs(dest, failed_names, before_files):
+    """删掉本次写坏的成员文件，返回已删名字；解压前既有且未被改动的目标不碰。"""
+    removed = []
+    for name in failed_names:
+        try:
+            target = safe_join(dest, name)
+            info = os.stat(target)
+        except (OSError, ValueError):
+            continue
+        if os.path.isdir(target):
+            continue
+        # 快照键为字节路径；覆盖模式下被写坏的既有文件本次确实变了，也应删掉残留坏数据。
+        if before_files.get(os.fsencode(target)) == (info.st_size, info.st_mtime_ns):
+            continue
+        try:
+            os.unlink(target)
+        except OSError:
+            continue
+        removed.append(name)
+    return removed
 
 
 def _already_present(dest, members, codec=""):
@@ -1638,9 +1662,18 @@ def _do_extract_impl(job, params):
                     progress_base=20 if merged_for_progress else 0,
                     progress_span=80 if merged_for_progress else 100)
     err = _inspect_7z_errors(out)
+    # CRC/Data Error 点名的成员可能已被 7-Zip 写出坏数据；先删掉再按剩余好文件判定部分成功，
+    # 否则单个坏文件也会被当成「写出了好文件」，把坏文件静默留在结果里。
+    if rc and err["data_error"] and err["failed"]:
+        _discard_corrupt_outputs(dest, err["failed"], before_state[0])
     # 加密数据损坏时 7-Zip 会同时打印 Data Error 与 Wrong password?，
     # 但真密码错（头不加密）话术完全相同只是零文件解出；故按「本次是否写出好文件」区分：>0 为部分损坏保留好文件，==0 仍弹密码框。
-    written_now = _count_new_files(dest, before_state) if (rc and err["data_error"]) else 0
+    if rc and err["data_error"]:
+        # 单顶层文件夹时写入目录是容器，但本次成果只算最终文件夹内，容器里既有旁文件不能算成解出的好文件。
+        written_now = (_count_new_files(dest, before_state) if layout["staging"]
+                       else _count_new_files(final_dest, target_before))
+    else:
+        written_now = 0
     # 必须同时满足「7-Zip 明确点名损坏成员」+「本次确实写出好文件」才算部分损坏；只有 CRC Failed 而无命名行不算，避免把空/坏文件误当好文件静默放过。
     partial_corrupt = bool(rc and err["data_error"] and err["failed"]
                            and written_now > 0 and not err["no_space"])

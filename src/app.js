@@ -1291,11 +1291,11 @@ function taskRow(j, expanded) {
     copyText(text).then(() => toast('输出已复制')).catch(() => toast('复制失败，请长按输出内容手动复制'));
   };
   actions.appendChild(copy);
-  if (j.done && j.needPassword && !j.ok && jobParams.has(j.id)) {
+  if (j.done && j.needPassword && !j.ok) {
     const retry = document.createElement('button');
     retry.className = 'ghost task-retry'; retry.type = 'button';
     retry.textContent = '重新输入密码';
-    retry.onclick = () => retryPasswordJob(j.id);
+    retry.onclick = () => retryPasswordJob(j.id, j.kind);
     actions.appendChild(retry);
   }
   if (j.done && j.needConfirm && !j.ok) {
@@ -1346,7 +1346,7 @@ function updateTaskRow(row, j) {
   if (detail) { const t = describe(j); if (detail.textContent !== t) detail.textContent = t; }
   const actions = row.querySelector('.task-actions');
   if (actions) {
-    const wantRetry = !!(j.done && j.needPassword && !j.ok && jobParams.has(j.id));
+    const wantRetry = !!(j.done && j.needPassword && !j.ok);
     const hasRetry = !!actions.querySelector('.task-retry');
     const wantConfirm = !!(j.done && j.needConfirm && !j.ok);
     const hasConfirm = !!actions.querySelector('.task-confirm');
@@ -1422,35 +1422,22 @@ async function refreshTasks() {
 
     for (const j of jobs) {
       if (j.done && !seenJobs.has(j.id)) {
-        // jobParams 仅内存，本会话其中的任务非历史，避免首刷前完成被误吞提示
-        
-        if (firstTaskSync && !jobParams.has(j.id)) { rememberJob(j.id); continue; }
-        if (j.needPassword && !j.ok && jobParams.has(j.id)) {
-          const params = jobParams.get(j.id);
-          const payload = params.payload;
+        if (j.needPassword && !j.ok) {
+          const taskPath = j.path || '';
           // 进入即登记，避免弹框打开时每秒轮询重复排队
           rememberJob(j.id);
           // 仅当缓存密码属于本任务包才清，否则会清空用户另一个包的密码
-          
-          const bindTarget = retryTarget(params);
-          const bindPath = (bindTarget.payload && bindTarget.payload.path) || '';
-          if (!sessionPasswordPath || sessionPasswordPath === bindPath) clearSessionPassword();
+          if (!sessionPasswordPath || sessionPasswordPath === taskPath) clearSessionPassword();
           askPassword(j.error, (pwd, encoding) => {
-            // 重试只重提失败的那一个包，不重提整批 paths
-            const { endpoint, payload: retryPayload, title } = bindTarget;
-            const taskPath = (retryPayload && retryPayload.path) || currentExtractPath();
-            
-            if (!sessionPasswordPath || sessionPasswordPath === taskPath) setSessionPassword(pwd, encoding, taskPath);
-            if (endpoint && retryPayload) {
-              startJob(endpoint, withPassword(retryPayload, pwd, encoding), title);
-            }
-          }, passwordModeForEndpoint(params.endpoint));
+            submitRetryPassword(j.id, pwd, encoding);
+          }, passwordModeForEndpoint(j.kind));
         } else if (j.needConfirm && !j.ok) {
           rememberJob(j.id);
           showConfirm(j.error,
             () => resolveSizeConfirm(j.id, 'continued'),
             () => resolveSizeConfirm(j.id, 'cancelled'));
-        } else if (j.needPassword && !j.ok) {
+        } else if (firstTaskSync && !jobParams.has(j.id)) {
+          // 仅跳过首刷时的普通历史任务提示，待密码/待确认任务仍要处理
           rememberJob(j.id);
         } else {
           rememberJob(j.id);
@@ -1468,36 +1455,29 @@ async function refreshTasks() {
   }
 }
 
-// 重试须拆成单包，否则一次密码错误会重提整批（未出错包也重跑）
-
-function retryTarget(params) {
-  const payload = params.payload || {};
-  if (params.endpoint === '/api/batch-extract' && Array.isArray(payload.paths)) {
-    // 优先用 retryPath：同名文件(不同目录)按 basename 反查会选错包
-    
-    let path = params.retryPath;
-    if (!path) {
-      const wanted = String(params.title || '').replace(/^解压\s*/, '').trim();
-      path = payload.paths.find(p => String(p).split('/').pop() === wanted);
+// 密码重试由服务端按任务 id 取封存参数并新建单任务，不再依赖本会话 jobParams 或整批重提
+async function submitRetryPassword(id, pwd, encoding) {
+  try {
+    const r = await api('/api/retry-password', 'POST', {
+      id, password: pwd, passwordEncoding: encoding || ''
+    });
+    if (r && r.path && (!sessionPasswordPath || sessionPasswordPath === r.path)) {
+      setSessionPassword(pwd, encoding || '', r.path);
     }
-    if (!path) path = payload.paths[0];
-    const single = Object.assign({}, payload, { path, paths: undefined, autoRename: true });
-    delete single.paths;
-    return { endpoint: '/api/extract', payload: single, title: '解压 ' + String(path).split('/').pop() };
+    // 新任务不登记 seenJobs：若密码仍错，下一次轮询仍会弹出输入框
+    startMonitor();
+    return r;
+  } catch (e) {
+    toast('重新提交密码失败: ' + e.message);
+    refreshTasks();
+    return null;
   }
-  return { endpoint: params.endpoint, payload, title: params.title };
 }
 
-function retryPasswordJob(id) {
-  const params = jobParams.get(id);
-  if (!params) { toast('无法重试：该任务的参数已不在当前会话中'); return; }
+function retryPasswordJob(id, kind) {
   askPassword('重新输入该任务的密码', (pwd, encoding) => {
-    const { endpoint, payload: retryPayload, title } = retryTarget(params);
-    const taskPath = (retryPayload && retryPayload.path) || currentExtractPath();
-    // 不覆盖用户为另一个包设置的会话密码
-    if (!sessionPasswordPath || sessionPasswordPath === taskPath) setSessionPassword(pwd, encoding, taskPath);
-    startJob(endpoint, withPassword(retryPayload, pwd, encoding), title);
-  }, passwordModeForEndpoint(params.endpoint), null);
+    submitRetryPassword(id, pwd, encoding);
+  }, passwordModeForEndpoint(kind), null);
 }
 
 // 服务端按 id 存参数，前端重开后仍可处理，不依赖 jobParams
@@ -1506,7 +1486,8 @@ async function resolveSizeConfirm(id, action) {
   rememberJob(id);   // 立即登记，避免请求返回前轮询重复弹窗
   try {
     const r = await api('/api/resolve-confirm', 'POST', { id, action });
-    if (action === 'continued' && r.id) { rememberJob(r.id); startMonitor(); }
+    // 继续后新任务不登记 seenJobs，否则它首次需要密码时不会弹框
+    if (action === 'continued' && r.id) { startMonitor(); }
     refreshTasks();
     if (action === 'cancelled') toast('已取消解压');
   } catch (e) {
@@ -1720,8 +1701,10 @@ function syncExtractMode() {
   }
   if (exBtn) {
     exBtn.textContent = n >= 2 ? '批量解压' : '开始解压';
-    if (n >= 2) exBtn.disabled = extracting || batchExtracting;
-    else if (!listing) exBtn.disabled = true;
+    // 单包必须等该包内容列出后才可用；换包后旧列表不能让新包误解锁
+    const ready = n === 1 && listing && listing.path === currentExtractPath()
+      && listing.entries && listing.entries.length;
+    exBtn.disabled = extracting || batchExtracting || (n < 2 && !ready);
   }
   if ($('path-hint')) {
     $('path-hint').textContent = $('path-hint').dataset.source === 'file-manager'
@@ -1730,10 +1713,19 @@ function syncExtractMode() {
   }
 }
 function onExtractPrimary() {
-  const paths = extractSelection();
-  if (!paths.length) { toast('请先选择要解压的压缩包'); return; }
-  if (paths.length >= 2 && !extractTyped().length) {
-    toast('已在批量模式，请在下方点击「批量解压」开始');
+  // 输入框有手输路径：点「打开」= 把这些路径增加到已选列表（chip），不列举内容
+  const typed = extractTyped();
+  if (typed.length) {
+    addExtractPicked(typed);
+    $('open-path').value = '';
+    invalidateListing();
+    return;
+  }
+  // 输入框为空：仅当恰好选中一个包时列举其内容；其余情况按钮本就禁用
+  if (extractPicked.length !== 1) {
+    toast(extractPicked.length > 1
+      ? '已选多个包，请在下方点击「批量解压」开始'
+      : '请先输入路径或选择压缩包');
     return;
   }
   doList();
