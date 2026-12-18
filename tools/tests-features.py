@@ -2395,6 +2395,39 @@ def _auto_vault_gbk_and_vaultid():
 check("vault per-entry encoding API and candidates", _vault_encoding_contract)
 check("auto extract with GBK vault entry and vaultId encoding", _auto_vault_gbk_and_vaultid)
 
+
+def _vault_time_labels():
+    uid = 3303
+    pattern = r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}( \(\d+\))?$"
+    assert server.vault_remember(uid, "无名甲") is True
+    assert server.vault_remember(uid, "无名乙", "") is True
+    items = server.vault_list(uid)
+    labels = [it["label"] for it in items]
+    assert all(re.match(pattern, lb) and lb != "未命名" for lb in labels), labels
+    assert server.vault_update(uid, items[0]["id"], "无名甲", "") is True
+    updated = [it for it in server.vault_list(uid) if it["id"] == items[0]["id"]][0]
+    assert re.match(pattern, updated["label"]) and updated["label"] != "未命名", updated
+    # 旧版本遗留的多条「未命名/空备注」迁移为互不相同的时间命名。
+    data = server._vault_load()
+    data["3304"] = [
+        {"id": "legacy1", "password": "旧密码1", "label": "未命名", "encoding": "utf-8"},
+        {"id": "legacy2", "password": "旧密码2", "label": "", "encoding": "utf-8"},
+    ]
+    server._vault_save(data)
+    migrated = [it["label"] for it in server.vault_list(3304)]
+    assert len(migrated) == 2 and len(set(migrated)) == 2, migrated
+    assert all(re.match(pattern, lb) and lb != "未命名" for lb in migrated), migrated
+    h = _FakeHandler("/api/vault", dict(action="import", items=[
+        {"label": "", "password": "导入无名", "encoding": "utf-8"}]), str(uid))
+    server.Handler.do_POST(h)
+    assert h.code == 200
+    imported = [it for it in server.vault_list(uid) if it["password"] == "导入无名"][0]
+    assert re.match(pattern, imported["label"]) and imported["label"] != "未命名", imported
+    return "empty labels become time labels; legacy unnamed entries migrate uniquely"
+
+
+check("vault time labels and legacy migration", _vault_time_labels)
+
 print("\n%d pass, %d fail" % (len(ok), len(fail)))
 if fail:
     for name, err in fail:

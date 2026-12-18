@@ -330,11 +330,11 @@
         </div>
         <div class="vault-add">
           <span class="pwd-field vault-pass-field">
-            <input id="vault-pass" type="password" placeholder="密码" autocomplete="new-password" inputmode="text" aria-label="密码">
-            <button id="vault-pass-show" class="pwd-clear pwd-show" type="button" title="显示密码" aria-label="显示密码" aria-pressed="false">👁</button>
+            <input id="vault-pass" type="password" placeholder="密码" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" inputmode="text" aria-label="密码" data-form-type="other">
+            <button id="vault-pass-show" class="pwd-clear pwd-show" type="button" title="显示密码" aria-label="显示密码" aria-pressed="false"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path class="eye-on" d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><circle class="eye-on" cx="12" cy="12" r="2.8" fill="none" stroke="currentColor" stroke-width="1.9"/><path class="eye-off" d="M4 4l16 16M9.9 6.1A10.4 10.4 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a15 15 0 0 1-3.2 4M14.1 17.9a10.4 10.4 0 0 1-2.1.6C6 18.5 2.5 12 2.5 12a15 15 0 0 1 3.2-4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
           </span>
           <select id="vault-encoding" aria-label="密码编码" title="保存到密码库时使用的编码；自动尝试密码时按此编码尝试"></select>
-          <input id="vault-label" type="text" placeholder="备注（可选）" title="方便在密码弹窗里认出来" aria-label="备注">
+          <input id="vault-label" type="text" placeholder="备注（可选，留空按时间命名）" title="方便在密码弹窗里认出来；留空时按保存时间命名" aria-label="备注" maxlength="80">
           <button id="btn-vault-add" class="primary" type="button">保存</button>
         </div>
         <div class="tree-tools"><input type="search" placeholder="搜索密码备注" id="vault-search" aria-label="搜索密码备注"><small id="vault-count"></small>
@@ -504,8 +504,8 @@
     <h3 id="pwd-title">密码设置</h3>
     <p class="muted" id="pwd-desc">该压缩包已加密，请输入解压密码。</p>
     <span class="pwd-field has-two-actions">
-      <input id="pwd-input" type="password" placeholder="解压密码" autocomplete="off" inputmode="text" aria-label="密码">
-      <button id="pwd-show" class="pwd-clear pwd-show" type="button" title="显示密码" aria-label="显示密码" aria-pressed="false">👁</button>
+      <input id="pwd-input" type="password" placeholder="解压密码" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" inputmode="text" aria-label="密码" data-form-type="other">
+      <button id="pwd-show" class="pwd-clear pwd-show" type="button" title="显示密码" aria-label="显示密码" aria-pressed="false"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path class="eye-on" d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><circle class="eye-on" cx="12" cy="12" r="2.8" fill="none" stroke="currentColor" stroke-width="1.9"/><path class="eye-off" d="M4 4l16 16M9.9 6.1A10.4 10.4 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a15 15 0 0 1-3.2 4M14.1 17.9a10.4 10.4 0 0 1-2.1.6C6 18.5 2.5 12 2.5 12a15 15 0 0 1 3.2-4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       <button id="pwd-clear" class="pwd-clear" type="button" title="清除已设置的密码" aria-label="清除密码" hidden>×</button>
     </span>
     <!-- 密码库在前：选密码比改编码常用 -->
@@ -519,6 +519,7 @@
     </label>
     <p class="hint" id="pwd-encoding-hint">自研 AES 写入器，密码必须使用创建压缩包时使用的编码。</p>
     <label class="check inline" id="pwd-save-wrap" hidden><input type="checkbox" id="pwd-save"> 同时加入密码库</label>
+    <label for="pwd-save-label" id="pwd-save-label-wrap" hidden>备注（可选）<input id="pwd-save-label" type="text" placeholder="留空按时间命名" maxlength="80" autocomplete="off"></label>
     <div class="modal-actions">
       <button id="pwd-cancel" class="ghost" type="button">取消</button>
       <button id="pwd-ok" class="primary" type="button">确定</button>
@@ -532,8 +533,8 @@
     <h3 id="vault-edit-title">修改密码</h3>
     <label for="vault-edit-pass">密码
       <span class="pwd-field">
-        <input id="vault-edit-pass" type="password" placeholder="新密码" autocomplete="new-password" inputmode="text">
-        <button id="vault-edit-pass-show" class="pwd-clear pwd-show" type="button" title="显示密码" aria-label="显示密码" aria-pressed="false">👁</button>
+        <input id="vault-edit-pass" type="password" placeholder="新密码" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" inputmode="text" data-form-type="other">
+        <button id="vault-edit-pass-show" class="pwd-clear pwd-show" type="button" title="显示密码" aria-label="显示密码" aria-pressed="false"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path class="eye-on" d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><circle class="eye-on" cx="12" cy="12" r="2.8" fill="none" stroke="currentColor" stroke-width="1.9"/><path class="eye-off" d="M4 4l16 16M9.9 6.1A10.4 10.4 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a15 15 0 0 1-3.2 4M14.1 17.9a10.4 10.4 0 0 1-2.1.6C6 18.5 2.5 12 2.5 12a15 15 0 0 1 3.2-4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       </span>
     </label>
     <label for="vault-edit-encoding">密码编码<select id="vault-edit-encoding"></select></label>
@@ -541,6 +542,24 @@
     <div class="modal-actions">
       <button id="vault-edit-cancel" class="ghost" type="button">取消</button>
       <button id="vault-edit-save" class="primary" type="button">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 密码库备份口令 -->
+<div class="modal" id="backup-modal" hidden>
+  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="backup-title">
+    <h3 id="backup-title">备份密码</h3>
+    <label for="backup-pass">备份密码
+      <span class="pwd-field">
+        <input id="backup-pass" type="password" placeholder="至少 10 个字符" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" inputmode="text" data-form-type="other">
+        <button id="backup-pass-show" class="pwd-clear pwd-show" type="button" title="显示密码" aria-label="显示密码" aria-pressed="false"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path class="eye-on" d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><circle class="eye-on" cx="12" cy="12" r="2.8" fill="none" stroke="currentColor" stroke-width="1.9"/><path class="eye-off" d="M4 4l16 16M9.9 6.1A10.4 10.4 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a15 15 0 0 1-3.2 4M14.1 17.9a10.4 10.4 0 0 1-2.1.6C6 18.5 2.5 12 2.5 12a15 15 0 0 1 3.2-4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      </span>
+    </label>
+    <p class="hint" id="backup-hint">至少 10 个字符，请妥善保存。</p>
+    <div class="modal-actions">
+      <button id="backup-cancel" class="ghost" type="button">取消</button>
+      <button id="backup-ok" class="primary" type="button">确定</button>
     </div>
   </div>
 </div>

@@ -133,6 +133,16 @@ function showConfirm(message, onOk, {
 } = {}) {
   confirmQueue.push({ title, action, cancel, hint, message: message || '', onOk, onCancel });
 }
+// 需要顺序流程时 await 的确认框；确认返回 true，取消/关闭返回 false。
+function confirmDialog(message, opts = {}) {
+  return new Promise(resolve => {
+    const { onCancel, ...rest } = opts;
+    showConfirm(message, () => resolve(true), {
+      ...rest,
+      onCancel: () => { if (onCancel) onCancel(); resolve(false); },
+    });
+  });
+}
 
 function settleConfirm(which) {
   const cur = confirmQueue.current;

@@ -414,7 +414,8 @@ function drawTaskList(list, jobs) {
         stop.className = 'ghost danger batch-stop';
         stop.textContent = '停止本组 ' + pending.length + ' 项';
         stop.onclick = async () => {
-          if (!confirm('停止当前组的 ' + pending.length + ' 个未结束任务？')) return;
+          if (!(await confirmDialog('停止当前组的 ' + pending.length + ' 个未结束任务？',
+            { title: '停止任务', action: '停止' }))) return;
           stop.disabled = true;
           let failed = 0;
           for (const j of pending) {

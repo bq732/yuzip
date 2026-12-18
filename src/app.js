@@ -346,7 +346,7 @@ function createCallbackQueue(deliver) {
 }
 
 
-const MODAL_IDS = ['alert-modal', 'pwd-modal', 'vault-edit-modal', 'browse-modal', 'size-confirm-modal'];
+const MODAL_IDS = ['alert-modal', 'pwd-modal', 'vault-edit-modal', 'backup-modal', 'browse-modal', 'size-confirm-modal'];
 let modalTrigger = null;
 function anyModalOpen() {
   return MODAL_IDS.some(id => !$(id).hidden);
@@ -362,8 +362,11 @@ function openModal(id, focusSelector) {
 function restoreModalFocus() {
   if (anyModalOpen()) return;
   document.body.style.overflow = '';
-  if (modalTrigger && typeof modalTrigger.focus === 'function') modalTrigger.focus();
+  const trigger = modalTrigger;
   modalTrigger = null;
+  if (!trigger || typeof trigger.focus !== 'function') return;
+  // 延迟到当前按键事件结束再归还焦点，避免回车关闭弹窗后同一次回车又激活触发按钮重开弹窗。
+  setTimeout(() => { if (!anyModalOpen()) trigger.focus(); }, 0);
 }
 function closeModal(id) {
   $(id).hidden = true;
@@ -379,6 +382,7 @@ document.addEventListener('keydown', (e) => {
     if (open[open.length - 1] === 'alert-modal') $('alert-ok').click();
     else if (open[open.length - 1] === 'pwd-modal') closePrompt();
     else if (open[open.length - 1] === 'vault-edit-modal') closeVaultEdit();
+    else if (open[open.length - 1] === 'backup-modal') $('backup-cancel').click();
     else if (open[open.length - 1] === 'size-confirm-modal') $('size-confirm-cancel').click();
     else closeBrowseModal();
     return;
@@ -460,17 +464,26 @@ function bindPasswordVisibility(input, button) {
 trackPasswordIme($('pwd-input'));
 trackPasswordIme($('vault-pass'));
 trackPasswordIme($('vault-edit-pass'));
+trackPasswordIme($('backup-pass'));
 bindPasswordVisibility($('pwd-input'), $('pwd-show'));
 bindPasswordVisibility($('vault-pass'), $('vault-pass-show'));
 bindPasswordVisibility($('vault-edit-pass'), $('vault-edit-pass-show'));
+bindPasswordVisibility($('backup-pass'), $('backup-pass-show'));
 
 // 手输和密码库引用都可以清空。
 let pwdClearAllowed = false;
+function syncPwdSaveLabel() {
+  const wrap = $('pwd-save-label-wrap'), check = $('pwd-save');
+  if (!wrap) return;
+  const show = !!(check && check.checked && $('pwd-save-wrap') && !$('pwd-save-wrap').hidden);
+  wrap.hidden = !show;
+}
 function syncPwdClear() {
   const clearBtn = $('pwd-clear'), input = $('pwd-input');
   const chosen = $('pwd-saved').value;
   if (clearBtn && input) clearBtn.hidden = !pwdClearAllowed || (!input.value && !chosen);
   $('pwd-save-wrap').hidden = !!chosen;
+  syncPwdSaveLabel();
 }
 function withPassword(payload, pwd, encoding) {
   return Object.assign({}, payload, {
@@ -642,6 +655,8 @@ const pwdQueue = createCallbackQueue((item) => {
     saveWrap.hidden = false;
     $('pwd-save').checked = false;
   }
+  if ($('pwd-save-label')) $('pwd-save-label').value = '';
+  syncPwdSaveLabel();
   // 先开弹窗再拉库，避免网络延迟卡住弹框
   openModal('pwd-modal', '#pwd-input');
   const wrap = $('pwd-saved-wrap'), sel = $('pwd-saved');
@@ -687,6 +702,9 @@ function closePrompt() {
   syncPasswordVisibility($('pwd-input'), $('pwd-show'), false);
   $('pwd-input').value = '';
   $('pwd-saved').value = '';
+  $('pwd-save').checked = false;
+  if ($('pwd-save-label')) $('pwd-save-label').value = '';
+  syncPwdSaveLabel();
   closeModal('pwd-modal');
   const canceled = pending; pending = null;
   try {
@@ -697,7 +715,10 @@ function closePrompt() {
 }
 $('pwd-cancel').onclick = closePrompt;
 $('pwd-input').onkeydown = (e) => {
-  if (e.key === 'Enter' && !passwordImeBlocking(e, $('pwd-input'))) $('pwd-ok').click();
+  if (e.key === 'Enter' && !passwordImeBlocking(e, $('pwd-input'))) {
+    e.preventDefault();
+    $('pwd-ok').click();
+  }
 };
 $('pwd-clear').onclick = () => {
   resetPwdSelection();
@@ -724,6 +745,13 @@ $('pwd-saved').onchange = () => {
   selectVaultPassword(id);
 };
 $('pwd-encoding').onchange = onPwdEncodingChange;
+$('pwd-save').onchange = syncPwdSaveLabel;
+$('backup-pass').onkeydown = (e) => {
+  if (e.key === 'Enter' && !passwordImeBlocking(e, $('backup-pass'))) {
+    e.preventDefault();
+    $('backup-ok').click();
+  }
+};
 $('pwd-ok').onclick = async () => {
   if (pwdOkBusy) return;
   const current = pending;
@@ -739,16 +767,22 @@ $('pwd-ok').onclick = async () => {
     if (!pwd && !canEmpty) { toast('请输入密码'); return; }
     const encoding = $('pwd-encoding') ? $('pwd-encoding').value : '';
     const saveToVault = !!($('pwd-save-wrap') && !$('pwd-save-wrap').hidden && $('pwd-save').checked);
+    const vaultLabel = saveToVault
+      ? (($('pwd-save-label') ? $('pwd-save-label').value : '').trim() || vaultTimeLabel())
+      : '';
     const fn = current;
     resetPwdSelection();
     syncPasswordVisibility($('pwd-input'), $('pwd-show'), false);
     $('pwd-input').value = '';
     $('pwd-saved').value = '';
+    $('pwd-save').checked = false;
+    if ($('pwd-save-label')) $('pwd-save-label').value = '';
+    syncPwdSaveLabel();
     closeModal('pwd-modal'); pending = null;
     try {
       if (fn) fn(pwd, encoding);
       if (saveToVault && pwd && !ref) {
-        savePassword(pwd, vaultTimeLabel(), encoding).then((r) => {
+        savePassword(pwd, vaultLabel, encoding).then((r) => {
           if (r && r.existed) toast('该密码已在密码库中');
           else if (r && r.ok) toast('已存入密码库');
         });
@@ -828,11 +862,10 @@ function renderVault() {
     edit.onclick = () => openVaultEdit(v);
     const del = document.createElement('button');
     del.className = 'ghost icon'; del.textContent = '✕'; del.title = '删除';
-    del.onclick = async () => {
-      if (!confirm('删除「' + name.textContent + '」？删除后不可恢复。')) return;
+    del.onclick = () => showConfirm('删除「' + name.textContent + '」？删除后不可恢复。', async () => {
       try { await api('/api/vault', 'POST', { action: 'delete', id: v.id }); await reloadVault(); toast('已删除'); }
       catch (e) { toast('删除失败: ' + e.message); }
-    };
+    }, { title: '删除密码', action: '删除' });
     const main = document.createElement('div');
     main.className = 'vault-main';
     const enc = passwordEncodingValue(v.encoding);
@@ -906,13 +939,16 @@ $('vault-edit-save').onclick = async () => {
   } catch (e) { toast('修改失败: ' + e.message); }
 };
 $('vault-edit-pass').onkeydown = (e) => {
-  if (e.key === 'Enter' && !passwordImeBlocking(e, $('vault-edit-pass'))) $('vault-edit-save').click();
+  if (e.key === 'Enter' && !passwordImeBlocking(e, $('vault-edit-pass'))) {
+    e.preventDefault();
+    $('vault-edit-save').click();
+  }
 };
 
 $('btn-vault-add').onclick = async () => {
   const pw = $('vault-pass').value;
   if (!pw) { toast('请输入密码'); return; }
-  if (await savePassword(pw, $('vault-label').value.trim(),
+  if (await savePassword(pw, $('vault-label').value.trim() || vaultTimeLabel(),
       $('vault-encoding') ? $('vault-encoding').value : '')) {
     toast('已保存到密码库');
     $('vault-pass').value = '';
@@ -951,7 +987,8 @@ async function vaultBackup(file) {
     if (file) {
       const data = await crypto.subtle.decrypt(params, key, decode(backup.data));
       const items = JSON.parse(new TextDecoder().decode(data));
-      if (!confirm('合并导入 ' + items.length + ' 条记录？相同密码与编码保留当前备注。')) return;
+      if (!(await confirmDialog('合并导入 ' + items.length + ' 条记录？相同密码与编码保留当前备注。',
+        { title: '导入密码库', action: '导入' }))) return;
       await api('/api/vault','POST',{action:'import',items});
       await reloadVault();
       toast('导入完成');
@@ -969,14 +1006,36 @@ async function vaultBackup(file) {
     }
   } catch(e) { toast('备份操作失败，请核对密码和文件。' + e.message); }
 }
+let backupResolve = null;
+function settleBackup(ok) {
+  if (!backupResolve) return;
+  const input = $('backup-pass');
+  const value = ok ? input.value : '';
+  if (ok && value.length < 10) {
+    toast('备份密码至少 10 个字符');
+    input.focus();
+    return;
+  }
+  closeModal('backup-modal');
+  input.value = '';
+  syncPasswordVisibility(input, $('backup-pass-show'), false);
+  const resolve = backupResolve;
+  backupResolve = null;
+  resolve(value);
+}
+$('backup-ok').onclick = () => settleBackup(true);
+$('backup-cancel').onclick = () => settleBackup(false);
 function backupPassphrase(saving) {
   return new Promise(resolve => {
-    const dialog = document.createElement('dialog');
-    dialog.innerHTML = '<form method="dialog"><label>备份密码<input type="password" required minlength="10" autocomplete="off"></label><p class="hint">至少 10 个字符，请妥善保存。</p><button formnovalidate value="cancel">取消</button> <button class="primary" value="ok">确定</button></form>';
-    if (saving) dialog.querySelector('label').firstChild.textContent = '设置独立的备份密码';
-    document.body.append(dialog);
-    dialog.onclose = () => { resolve(dialog.returnValue === 'ok' ? dialog.querySelector('input').value : ''); dialog.remove(); };
-    dialog.showModal();
+    if (backupResolve) { const prev = backupResolve; backupResolve = null; prev(''); }
+    backupResolve = resolve;
+    $('backup-title').textContent = saving ? '设置备份密码' : '输入备份密码';
+    $('backup-hint').textContent = saving ? '至少 10 个字符，请妥善保存。' : '请输入导出密码库时设置的备份密码。';
+    const input = $('backup-pass');
+    input.value = '';
+    input.placeholder = saving ? '至少 10 个字符' : '备份密码';
+    syncPasswordVisibility(input, $('backup-pass-show'), false);
+    openModal('backup-modal', '#backup-pass');
   });
 }
 $('vault-export').onclick = () => vaultBackup();
@@ -1121,6 +1180,16 @@ function showConfirm(message, onOk, {
   title = '确认操作', action = '确认', cancel = '取消', hint = '', onCancel = null
 } = {}) {
   confirmQueue.push({ title, action, cancel, hint, message: message || '', onOk, onCancel });
+}
+// 需要顺序流程时 await 的确认框；确认返回 true，取消/关闭返回 false。
+function confirmDialog(message, opts = {}) {
+  return new Promise(resolve => {
+    const { onCancel, ...rest } = opts;
+    showConfirm(message, () => resolve(true), {
+      ...rest,
+      onCancel: () => { if (onCancel) onCancel(); resolve(false); },
+    });
+  });
 }
 
 function settleConfirm(which) {
@@ -2776,7 +2845,8 @@ function drawTaskList(list, jobs) {
         stop.className = 'ghost danger batch-stop';
         stop.textContent = '停止本组 ' + pending.length + ' 项';
         stop.onclick = async () => {
-          if (!confirm('停止当前组的 ' + pending.length + ' 个未结束任务？')) return;
+          if (!(await confirmDialog('停止当前组的 ' + pending.length + ' 个未结束任务？',
+            { title: '停止任务', action: '停止' }))) return;
           stop.disabled = true;
           let failed = 0;
           for (const j of pending) {
@@ -3617,7 +3687,8 @@ $('btn-clear-tasks').onclick = async () => {
   try {
     const {ids} = await api('/api/jobs/clear', 'POST', {preview:true});
     if (!ids?.length) { toast('没有可清除的成功记录'); return; }
-    if (!confirm('清除 ' + ids.length + ' 条成功记录？待处理任务和磁盘文件将保留。')) return;
+    if (!(await confirmDialog('清除 ' + ids.length + ' 条成功记录？待处理任务和磁盘文件将保留。',
+      { title: '清除成功记录', action: '清除' }))) return;
     const r = await api('/api/jobs/clear','POST',{ids});
     refreshTasks(); toast('已清除 ' + r.ids.length + ' 条记录');
   }
@@ -4307,11 +4378,12 @@ $('open-path').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); onExtractPrimary(); }
 });
 
-for (const id of ['alert-modal', 'browse-modal', 'vault-edit-modal', 'size-confirm-modal']) {
+for (const id of ['alert-modal', 'browse-modal', 'vault-edit-modal', 'backup-modal', 'size-confirm-modal']) {
   $(id).addEventListener('mousedown', (e) => {
     if (e.target !== $(id)) return;
     if (id === 'alert-modal') $('alert-ok').click();
     else if (id === 'vault-edit-modal') closeVaultEdit();
+    else if (id === 'backup-modal') $('backup-cancel').click();
     else if (id === 'size-confirm-modal') $('size-confirm-cancel').click();
     else $('browse-cancel').click();
   });

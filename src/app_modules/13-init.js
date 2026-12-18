@@ -4,11 +4,12 @@ $('open-path').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); onExtractPrimary(); }
 });
 
-for (const id of ['alert-modal', 'browse-modal', 'vault-edit-modal', 'size-confirm-modal']) {
+for (const id of ['alert-modal', 'browse-modal', 'vault-edit-modal', 'backup-modal', 'size-confirm-modal']) {
   $(id).addEventListener('mousedown', (e) => {
     if (e.target !== $(id)) return;
     if (id === 'alert-modal') $('alert-ok').click();
     else if (id === 'vault-edit-modal') closeVaultEdit();
+    else if (id === 'backup-modal') $('backup-cancel').click();
     else if (id === 'size-confirm-modal') $('size-confirm-cancel').click();
     else $('browse-cancel').click();
   });
