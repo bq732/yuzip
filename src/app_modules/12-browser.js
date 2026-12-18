@@ -4,6 +4,11 @@ const PICK_FAILED = 'failed';
 function pickerCancelled(error) {
   if (error == null || error === false || error === '') return true;
   if (error === -1 || error?.code === -1 || error?.code === '-1') return true;
+  // fnOS 选择器点取消/关闭时返回通用失败对象 {code:1,msg:"Operation failed",data:[]}。
+  // 仅在 data 为空数组且消息为空/通用时视为取消；有具体原因或路径时仍按失败提示。
+  if (typeof error === 'object' && error.code != null && String(error.code) !== '0' &&
+      Array.isArray(error.data) && error.data.length === 0 &&
+      /^(operation failed|failed|error)?$/i.test(String(error.msg ?? error.message ?? '').trim())) return true;
   return [error, error?.name, error?.code, error?.message, error?.msg, error?.status, error?.reason]
     .some(v => typeof v === 'string' && /cancel|abort|dismiss|用户关闭|取消|关闭选择器/i.test(v));
 }

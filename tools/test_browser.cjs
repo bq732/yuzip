@@ -172,11 +172,13 @@ const path = require('node:path');
           }
           async pickSharedFile(opts){
             if ('directory' in opts) throw Error('host decides directory');
+            if (window.pickResult) return window.pickResult;
             for (const p of window.pick) await window.authorize(p,true,'shared');
             return {code:0,data:window.pick};
           }
           async pickUserFile(opts){
             if (window.legacy) throw Error('pickUserFile requires appApi >= v1.0');
+            if (window.pickResult) return window.pickResult;
             if (!window.pick) throw {msg:'Cancelled'};
             window.options = opts;
             for (const p of window.pick) {
@@ -704,6 +706,14 @@ const path = require('node:path');
     assert.deepEqual(asked,[]);
     assert.match(await page.textContent('#extract-chips'),/b.7z/);
     await pick('#btn-pick',[]);
+    // 真实 fnOS 选择器取消返回通用失败对象：静默取消，不弹报错，也不写入任何路径。
+    const chipsBeforeCancel = await page.textContent('#extract-chips');
+    await page.evaluate(() => { window.pickResult = {code:1,msg:'Operation failed',data:[]};
+      const t = document.getElementById('toast'); t.hidden = true; t.textContent = ''; });
+    await pick('#btn-pick',[]);
+    assert(await page.isHidden('#toast'),'取消选择器不应弹出报错');
+    assert.equal(await page.textContent('#extract-chips'),chipsBeforeCancel);
+    await page.evaluate(() => { window.pickResult = null; });
     await pick('#btn-pick',['/vol1/u/拒绝/no.zip']);
     await pick('#btn-pick',['/vol1/u/未确认/no.zip']);
     assert.deepEqual(asked,['/vol1/u/未确认']);
@@ -798,6 +808,25 @@ const path = require('node:path');
     admin = true;
     await page.click('#grant-refresh');
     await page.waitForSelector('#grant-shared:visible');
+    // 设置页个人/共享授权取消同样静默恢复；带具体原因的失败仍要提示。
+    await page.evaluate(() => { window.pickResult = {code:1,msg:'Operation failed',data:[]};
+      const t = document.getElementById('toast'); t.hidden = true; t.textContent = ''; });
+    const grantCount = grants.size;
+    await page.click('#grant-add');
+    await page.waitForSelector('#grant-add:enabled');
+    assert(await page.isHidden('#toast'),'取消个人授权选择不应弹出报错');
+    assert.equal(await page.textContent('#grant-status'),'');
+    assert.equal(grants.size,grantCount);
+    await page.click('#grant-shared');
+    await page.waitForSelector('#grant-shared:enabled');
+    assert(await page.isHidden('#toast'),'取消共享授权选择不应弹出报错');
+    assert.equal(grants.size,grantCount);
+    await page.evaluate(() => { window.pickResult = {code:1,msg:'目录不存在',data:[]}; });
+    await page.click('#grant-add');
+    await page.waitForSelector('#grant-add:enabled');
+    await page.waitForSelector('#toast:visible');
+    assert.equal(await page.textContent('#toast'),'目录不存在');
+    await page.evaluate(() => { window.pickResult = null; });
     await pick('#grant-shared',['/vol1/公共']);
     assert(shared.has('/vol1/公共'));
     await page.fill('#grant-path','/vol1/手动共享');
