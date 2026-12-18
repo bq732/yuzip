@@ -558,9 +558,9 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
   padding:22px;width:min(420px,100%);
   box-shadow:var(--shadow-3);
   display:flex;flex-direction:column;gap:12px;
-  animation:pop .18s var(--ease);
+  /* 只淡入不位移/缩放：弹窗刚出现时按钮位置固定，避免显示密码等控件跳动难点击。 */
+  animation:fade .16s var(--ease);
 }
-@keyframes pop{from{opacity:0;transform:translateY(8px) scale(.985)}to{opacity:1;transform:none}}
 .modal-box h3{margin:0;font-size:16px;font-weight:600;letter-spacing:-.01em}
 .modal-box p{margin:0}
 .modal-box input[type=password],.modal-box input[type=text]{
@@ -716,9 +716,8 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
     border-radius:18px 18px 0 0;
     max-height:88vh;overflow:auto;
     padding:20px 18px calc(18px + env(safe-area-inset-bottom));
-    animation:sheet .22s var(--ease);
+    animation:fade .16s var(--ease);
   }
-  @keyframes sheet{from{transform:translateY(16px);opacity:.6}to{transform:none;opacity:1}}
   .modal-actions{gap:10px}
   .modal-actions button{flex:1;min-height:46px}
 
