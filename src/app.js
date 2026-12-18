@@ -865,7 +865,7 @@ function consumeAutoStartAfterList(path, result) {
 
 const SETTING_DEFAULTS = {
   autoPassword: false,
-  passwordOrder: 'saved',
+  passwordOrder: 'smart',
   batchPassword: false,
   nestedBudgetMiB: 0,
   protectResources: false,
@@ -895,7 +895,7 @@ function syncFeatureOptionState() {
   for (const id of ['set-hidden-archives', 'set-recursive-depth', 'set-recursive-limit', 'set-nested-budget',
     'set-protect-resources', 'set-pair-volumes', 'set-cleanup-nested']) {
     const el = $(id);
-    if (el) setMuted(el, !recursive, recursive ? '' : '开启「自动递归解压内层压缩包」后可调');
+    if (el) setMuted(el, !recursive, recursive ? '' : '开启「自动解压内层压缩包」后可调');
   }
   const archEl = $('set-hidden-archives');
   const showCarriers = recursive && !!(archEl && archEl.checked);
@@ -905,7 +905,7 @@ function syncFeatureOptionState() {
   const cleanup = !!(cleanEl && cleanEl.checked);
   const keepMuted = !showCarriers || !cleanup;
   setMuted($('set-keep-carriers'), keepMuted, keepMuted
-    ? (showCarriers ? '开启「成功后清理中间压缩包」后可调' : '开启递归解压并识别隐写包后可调') : '');
+    ? (showCarriers ? '开启「解压成功后删除中间压缩包」后可调' : '开启「自动解压内层压缩包」和「识别并解压隐藏压缩包」后可调') : '');
 }
 function renderSettingsForm() {
   const s = currentSettings();
@@ -1032,7 +1032,7 @@ async function resumeBackgroundJobs() {
   } catch (e) { /* 连接不上时由任务页现有提示处理 */ }
 }
 
-// 设置项改动即自动保存，无需手动点保存；新任务开始时读取最新设置。
+// 设置项改动即自动保存，无需手动点保存；新任务提交时固定快照，不影响已提交任务。
 for (const el of document.querySelectorAll('#panel-settings .settings-list input, #panel-settings .settings-list select')) {
   el.addEventListener('change', onSettingsChanged);
   if (el.type === 'number') {
@@ -1114,8 +1114,10 @@ async function withGrantControls(work) {
   try {
     return await work();
   } catch (e) {
-    if (!pickerCancelled(e)) {
-      const message = grantUnavailable(e) ? grantHelp : e.msg || e.message || '未能完成授权，请刷新列表后重试';
+    if (authorizationCancelled(e) || !pickerCancelled(e)) {
+      const message = grantUnavailable(e) ? grantHelp :
+        authorizationCancelled(e) ? authorizationFailure(e).message :
+          e.msg || e.message || '未能完成授权，请刷新列表后重试';
       $('grant-status').textContent = message;
       if (/本次保留原包/.test(message)) showAlert('无法删除原始压缩包', message);
       else toast(message);
@@ -1150,13 +1152,31 @@ function grantResult(res) {
   return []; // 关闭和取消都不应触发旧选择器
 }
 
+// 授权被拒绝/取消是操作失败而非普通选择器取消，不能静默吞掉提示。
+function authorizationFailure(res, fallback = '未获得授权，已取消授权') {
+  const raw = res && (res.msg || res.message);
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  const generic = !text || /^(cancel+ed?|abort(ed)?|deny|denied|拒绝|取消|用户取消|用户取消授权)$/i.test(text);
+  const err = new Error(generic ? fallback : text);
+  err.authDenied = true;
+  if (res && res.code != null) err.code = res.code;
+  return err;
+}
 async function requestPath(path, shared = false) {
   const method = shared ? 'authorizeSharedFile' : 'authorizeUserFile';
   if (typeof app[method] !== 'function') throw Error(grantHelp);
-  const res = await app[method](grantPath(path));
+  const target = grantPath(path);
+  let res;
+  try {
+    res = await app[method](target);
+  } catch (e) {
+    if (e?.code === 1000701) throw e;  // 新目录不存在，留给调用方回退父目录
+    throw authorizationFailure(e);
+  }
+  if (res?.code != null && res.code !== 0) throw authorizationFailure(res);
   // 兼容返回布尔值的旧桥及返回路径数组的新宿主，最终以服务端复核为准。
   const paths = grantResult(res);
-  if (res?.data !== true && !paths.includes(path)) throw Error('未获得授权，本次操作已停止');
+  if (res?.data !== true && !paths.includes(target)) throw authorizationFailure(res);
 }
 
 async function addGrant(shared) {
@@ -1208,14 +1228,32 @@ async function ensureAccess({files = [], sources = [], dirs = [], picked = false
     const result = await readAuthorizations();
     const roots = new Set(dirs.map(grantPath));
     const inputs = [...new Set([...files, ...sources].map(grantPath))];
+    const fileInputs = new Set(files.map(grantPath));
+    const sourceInputs = new Set(sources.map(grantPath));
     if (output) {
       const path = grantPath(output);
       if (!covered(path)) roots.add(output.endsWith('/') ? path : parentPath(path));
     }
-    for (const p of files) {
+    for (const p of fileInputs) {
       const parent = parentPath(p);
       if (legacy || remove || looksLikeSplitVolume(p) || /\.(r|z)\d{2,}$/i.test(p)) roots.add(parent);
     }
+    // 文件统一直接申请所在目录：不再单独申请单文件权限，避免检查后马上再补申请父目录。
+    const isFileInput = p => {
+      if (fileInputs.has(p)) return true;
+      if (!sourceInputs.has(p)) return false;
+      const stat = typeof sourceStats !== 'undefined' ? sourceStats[p] : null;
+      if (stat && typeof stat.dir === 'boolean') return !stat.dir;
+      const name = p.slice(p.lastIndexOf('/') + 1);
+      return /\.[^./]+$/.test(name);
+    };
+    const inputTarget = p => {
+      if (!isFileInput(p)) return p;
+      const parent = parentPath(p);
+      if (!parent || /^\/vol\d+$/.test(parent))
+        throw Error('不能自动申请整个存储卷，请先在设置中管理目录授权');
+      return parent;
+    };
     let changed = false;
     const obtain = async (path, newDirectory = false) => {
       if (!result.available) throw Error(grantHelp);
@@ -1241,29 +1279,18 @@ async function ensureAccess({files = [], sources = [], dirs = [], picked = false
       await sync();
       if (![...roots].every(covered)) throw Error('未确认目标目录授权，请在设置中核对');
       const missing = inputs.filter(p => !covered(p));
-      let verified = await verifyPaths(missing, picked ? 'verify' : 'check-files');
+      const verified = await verifyPaths(missing, picked ? 'verify' : 'check-files');
       const pending = missing.filter(p => !verified.has(p));
-      if (!picked && !legacy) {
-        // 批量粘贴同目录下的多个压缩包时只申请一次，已通过单文件检查的除外。
-        const counts = new Map();
-        for (const p of pending) {
-          if (files.includes(p)) counts.set(parentPath(p), (counts.get(parentPath(p)) || 0) + 1);
-        }
-        const requestedInputs = new Set();
-        for (const p of pending) {
-          const parent = parentPath(p);
-          requestedInputs.add(counts.get(parent) > 1 && !/^\/vol\d+$/.test(parent) ? parent : p);
-        }
-        for (const p of requestedInputs) await obtain(p);
-        await sync();
-        verified = await verifyPaths(pending.filter(p => !covered(p)));
+      const targets = [...new Set(pending.map(inputTarget))].sort((a,b)=>a.length-b.length);
+      const requestedInputs = [];
+      for (const path of targets) {
+        if (covered(path) || requestedInputs.some(root => coversDirectory(root, path))) continue;
+        await obtain(path);
+        requestedInputs.push(path);
       }
-      // 仅当系统无法验证单文件 ACL 或实际为分卷时才补申请所在目录。
-      const remaining = pending.filter(p => !covered(p) && !verified.has(p));
-      const parents = new Set(remaining.map(parentPath));
-      for (const path of parents) await obtain(path);
       await sync();
-      if (![...parents].every(covered)) throw Error('未确认所在目录授权，请在设置中核对');
+      if (!pending.every(covered) || !requestedInputs.every(covered))
+        throw Error('未确认所在目录授权，请在设置中核对');
       if (remove) await verifyPaths(files, 'check-delete');
       return true;
     } finally { await sync(); }
@@ -2700,6 +2727,7 @@ function onceOptions() {
   if (!$('once-recursive').dataset.ready) return {};
   return {recursiveExtract: $('once-recursive').checked, cleanupNested: $('once-clean').checked,
     detectHiddenArchives: $('once-hidden').checked, keepHiddenCarriers: $('once-carriers').checked,
+    protectResources: $('once-protect-resources').checked, pairVolumes: $('once-pair-volumes').checked,
     keepOriginal: $('once-keep').checked};
 }
 let extracting = false;
@@ -2720,7 +2748,7 @@ async function startExtractNow(automatic = false) {
   const options = onceOptions();
   try {
     if (cfg?.canRequestAccess) {
-      const remove = currentSettings().deleteOriginal && !options.keepOriginal && listing?.selectAll;
+      const remove = !options.keepOriginal && listing?.selectAll;
       if (!await ensureExtractAccess([path], dest, remove)) return;
       if (extractSelection().length !== 1 || currentExtractPath() !== path || listing !== originalListing ||
           dest !== $('extract-dest').value.trim() || options.keepOriginal !== onceOptions().keepOriginal) {
@@ -2900,7 +2928,7 @@ async function onBatchExtract() {
     const options = onceOptions();
     const dest = $('extract-dest').value.trim();
     if (cfg?.canRequestAccess && !await ensureExtractAccess(paths, dest,
-        currentSettings().deleteOriginal && !options.keepOriginal)) return;
+        !options.keepOriginal)) return;
     const prePayload = {
       paths,
       dest: dest || null,
@@ -3275,6 +3303,11 @@ function pickerCancelled(error) {
   return [error, error?.name, error?.code, error?.message, error?.msg, error?.status, error?.reason]
     .some(v => typeof v === 'string' && /cancel|abort|dismiss|用户关闭|取消|关闭选择器/i.test(v));
 }
+function authorizationCancelled(error) {
+  return !!(error?.authDenied ||
+    [error?.msg, error?.message, error?.reason].some(v => typeof v === 'string' &&
+      /拒绝|\bdenied\b|未授权|未获得授权|无权限|未同意|取消授权/i.test(v)));
+}
 async function pickInto(target, directory, multiple) {
   if (app.isStandaloneWeb) return PICK_FAILED;
   if (grantBusy) { toast('正在处理目录授权，请稍后重试'); return PICK_CANCELLED; }
@@ -3286,9 +3319,13 @@ async function pickInto(target, directory, multiple) {
         title:directory ? '选择文件夹' : '选择文件', okText:'选择并授权'});
       picked = grantResult(res);
     } catch (e) {
-      if (pickerCancelled(e)) return PICK_CANCELLED;
+      if (pickerCancelled(e)) {
+        if (authorizationCancelled(e)) toast(authorizationFailure(e).message);
+        return PICK_CANCELLED;
+      }
       if (!grantUnavailable(e)) {
-        toast(e.msg || e.message || '飞牛未授予访问权限');
+        toast(authorizationCancelled(e) ? authorizationFailure(e).message :
+          e.msg || e.message || '飞牛未授予访问权限');
         return PICK_CANCELLED;
       }
       legacy = true;
@@ -3298,7 +3335,10 @@ async function pickInto(target, directory, multiple) {
     try {
       picked = await app.pickFile({ multiple: !!multiple, directory: !!directory });
     } catch (e) {
-      if (pickerCancelled(e)) return PICK_CANCELLED;
+      if (pickerCancelled(e)) {
+        if (authorizationCancelled(e)) toast(authorizationFailure(e).message);
+        return PICK_CANCELLED;
+      }
       toast('飞牛选择器不可用，已切换至内置浏览器');
       return PICK_FAILED;
     }
@@ -3625,12 +3665,16 @@ function updateDestination() {
   $('delete-warning').hidden = $('once-keep').checked;
   $('once-nested').hidden = !$('once-recursive').checked;
   $('once-nested').querySelector('summary').textContent = '嵌套选项 · ' +
-    ($('once-clean').checked ? '清理中间包' : '保留中间包') + ($('once-hidden').checked ? ' · 识别隐写包' : '');
+    ($('once-clean').checked ? '删除中间包' : '保留中间包') +
+    ($('once-protect-resources').checked ? ' · 跳过资源目录' : '') +
+    ($('once-pair-volumes').checked ? ' · 配对分卷' : '') +
+    ($('once-hidden').checked ? ' · 识别隐藏包' : '');
   $('once-carriers').parentElement.hidden = !$('once-hidden').checked;
   $('once-carriers').disabled = !$('once-clean').checked;
 }
 const onceEdited = new Set();
-for (const id of ['once-recursive','once-clean','once-hidden','once-carriers','once-keep']) {
+for (const id of ['once-recursive','once-clean','once-protect-resources','once-pair-volumes',
+  'once-hidden','once-carriers','once-keep']) {
   $(id).addEventListener('change', () => onceEdited.add(id));
 }
 function resetOnceOptions(preserve = false) {
@@ -3639,11 +3683,13 @@ function resetOnceOptions(preserve = false) {
   $('once-recursive').dataset.ready = 'yes';
   if (!onceEdited.has('once-recursive')) $('once-recursive').checked = s.recursiveExtract;
   if (!onceEdited.has('once-clean')) $('once-clean').checked = s.cleanupNested;
+  if (!onceEdited.has('once-protect-resources')) $('once-protect-resources').checked = s.protectResources;
+  if (!onceEdited.has('once-pair-volumes')) $('once-pair-volumes').checked = s.pairVolumes;
   if (!onceEdited.has('once-hidden')) $('once-hidden').checked = s.detectHiddenArchives;
   if (!onceEdited.has('once-carriers')) $('once-carriers').checked = s.keepHiddenCarriers;
-  if (!onceEdited.has('once-keep') || !s.deleteOriginal) $('once-keep').checked = !s.deleteOriginal;
-  $('once-keep').disabled = !s.deleteOriginal;
-  $('once-keep').title = s.deleteOriginal ? '' : '默认保留。只有在设置中开启删除原始压缩包后才可调整。';
+  if (!onceEdited.has('once-keep')) $('once-keep').checked = !s.deleteOriginal;
+  $('once-keep').disabled = false;
+  $('once-keep').title = '';
   $('limit-summary').textContent = '最多 ' + s.recursiveDepth + ' 层 · ' + s.recursiveLimit + ' 个内层包 · ' +
     (s.nestedBudgetMiB ? s.nestedBudgetMiB + ' MiB' : '无额外体积上限');
   updateDestination();
@@ -3775,7 +3821,7 @@ function updateFoldSummaries() {
       summary.textContent = vaultLoaded ? vault.length + ' 条记录' : '当前账号的密码';
     } else if (card.querySelector('#set-recursive')) {
       summary.textContent = (s.recursiveExtract ? s.recursiveDepth + ' 层 · ' + s.recursiveLimit +
-        ' 个包' + (s.cleanupNested ? ' · 清理中间包' : '') : '递归关闭') +
+        ' 个包' + (s.cleanupNested ? ' · 清理中间包' : '') : '未开启内层解压') +
         (s.deleteOriginal ? ' · 全部成功后删除原包' : ' · 保留原包');
     } else {
       summary.textContent = (s.autoPassword ? '自动尝试开启' : '自动尝试关闭') +
@@ -3818,7 +3864,8 @@ $('preview-files').onclick = async () => {
   $('preview-files').disabled = true;
   try {
     const dest = $('extract-dest').value.trim();
-    if (cfg?.canRequestAccess && !await ensureExtractAccess([path], dest, false)) return;
+    // 预览只验证压缩包读取权限，不提前申请目标目录/写入权限。
+    if (cfg?.canRequestAccess && !await ensureAccess({files:[path]})) return;
     if (!listing || path !== currentExtractPath() || dest !== $('extract-dest').value.trim()) return;
     const r = await api('/api/preview','POST',{path, dest,
       codepage:$('codepage').value,...cachedPasswordFor(path),...selection},60000);

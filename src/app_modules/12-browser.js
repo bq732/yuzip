@@ -7,6 +7,11 @@ function pickerCancelled(error) {
   return [error, error?.name, error?.code, error?.message, error?.msg, error?.status, error?.reason]
     .some(v => typeof v === 'string' && /cancel|abort|dismiss|用户关闭|取消|关闭选择器/i.test(v));
 }
+function authorizationCancelled(error) {
+  return !!(error?.authDenied ||
+    [error?.msg, error?.message, error?.reason].some(v => typeof v === 'string' &&
+      /拒绝|\bdenied\b|未授权|未获得授权|无权限|未同意|取消授权/i.test(v)));
+}
 async function pickInto(target, directory, multiple) {
   if (app.isStandaloneWeb) return PICK_FAILED;
   if (grantBusy) { toast('正在处理目录授权，请稍后重试'); return PICK_CANCELLED; }
@@ -18,9 +23,13 @@ async function pickInto(target, directory, multiple) {
         title:directory ? '选择文件夹' : '选择文件', okText:'选择并授权'});
       picked = grantResult(res);
     } catch (e) {
-      if (pickerCancelled(e)) return PICK_CANCELLED;
+      if (pickerCancelled(e)) {
+        if (authorizationCancelled(e)) toast(authorizationFailure(e).message);
+        return PICK_CANCELLED;
+      }
       if (!grantUnavailable(e)) {
-        toast(e.msg || e.message || '飞牛未授予访问权限');
+        toast(authorizationCancelled(e) ? authorizationFailure(e).message :
+          e.msg || e.message || '飞牛未授予访问权限');
         return PICK_CANCELLED;
       }
       legacy = true;
@@ -30,7 +39,10 @@ async function pickInto(target, directory, multiple) {
     try {
       picked = await app.pickFile({ multiple: !!multiple, directory: !!directory });
     } catch (e) {
-      if (pickerCancelled(e)) return PICK_CANCELLED;
+      if (pickerCancelled(e)) {
+        if (authorizationCancelled(e)) toast(authorizationFailure(e).message);
+        return PICK_CANCELLED;
+      }
       toast('飞牛选择器不可用，已切换至内置浏览器');
       return PICK_FAILED;
     }

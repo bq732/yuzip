@@ -2053,7 +2053,9 @@ def _ask_extract_password(job, params, settings, nested, path, uid, first_exc, b
 def do_extract(job, params):
     """解压入口：自动密码、失败清理与可选嵌套/清理/删原包后处理。"""
     job.setdefault("uid", params.get("uid"))
-    settings = _yz_settings.get_settings(params.get("uid"))
+    # 任务提交时固定设置快照，之后修改设置页或不影响已提交任务及其内层处理。
+    snapshot = job.get("_settings_snapshot")
+    settings = dict(snapshot) if isinstance(snapshot, dict) else _yz_settings.get_settings(params.get("uid"))
     if params.get("_selection_identity") and params["_selection_identity"] != _yz_listing.selection_identity(params["path"]):
         raise ValueError("归档已变化，请重新打开")
     options = params.get("options")
@@ -2062,8 +2064,9 @@ def do_extract(job, params):
                     "recursiveDepth", "recursiveLimit", "nestedBudgetMiB", "protectResources", "pairVolumes"):
             if key in options:
                 settings[key] = _yz_settings._coerce_setting(key, options[key])
-        if options.get("keepOriginal"):
-            settings["deleteOriginal"] = False
+        # 本次保留原包可双向覆盖全局删除设置：未传时沿用设置，明确传布尔值时以本次为准。
+        if isinstance(options.get("keepOriginal"), bool):
+            settings["deleteOriginal"] = not options["keepOriginal"]
     if job.get("_retry_nested"):
         settings["deleteOriginal"] = False
         if job.get("_retry_identity"):
@@ -2509,8 +2512,7 @@ def _discard_job_stage(job):
 def preview_overwrite(data, entries, uid):
     path = data["path"]
     container = _yz_pathutil.safe_path((data.get("dest") or "").strip() or os.path.dirname(path))
-    if _yz_acl.acl_denied(container, uid, "write"):
-        raise ValueError("没有目标目录写入权限")
+    # 预览只读查看同名目标，不要求/申请目标目录写入权限；写入权限留到点击解压时再处理。
     layout = _smart_layout(path, {"autoRename": False}, container, entries, None)
     target = layout["final"]
     _yz_pathutil.recheck_path(target)

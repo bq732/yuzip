@@ -14,12 +14,16 @@ function updateDestination() {
   $('delete-warning').hidden = $('once-keep').checked;
   $('once-nested').hidden = !$('once-recursive').checked;
   $('once-nested').querySelector('summary').textContent = '嵌套选项 · ' +
-    ($('once-clean').checked ? '清理中间包' : '保留中间包') + ($('once-hidden').checked ? ' · 识别隐写包' : '');
+    ($('once-clean').checked ? '删除中间包' : '保留中间包') +
+    ($('once-protect-resources').checked ? ' · 跳过资源目录' : '') +
+    ($('once-pair-volumes').checked ? ' · 配对分卷' : '') +
+    ($('once-hidden').checked ? ' · 识别隐藏包' : '');
   $('once-carriers').parentElement.hidden = !$('once-hidden').checked;
   $('once-carriers').disabled = !$('once-clean').checked;
 }
 const onceEdited = new Set();
-for (const id of ['once-recursive','once-clean','once-hidden','once-carriers','once-keep']) {
+for (const id of ['once-recursive','once-clean','once-protect-resources','once-pair-volumes',
+  'once-hidden','once-carriers','once-keep']) {
   $(id).addEventListener('change', () => onceEdited.add(id));
 }
 function resetOnceOptions(preserve = false) {
@@ -28,11 +32,13 @@ function resetOnceOptions(preserve = false) {
   $('once-recursive').dataset.ready = 'yes';
   if (!onceEdited.has('once-recursive')) $('once-recursive').checked = s.recursiveExtract;
   if (!onceEdited.has('once-clean')) $('once-clean').checked = s.cleanupNested;
+  if (!onceEdited.has('once-protect-resources')) $('once-protect-resources').checked = s.protectResources;
+  if (!onceEdited.has('once-pair-volumes')) $('once-pair-volumes').checked = s.pairVolumes;
   if (!onceEdited.has('once-hidden')) $('once-hidden').checked = s.detectHiddenArchives;
   if (!onceEdited.has('once-carriers')) $('once-carriers').checked = s.keepHiddenCarriers;
-  if (!onceEdited.has('once-keep') || !s.deleteOriginal) $('once-keep').checked = !s.deleteOriginal;
-  $('once-keep').disabled = !s.deleteOriginal;
-  $('once-keep').title = s.deleteOriginal ? '' : '默认保留。只有在设置中开启删除原始压缩包后才可调整。';
+  if (!onceEdited.has('once-keep')) $('once-keep').checked = !s.deleteOriginal;
+  $('once-keep').disabled = false;
+  $('once-keep').title = '';
   $('limit-summary').textContent = '最多 ' + s.recursiveDepth + ' 层 · ' + s.recursiveLimit + ' 个内层包 · ' +
     (s.nestedBudgetMiB ? s.nestedBudgetMiB + ' MiB' : '无额外体积上限');
   updateDestination();
@@ -164,7 +170,7 @@ function updateFoldSummaries() {
       summary.textContent = vaultLoaded ? vault.length + ' 条记录' : '当前账号的密码';
     } else if (card.querySelector('#set-recursive')) {
       summary.textContent = (s.recursiveExtract ? s.recursiveDepth + ' 层 · ' + s.recursiveLimit +
-        ' 个包' + (s.cleanupNested ? ' · 清理中间包' : '') : '递归关闭') +
+        ' 个包' + (s.cleanupNested ? ' · 清理中间包' : '') : '未开启内层解压') +
         (s.deleteOriginal ? ' · 全部成功后删除原包' : ' · 保留原包');
     } else {
       summary.textContent = (s.autoPassword ? '自动尝试开启' : '自动尝试关闭') +
@@ -207,7 +213,8 @@ $('preview-files').onclick = async () => {
   $('preview-files').disabled = true;
   try {
     const dest = $('extract-dest').value.trim();
-    if (cfg?.canRequestAccess && !await ensureExtractAccess([path], dest, false)) return;
+    // 预览只验证压缩包读取权限，不提前申请目标目录/写入权限。
+    if (cfg?.canRequestAccess && !await ensureAccess({files:[path]})) return;
     if (!listing || path !== currentExtractPath() || dest !== $('extract-dest').value.trim()) return;
     const r = await api('/api/preview','POST',{path, dest,
       codepage:$('codepage').value,...cachedPasswordFor(path),...selection},60000);

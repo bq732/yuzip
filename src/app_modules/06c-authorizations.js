@@ -72,8 +72,10 @@ async function withGrantControls(work) {
   try {
     return await work();
   } catch (e) {
-    if (!pickerCancelled(e)) {
-      const message = grantUnavailable(e) ? grantHelp : e.msg || e.message || '未能完成授权，请刷新列表后重试';
+    if (authorizationCancelled(e) || !pickerCancelled(e)) {
+      const message = grantUnavailable(e) ? grantHelp :
+        authorizationCancelled(e) ? authorizationFailure(e).message :
+          e.msg || e.message || '未能完成授权，请刷新列表后重试';
       $('grant-status').textContent = message;
       if (/本次保留原包/.test(message)) showAlert('无法删除原始压缩包', message);
       else toast(message);
@@ -108,13 +110,31 @@ function grantResult(res) {
   return []; // 关闭和取消都不应触发旧选择器
 }
 
+// 授权被拒绝/取消是操作失败而非普通选择器取消，不能静默吞掉提示。
+function authorizationFailure(res, fallback = '未获得授权，已取消授权') {
+  const raw = res && (res.msg || res.message);
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  const generic = !text || /^(cancel+ed?|abort(ed)?|deny|denied|拒绝|取消|用户取消|用户取消授权)$/i.test(text);
+  const err = new Error(generic ? fallback : text);
+  err.authDenied = true;
+  if (res && res.code != null) err.code = res.code;
+  return err;
+}
 async function requestPath(path, shared = false) {
   const method = shared ? 'authorizeSharedFile' : 'authorizeUserFile';
   if (typeof app[method] !== 'function') throw Error(grantHelp);
-  const res = await app[method](grantPath(path));
+  const target = grantPath(path);
+  let res;
+  try {
+    res = await app[method](target);
+  } catch (e) {
+    if (e?.code === 1000701) throw e;  // 新目录不存在，留给调用方回退父目录
+    throw authorizationFailure(e);
+  }
+  if (res?.code != null && res.code !== 0) throw authorizationFailure(res);
   // 兼容返回布尔值的旧桥及返回路径数组的新宿主，最终以服务端复核为准。
   const paths = grantResult(res);
-  if (res?.data !== true && !paths.includes(path)) throw Error('未获得授权，本次操作已停止');
+  if (res?.data !== true && !paths.includes(target)) throw authorizationFailure(res);
 }
 
 async function addGrant(shared) {
@@ -166,14 +186,32 @@ async function ensureAccess({files = [], sources = [], dirs = [], picked = false
     const result = await readAuthorizations();
     const roots = new Set(dirs.map(grantPath));
     const inputs = [...new Set([...files, ...sources].map(grantPath))];
+    const fileInputs = new Set(files.map(grantPath));
+    const sourceInputs = new Set(sources.map(grantPath));
     if (output) {
       const path = grantPath(output);
       if (!covered(path)) roots.add(output.endsWith('/') ? path : parentPath(path));
     }
-    for (const p of files) {
+    for (const p of fileInputs) {
       const parent = parentPath(p);
       if (legacy || remove || looksLikeSplitVolume(p) || /\.(r|z)\d{2,}$/i.test(p)) roots.add(parent);
     }
+    // 文件统一直接申请所在目录：不再单独申请单文件权限，避免检查后马上再补申请父目录。
+    const isFileInput = p => {
+      if (fileInputs.has(p)) return true;
+      if (!sourceInputs.has(p)) return false;
+      const stat = typeof sourceStats !== 'undefined' ? sourceStats[p] : null;
+      if (stat && typeof stat.dir === 'boolean') return !stat.dir;
+      const name = p.slice(p.lastIndexOf('/') + 1);
+      return /\.[^./]+$/.test(name);
+    };
+    const inputTarget = p => {
+      if (!isFileInput(p)) return p;
+      const parent = parentPath(p);
+      if (!parent || /^\/vol\d+$/.test(parent))
+        throw Error('不能自动申请整个存储卷，请先在设置中管理目录授权');
+      return parent;
+    };
     let changed = false;
     const obtain = async (path, newDirectory = false) => {
       if (!result.available) throw Error(grantHelp);
@@ -199,29 +237,18 @@ async function ensureAccess({files = [], sources = [], dirs = [], picked = false
       await sync();
       if (![...roots].every(covered)) throw Error('未确认目标目录授权，请在设置中核对');
       const missing = inputs.filter(p => !covered(p));
-      let verified = await verifyPaths(missing, picked ? 'verify' : 'check-files');
+      const verified = await verifyPaths(missing, picked ? 'verify' : 'check-files');
       const pending = missing.filter(p => !verified.has(p));
-      if (!picked && !legacy) {
-        // 批量粘贴同目录下的多个压缩包时只申请一次，已通过单文件检查的除外。
-        const counts = new Map();
-        for (const p of pending) {
-          if (files.includes(p)) counts.set(parentPath(p), (counts.get(parentPath(p)) || 0) + 1);
-        }
-        const requestedInputs = new Set();
-        for (const p of pending) {
-          const parent = parentPath(p);
-          requestedInputs.add(counts.get(parent) > 1 && !/^\/vol\d+$/.test(parent) ? parent : p);
-        }
-        for (const p of requestedInputs) await obtain(p);
-        await sync();
-        verified = await verifyPaths(pending.filter(p => !covered(p)));
+      const targets = [...new Set(pending.map(inputTarget))].sort((a,b)=>a.length-b.length);
+      const requestedInputs = [];
+      for (const path of targets) {
+        if (covered(path) || requestedInputs.some(root => coversDirectory(root, path))) continue;
+        await obtain(path);
+        requestedInputs.push(path);
       }
-      // 仅当系统无法验证单文件 ACL 或实际为分卷时才补申请所在目录。
-      const remaining = pending.filter(p => !covered(p) && !verified.has(p));
-      const parents = new Set(remaining.map(parentPath));
-      for (const path of parents) await obtain(path);
       await sync();
-      if (![...parents].every(covered)) throw Error('未确认所在目录授权，请在设置中核对');
+      if (!pending.every(covered) || !requestedInputs.every(covered))
+        throw Error('未确认所在目录授权，请在设置中核对');
       if (remove) await verifyPaths(files, 'check-delete');
       return true;
     } finally { await sync(); }
