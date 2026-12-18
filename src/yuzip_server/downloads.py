@@ -217,7 +217,7 @@ def _download_view(uid, state):
             error = state.get("providerErrors", {}).get(rule["provider"], error)
         result.append({**{k: v for k, v in rule.items() if k != "seen"},
                        "checked": checked, "error": error})
-    view = {"connected": state["connected"], "rules": result,
+    view = {"connected": state["connected"], "sessionSaved": "providerErrors" in state, "rules": result,
             "providerErrors": dict(state.get("providerErrors", {})), "loginError": state.get("loginError", "")}
     with _DOWNLOAD_GUARD:
         previous = _DOWNLOAD_VIEWS.get(uid, {})
@@ -254,17 +254,25 @@ def download_action(uid, data):
                     _save_downloads(uid, state)
                     _download_view(uid, state)
                     raise
-                state["connected"] = True
+                state["connected"] = len(state["providerErrors"]) < len(sources.PROVIDERS)
             else:
                 sources.disconnect(uid)
         elif action == "probe":
-            if not state["connected"]:
+            if "providerErrors" not in state:
                 raise ValueError("请先连接当前飞牛账号")
             provider = data.get("provider")
             if provider not in tuple(sources.PROVIDERS):
                 raise ValueError("请选择下载器")
-            count = sources.probe(uid, provider)
+            try:
+                count = sources.probe(uid, provider)
+            except ValueError as exc:
+                if provider in state["providerErrors"]:
+                    state["providerErrors"][provider] = str(exc)
+                    _save_downloads(uid, state)
+                    _download_view(uid, state)
+                raise
             if state["providerErrors"].pop(provider, None):
+                state["connected"] = True
                 for rule in rules:
                     if rule["provider"] == provider:
                         _DOWNLOAD_STATUS.pop((uid, rule["id"]), None)

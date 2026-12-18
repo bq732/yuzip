@@ -1,4 +1,5 @@
 """飞牛下载联动回归。模拟下载器接口，使用真实队列和解压器，不访问 NAS。"""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -234,7 +235,7 @@ class DownloadTest(unittest.TestCase):
             self.action("check", id=rid)
             denied.assert_called_once_with(str(path), self.uid)
             submit.assert_not_called()
-        with patch.object(api, "fncli", side_effect=[{"authorized": True}, {"list": []}]):
+        with patch.object(api, "fncli", side_effect=[{"list": []}, {"authorized": True}]):
             self.assertFalse(self.action("probe", provider="baidu")["providerErrors"])
 
     def test_both_without_user_scope(self):
@@ -269,24 +270,76 @@ class DownloadTest(unittest.TestCase):
             submit.assert_called_once()
         self.assertFalse(self.action("connect", code="full")["providerErrors"])
 
-    def test_baidu_only_rejected_route(self):
+    def test_empty_download_center_with_baidu_denied(self):
         login = dict(uid=None, token_persisted=True, refresh_token_persisted=True)
-        replies = [login, ValueError("下载中心未授权"), ValueError(api.BAIDU_ROUTE), None]
+        for empty in ({"stats": {}}, {}, {"tasks": None}, {"body": {"stats": {"dl_speed": 0}}},
+                      {"data": {"rsp": {"code": 200, "body": {"tasks": []}}}}):
+            with patch.object(api, "fncli", side_effect=[login, empty, ValueError(api.BAIDU_ROUTE)]):
+                view = self.action("connect", code="new")
+                self.assertTrue(view["connected"])
+                self.assertEqual(list(view["providerErrors"]), ["baidu"])
+        with patch.object(api, "fncli", return_value={"stats": {}}):
+            rid = self.add()
+        self.report(self.archive(self.source))
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            submit.assert_called_once()
+
+    def test_fnos_envelopes_and_incomplete_snapshots(self):
+        self.report(self.archive(self.source))
+        raw = json.dumps({"tasks": self.rows}, ensure_ascii=False)
+        block = {"data": raw, "total_size": len(raw.encode()), "offset": 0}
+        for response in ({"data": {"block": block}}, {"data": {"body": raw}}, {"tasks": {"1": self.rows[0]}},
+                         {"rsp": {"code": 200, "body": {"tasks": self.rows}}}):
+            with patch.object(api, "fncli", return_value=response):
+                self.assertEqual(list(api.completed_tasks(self.uid, "fnos").values()), self.rows)
+        rid = self.add()
+        before = Path(dl._download_store(self.uid)).read_bytes()
+        for malformed in ({"block": dict(block, offset=1)}, {"block": dict(block, total_size=1)},
+                          {"code": 403, "body": {}}, {"result": "fail", "data": {"stats": {}}},
+                          {"body": {"errors": ["secret"]}}, {"secret": "private"}, {"tasks": ["secret"]},
+                          {"tasks": {"1": {"id": 2}}}, {"stats": {}, "error_code": 403},
+                          {"tasks": [{"name": "secret"}]}, None):
+            with patch.object(api, "fncli", return_value=malformed):
+                error = self.action("check", id=rid)["rules"][0]["error"]
+                self.assertTrue(error)
+                self.assertNotIn("secret", error)
+                self.assertEqual(before, Path(dl._download_store(self.uid)).read_bytes())
+
+    def test_rejected_routes_keep_session_for_retry(self):
+        login = dict(uid=None, token_persisted=True, refresh_token_persisted=True)
+        replies = [login, {"unexpected": 1}, ValueError(api.BAIDU_ROUTE)]
         with patch.object(api, "fncli", side_effect=replies) as calls:
-            with self.assertRaisesRegex(ValueError, "403"):
-                self.action("connect", code="limited")
-            self.assertEqual(calls.call_args.args, (self.uid, "logout"))
+            self.action("connect", code="limited")
+            self.assertEqual(calls.call_count, 3)
         view = self.action("list")
         self.assertFalse(view["connected"])
-        self.assertIn("403", view["loginError"])
+        self.assertTrue(view["sessionSaved"])
+        self.assertIn("403", view["providerErrors"]["baidu"])
+        self.assertIn("格式", view["providerErrors"]["fnos"])
+        with self.assertRaises(ValueError):
+            self.add()
+        recovered = self.action("probe", provider="fnos")
+        self.assertTrue(recovered["connected"])
+        self.assertEqual(list(recovered["providerErrors"]), ["baidu"])
+        self.assertFalse(self.action("disconnect")["sessionSaved"])
+
+    def test_baidu_route_diagnostics(self):
+        for status, hint in ((ValueError(api.BAIDU_ROUTE), "均返回 403"), ({"authorized": True}, "fileTask/list"),
+                             ({"authorized": False}, "重新登录")):
+            with patch.object(api, "fncli", side_effect=[ValueError(api.BAIDU_ROUTE), status]):
+                with self.assertRaisesRegex(ValueError, hint):
+                    self.action("probe", provider="baidu")
+        with patch.object(api, "fncli", side_effect=[{"list":[]}, ValueError(api.BAIDU_ROUTE)]):
+            self.assertEqual(self.action("probe", provider="baidu")["probeCount"], 0)
 
     def test_probe_does_not_consume_tasks(self):
         rid = self.add("baidu")
         before = Path(dl._download_store(self.uid)).read_bytes()
-        with patch.object(api, "fncli", side_effect=[{"authorized": True}, {"list": [{"id":1, "status":5}]}]):
+        with patch.object(api, "fncli", side_effect=[{"list": [{"id":1, "status":5}]}, {"authorized": True}]):
             self.assertEqual(self.action("probe", provider="baidu")["probeCount"], 1)
         for reply in ({"authorized": False}, {"code": 2000}, {"errno": -6}):
-            with patch.object(api, "fncli", return_value=reply), self.assertRaisesRegex(ValueError, "重新登录"):
+            with patch.object(api, "fncli", side_effect=[{"list":[]}, reply]), self.assertRaisesRegex(ValueError, "重新登录"):
                 self.action("probe", provider="baidu")
         self.assertEqual(before, Path(dl._download_store(self.uid)).read_bytes())
         self.assertEqual(rid, self.action("list")["rules"][0]["id"])

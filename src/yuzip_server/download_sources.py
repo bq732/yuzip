@@ -13,8 +13,8 @@ DOWNLOAD_SCOPES = ("trim.download.all", "trim.baidu_netdisk.all")
 CLI_PATH = os.path.join(config.APPDEST, "bin", "fnos-cli")
 DOWNLOAD_VAR = os.path.dirname(settings.SETTINGS_FILE) or "."
 BAIDU_LOGIN = "百度账号授权失效，请在飞牛的百度网盘应用中重新登录，再检查连接"
-BAIDU_ROUTE = ("飞牛网关拒绝百度网盘请求（403）。请重新授权百度网盘权限，"
-               "若已勾选，请检查系统版本是否已开放 /app-baidu-netdisk 路由")
+BAIDU_ROUTE = ("飞牛网关拒绝百度网盘任务查询（403）。若已勾选百度网盘，请点「检测百度网盘」"
+               "核对账号状态和任务接口，无需授予其他权限")
 
 
 def _cli_failure(command, stderr):
@@ -104,9 +104,7 @@ def exchange_code(uid, code):
                     _fnos_tasks(uid)
             except ValueError as exc:
                 errors[provider] = str(exc)
-        if len(errors) == len(PROVIDERS):
-            raise ValueError("请至少授权一个可用的下载器。\n" + "\n".join(
-                PROVIDERS[key] + " · " + error for key, error in errors.items()))
+        # 换码已成功，任务接口故障不能丢弃会话。允许分别重试。
         return errors
     except ValueError:
         disconnect(uid)
@@ -144,14 +142,39 @@ def _baidu_error(data):
             raise ValueError(BAIDU_ROUTE)
 
 
+def _baidu_status(uid):
+    status = fncli(uid, "baidu-netdisk", "status")
+    _baidu_error(status)
+    if not isinstance(status, dict) or status.get("authorized") is not True:
+        raise ValueError(BAIDU_LOGIN)
+
+
 def probe(uid, provider):
-    """手动检测，不改变监控基线或触发解压。"""
-    if provider == "baidu":
-        status = fncli(uid, "baidu-netdisk", "status")
-        _baidu_error(status)
-        if not isinstance(status, dict) or status.get("authorized") is not True:
-            raise ValueError(BAIDU_LOGIN)
-    return len(completed_tasks(uid, provider))
+    """分别验证百度任务列表和登录状态。仅手动检测时额外查询账号状态。"""
+    if provider != "baidu":
+        return len(completed_tasks(uid, provider))
+    try:
+        count = len(completed_tasks(uid, provider))
+    except ValueError as exc:
+        if str(exc) != BAIDU_ROUTE:
+            raise
+        try:
+            _baidu_status(uid)
+        except ValueError as status_error:
+            if str(status_error) == BAIDU_ROUTE:
+                raise ValueError("百度网盘任务和账号状态接口均返回 403。请核对雨压缩的 Agent 授权中是否"
+                                 "已启用百度网盘。若已启用，请向飞牛反馈网关对 /app-baidu-netdisk "
+                                 "的访问被拒绝，无需增加其他权限") from None
+            raise ValueError("百度网盘任务接口返回 403，账号状态检测失败。%s" % status_error) from None
+        raise ValueError("百度账号状态正常，但飞牛网关拒绝任务列表（403）。请向飞牛反馈 "
+                         "/app-baidu-netdisk/api/v1/fileTask/list 被拒绝") from None
+    try:
+        _baidu_status(uid)
+    except ValueError as exc:
+        if str(exc) != BAIDU_ROUTE:
+            raise
+        # 账号信息查询被拒绝不影响已验证可读的任务接口。
+    return count
 
 
 def _baidu_tasks(uid, task_id=None):
@@ -168,8 +191,60 @@ def _baidu_tasks(uid, task_id=None):
     raise ValueError("百度网盘历史任务过多，请先清理已完成记录")
 
 
+def _fnos_payload(value):
+    """兼容 CLI 已解包的响应和下载中心的多层业务封装。只解析已知字段。"""
+    for _ in range(8):
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except (ValueError, RecursionError):
+                raise ValueError("下载中心返回的任务数据不是完整的 JSON") from None
+            continue
+        if not isinstance(value, dict):
+            return value
+        if (value.get("errors") or value.get("errs") or value.get("error") or value.get("success") is False
+                or str(value.get("error_code", 0)) != "0"
+                or value.get("result", "succ") != "succ"
+                or str(value.get("code", 0)) not in ("0", "200")
+                or str(value.get("errno", 0)) != "0"):
+            raise ValueError("下载中心报告错误，未更新记录")
+        if "tasks" in value or "files" in value:
+            return value
+        if "block" in value:
+            block = value["block"]
+            if not isinstance(block, dict) or not isinstance(block.get("data"), str):
+                raise ValueError("无法识别下载中心数据块")
+            if (_download_number(block.get("offset", 0)) != 0 or
+                    ("total_size" in block and _download_number(block["total_size"]) != len(block["data"].encode()))):
+                raise ValueError("下载中心返回的数据块不完整，未更新记录")
+            value = block["data"]
+            continue
+        key = next((k for k in ("body", "rsp", "data") if k in value), None)
+        if not key:
+            return value
+        value = value[key]
+    raise ValueError("下载中心任务数据嵌套过深")
+
+
 def _fnos_tasks(uid):
-    return _task_list(fncli(uid, "download", "ls"), ("tasks",))
+    value = _fnos_payload(fncli(uid, "download", "ls"))
+    if isinstance(value, dict):
+        # task.query 的 tasks 是可选字段。空队列可能只返回 stats 或空对象。
+        if value.get("tasks") is None and (not value or "tasks" in value or isinstance(value.get("stats"), dict)):
+            return []
+        rows = value.get("tasks")
+        # 兼容按任务 ID 索引的快照，不能把任意对象当成任务。
+        if isinstance(rows, dict) and all(isinstance(row, dict) and row.get("id") is not None
+                                          and str(row["id"]) == key for key, row in rows.items()):
+            rows = list(rows.values())
+    else:
+        rows = value
+    if isinstance(rows, list) and all(isinstance(row, dict) and "id" in row for row in rows):
+        return rows
+    # 仅返回类型和数量，避免在报错中回显文件名、账号或链接。
+    shape = ("对象含 %d 个字段，缺少 tasks" % len(value) if isinstance(value, dict) and "tasks" not in value
+             else "tasks 类型 %s" % type(rows).__name__)
+    raise ValueError("下载中心已响应，但任务列表格式无法识别（%s）。未更新监控记录" % shape)
 
 
 def completed_tasks(uid, provider):
@@ -263,7 +338,7 @@ def _fnos_files(uid, row):
         return
     if _download_number(row["id"]) <= 0:
         return
-    files = _task_list(fncli(uid, "download", "files", str(row["id"])), ("files", "body"))
+    files = _task_list(_fnos_payload(fncli(uid, "download", "files", str(row["id"]))), ("files",))
     for file in files:
         if str(file.get("priority", 1)) == "0" or str(file.get("progress")) not in ("1", "1.0"):
             continue

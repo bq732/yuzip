@@ -54,9 +54,13 @@ const path = require('node:path');
         if (name === 'api/downloads') {
           const arg = r.request().postDataJSON();
           if (arg.action === 'authorize') return r.fulfill({json:{ok:true,url:loginURL}});
-          if (arg.action === 'connect') connected = true;
+          if (arg.action === 'connect') {
+            obj.sessionSaved = true;
+            obj.providerErrors = {fnos:'任务列表格式无法识别',baidu:'网关拒绝访问（403）'};
+          }
           if (arg.action === 'probe') {
             assert.equal(arg.provider, 'baidu');
+            connected = true;
             obj.probeCount = 7;
           }
           if (arg.action === 'save') {
@@ -569,8 +573,13 @@ const path = require('node:path');
     assert.match(await page.innerText('#download-consent'),/飞牛 AI Agent.*按需勾选.*无需授予其他权限/);
     await page.fill('#download-code','test-code');
     await page.click('#download-connect');
+    await page.waitForSelector('#download-alert:visible');
+    assert.match(await page.textContent('#download-alert'),/会话已保存[\s\S]*任务列表格式[\s\S]*403/);
+    assert.equal(await page.isVisible('#download-new'),false);
+    assert.equal(await page.isVisible('#download-logout'),true);
     await page.click('#download-test-baidu');
     await page.waitForFunction(() => document.querySelector('#download-notice').textContent.includes('7 条已完成'));
+    assert.equal(await page.isVisible('#download-alert'),false);
     await page.click('#download-new');
     await pick('#download-pick-source',['/vol1/收件']);
     const beforeSave = asked.length;

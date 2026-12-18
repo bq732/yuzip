@@ -21,10 +21,10 @@ function hideDownloadLogin() {
   $('download-url').removeAttribute('href');
 }
 
-function renderDownloads({connected, rules = [], providerErrors = {}, revision, loginError}) {
+function renderDownloads({connected, sessionSaved = connected, rules = [], providerErrors = {}, revision, loginError}) {
   downloadRevision = revision || 'initial';
-  $('download-test-baidu').hidden = !connected;
-  $('download-test-fnos').hidden = !connected;
+  $('download-test-baidu').hidden = !sessionSaved;
+  $('download-test-fnos').hidden = !sessionSaved;
   const available = [];
   for (const option of $('download-provider').options) {
     option.disabled = !!providerErrors[option.value];
@@ -34,15 +34,18 @@ function renderDownloads({connected, rules = [], providerErrors = {}, revision, 
   $('download-available').textContent = '当前可用 · ' + available.join('、') + '（查看其他下载器状态）';
   $('download-unavailable').textContent = Object.entries(providerErrors)
     .map(([key, error]) => downloadNames[key] + ' · ' + error).join('\n');
-  $('download-new').hidden = $('download-logout').hidden = !connected;
-  $('download-auth').textContent = connected || loginError ? '重新授权' : '连接飞牛账号';
+  $('download-new').hidden = !connected;
+  $('download-logout').hidden = !sessionSaved;
+  $('download-auth').textContent = sessionSaved || loginError ? '重新授权' : '连接飞牛账号';
   const failures = rules.filter(r => r.enabled && r.error);
   const warnings = new Set(failures.map(r => downloadNames[r.provider] + ' · ' + r.error));
-  const alert = loginError || [...warnings].join('\n');
+  const pending = sessionSaved && !connected;
+  const alert = pending ? '授权会话已保存，两个下载器暂时都无法查询。可点击下方检测按钮分别重试。\n' +
+    $('download-unavailable').textContent : loginError || [...warnings].join('\n');
   if ($('download-alert').textContent !== alert) $('download-alert').textContent = alert;
   $('download-summary').textContent = connected
     ? rules.filter(r => r.enabled && !r.error).length + ' 项已启用' + (failures.length ? ' · ' + failures.length + ' 项异常' : '')
-    : loginError ? '请重新授权' : '未连接';
+    : pending ? '等待检测' : loginError ? '请重新授权' : '未连接';
   if (!connected) $('download-form').hidden = true;
   const list = $('download-list');
   list.replaceChildren();
@@ -51,7 +54,7 @@ function renderDownloads({connected, rules = [], providerErrors = {}, revision, 
     const title = document.createElement('strong');
     const name = downloadNames[rule.provider];
     title.textContent = [name, rule.recursive ? '含子目录' : '仅本层',
-      rule.enabled ? (!connected ? '等待授权' : rule.error ? '检查失败' : '已启用') : '已暂停'].join(' · ');
+      rule.enabled ? (rule.error ? '检查失败' : connected ? '已启用' : '等待授权') : '已暂停'].join(' · ');
     const paths = document.createElement('p');
     paths.className = 'download-path';
     paths.textContent = rule.source + '\n→ ' + (rule.dest || '各压缩包所在目录');
