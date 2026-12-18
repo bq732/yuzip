@@ -122,7 +122,8 @@ const path = require('node:path');
       }
       if (name === 'host.html') return r.fulfill({contentType:'text/html',
         body:'<!doctype html><style>body{margin:0;background:#ff0044}iframe{display:block;border:0;width:100vw;height:100vh}</style>' +
-          '<iframe name="app" src="index.html?startup&slowHost&mobileHost=1"></iframe>'});
+          '<iframe name="app" style="color-scheme:' + (url.searchParams.has('dark') ? 'dark' : 'light') +
+          '" src="index.html?startup&slowHost&mobileHost=1"></iframe>'});
       if (name === 'vendor/trimjs.js') return r.fulfill({
         contentType:'application/javascript',
         body:`export class TrimApp {
@@ -207,11 +208,12 @@ const path = require('node:path');
     await page.setViewportSize({width:1280,height:800});
     await page.goto('http://yuzip.test/index.html?startup&slowHost');
     await page.waitForFunction(() => window.reads?.length && document.documentElement.dataset.uiStyle === 'glass');
-    await initial(['dark','flat','glass','flat']);
+    assert(await page.isHidden('#theme-toggle'));
     await page.evaluate(() => {
       window.change('dark');
       window.reads.forEach(resolve => resolve({theme:'light'}));
     });
+    await initial(['dark','flat','glass','flat']);
     assert.equal(await page.getAttribute('html','data-theme'),'dark');
     await page.evaluate(() => localStorage.setItem('com.yu.yuzip.theme','dark'));
     settings.navStyle = 'glass';
@@ -220,8 +222,35 @@ const path = require('node:path');
     await initial(['dark','flat','glass','flat']);
     assert.equal(await page.evaluate(() => window.themeReads || 0),0);
     await page.evaluate(() => localStorage.removeItem('com.yu.yuzip.theme'));
-    // 嵌入窗口的桥接超时也要显示界面；等到返回时仍以飞牛为准。
+    // 在宿主响应前采样真正的 iframe 画布。透明 CSS 在内外 color-scheme 不同时仍可能被补成黑白底。
+    const hostBackgroundVisible = async () => {
+      const shot = (await page.screenshot({clip:{x:7,y:7,width:3,height:3}})).toString('base64');
+      return page.evaluate(async encoded => {
+        const img = new Image();
+        img.src = 'data:image/png;base64,' + encoded;
+        await img.decode();
+        const ctx = document.createElement('canvas').getContext('2d');
+        ctx.drawImage(img,0,0);
+        const [r,g,b] = ctx.getImageData(1,1,1,1).data;
+        return r > 230 && g < 30 && b < 100;
+      }, shot);
+    };
     await page.setViewportSize({width:390,height:844});
+    for (const theme of ['light','light','dark','dark']) {
+      // 设备配色故意与宿主相反，同时覆盖关闭期间切换、同主题反复重开两种情况。
+      await page.emulateMedia({colorScheme:theme === 'dark' ? 'light' : 'dark'});
+      await page.goto('http://yuzip.test/host.html?' + theme);
+      const app = page.frame({name:'app'});
+      await app.waitForFunction(() => window.reads?.length);
+      assert(await app.isHidden('#theme-toggle'), '飞牛回复前不应展示上次的界面');
+      assert(await hostBackgroundVisible(), '启动画布遮挡了飞牛背景 ' + theme);
+      await app.evaluate(theme => window.reads.forEach(resolve => resolve({theme})),theme);
+      await app.waitForFunction(() => !!window.firstFrame);
+      assert.deepEqual(await app.evaluate(() => window.firstFrame),[theme,'flat','glass','glass']);
+      assert.equal(await app.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme')),theme);
+    }
+    console.log('PASS transparent startup and first visible frame after theme changes and repeated opens');
+    // 嵌入窗口的桥接超时也要显示界面；等到返回时仍以飞牛为准。
     await page.goto('http://yuzip.test/host.html');
     const frame = page.frame({name:'app'});
     await frame.waitForFunction(() => window.reads?.length);

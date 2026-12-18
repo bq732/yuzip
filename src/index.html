@@ -3,22 +3,30 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="light dark">
+<style>
+  /* 放在外部样式之前。内外配色不一致时浏览器会给透明 iframe 补白底或黑底。 */
+  html[data-starting] body { display:none }
+  html:root[data-starting="frame"] { background:transparent; color-scheme:var(--frame-scheme,light dark) }
+  html[data-starting="window"]:not([data-theme]) { background:Canvas; color:CanvasText; color-scheme:light dark }
+</style>
 <link rel="modulepreload" href="vendor/trimjs.js">
 <link rel="modulepreload" href="app.js">
 <script>
   (() => {
     const root = document.documentElement;
     if (window === window.top) root.dataset.starting = 'window';
+    else if (window.frameElement) {
+      // 只用于加载期间匹配嵌入元素的画布，不据此决定应用主题。跨域时 frameElement 为 null。
+      const scheme = getComputedStyle(window.frameElement).colorScheme;
+      if (scheme) root.style.setProperty('--frame-scheme', scheme);
+    }
     try {
       for (const key of ['navStyle', 'uiStyle']) {
         const style = localStorage.getItem('com.yu.yuzip.' + key);
         if (style === 'flat' || style === 'glass') root.dataset[key] = style;
       }
       const mode = localStorage.getItem('com.yu.yuzip.theme');
-      const color = mode === 'dark' || mode === 'light' ? mode
-        : localStorage.getItem('com.yu.yuzip.hostTheme');
-      if (color === 'dark' || color === 'light') root.dataset.theme = color;
+      if (mode === 'dark' || mode === 'light') root.dataset.theme = mode;
     } catch {}
 
     // 与模块并行。即使旧模板加载新模块失败，也能独立发现升级并保留文件关联参数。

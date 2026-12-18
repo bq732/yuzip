@@ -169,7 +169,7 @@ window.addEventListener('pageshow', (e) => {
 });
 
 // —— 职责：飞牛主题同步与固定偏好 ——
-// 跟随模式先复用浏览器最近一次确认的飞牛底色，当前宿主返回后再校正。
+// 跟随模式每次打开都以本次飞牛主题为准，旧底色仅供桥接不可用时兜底。
 const themeChoices = {
   auto: ['跟随系统', 'M17.45 12a5.45 5.45 0 1 1-10.9 0 5.45 5.45 0 1 1 10.9 0ZM3 9A9.5 9.5 0 0 1 19 5.6M19 2.3v3.6h-3.6M21 15a9.5 9.5 0 0 1-16 3.4M5 21.7v-3.6h3.6'],
   dark: ['固定深色', 'M20 15A9 9 0 0 1 9 3a9 9 0 1 0 11 12Z'],
@@ -181,18 +181,22 @@ let themeMode = 'auto', hostTheme = null, themeSeq = 0;
 try {
   const saved = localStorage.getItem(themeKey);
   if (Object.hasOwn(themeChoices, saved)) themeMode = saved;
-  const last = localStorage.getItem(hostThemeKey);
-  if (last === 'dark' || last === 'light') hostTheme = last;
 } catch {}
 // 首次读取可能被 pageshow、前后台切换或主题事件替代，只接受最新结果。
 let finishFirstTheme;
 const firstTheme = new Promise(resolve => { finishFirstTheme = resolve; });
 async function waitForFirstTheme() {
   if (themeMode === 'auto' && !hostTheme) {
-    // 仅第一次且没有底色提示时给宿主一个短暂的响应窗口。
-    const timer = setTimeout(finishFirstTheme, 150);
+    // 宿主可能在应用关闭期间换过主题。正常回复即显示，不等业务设置。
+    const timer = setTimeout(finishFirstTheme, 800);
     await firstTheme;
     clearTimeout(timer);
+    if (!hostTheme && themeMode === 'auto') {
+      try {
+        const last = localStorage.getItem(hostThemeKey);
+        if (last === 'dark' || last === 'light') hostTheme = last;
+      } catch {}
+    }
   }
   drawTheme();
 }
@@ -247,6 +251,7 @@ $('theme-toggle').onclick = () => {
 window.addEventListener('storage', event => {
   if (event.key !== themeKey && event.key !== null) return;
   themeMode = Object.hasOwn(themeChoices, event.newValue) ? event.newValue : 'auto';
+  if (themeMode !== 'auto') finishFirstTheme();
   drawTheme();
   refreshHostTheme();
 });
@@ -260,7 +265,12 @@ refreshHostTheme();
 if (deviceScheme?.addEventListener) deviceScheme.addEventListener('change', refreshHostTheme);
 else deviceScheme?.addListener?.(refreshHostTheme);
 window.addEventListener('focus', refreshHostTheme);
-window.addEventListener('pageshow', refreshHostTheme);
+// 仅跳过首次加载自带的 pageshow，避免作废首个回复。移动端恢复时未必带 persisted 标志。
+let firstPageShow = true;
+window.addEventListener('pageshow', event => {
+  if (!firstPageShow || event.persisted) refreshHostTheme();
+  firstPageShow = false;
+});
 window.addEventListener('pagehide', () => { ++themeSeq; });
 document.addEventListener('resume', refreshHostTheme);
 document.addEventListener('visibilitychange', refreshHostTheme);

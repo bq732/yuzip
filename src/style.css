@@ -133,11 +133,8 @@
 :root:not([data-theme-mode="auto"]) .half-disc{display:none}
 @media(max-width:640px){.topbar:has(#theme-toggle){position:static}}
 
-/* 模块和样式表下载期间只绘制底色，避免默认控件先出现并触发颜色过渡。 */
-html[data-starting] body { display:none }
+/* 首帧的隐藏与嵌入窗口底色在 index.html 里先于外部样式生效。 */
 html[data-starting="window"] { background:var(--bg); color:var(--muted) }
-html[data-starting="window"]:not([data-theme]) { background:Canvas; color:CanvasText; color-scheme:light dark }
-html[data-starting="frame"] { background:transparent; color-scheme:light dark }
 html[data-starting]::before {
   content:"正在加载雨压缩…"; position:fixed; inset:0; display:grid; place-items:center;
   font:14px system-ui,sans-serif; visibility:hidden; animation:startup-wait 0s .6s forwards;
