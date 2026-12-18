@@ -251,7 +251,7 @@ def _settings_ui_autosave_contract():
 check("settings UI auto-save on change", _settings_ui_autosave_contract)
 
 
-# ---------- 自动密码：当前输入按设定编码、密码库 UTF-8 ----------
+# ---------- 自动密码：当前输入与密码库条目按各自设定编码尝试 ----------
 def _candidate_encoding():
     server.vault_remember(3100, "密码甲", "a")
     server.vault_remember(3100, "密码乙", "b")
