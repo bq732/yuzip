@@ -2169,6 +2169,7 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
   downloadRevision = revision || 'initial';
   $('download-test-baidu').hidden = !sessionSaved;
   $('download-test-fnos').hidden = !sessionSaved;
+  $('download-diagnostics').hidden = !sessionSaved;
   const available = [];
   for (const option of $('download-provider').options) {
     option.disabled = !!providerErrors[option.value];
@@ -2261,6 +2262,10 @@ async function refreshDownloads(request = {action:'list'}, rule) {
     if (action !== 'list') notice.textContent = '正在处理…';
     const result = await api('/api/downloads', 'POST', request, 60000);
     notice.textContent = '';
+    if (action === 'diagnose') {
+      $('download-report').textContent = result.report;
+      return;
+    }
     if (action === 'authorize') {
       const url = new URL(result.url, location.origin);
       if (url.origin !== location.origin || url.pathname !== '/signin') throw Error('授权地址无效');
@@ -2273,7 +2278,10 @@ async function refreshDownloads(request = {action:'list'}, rule) {
       $('download-login').hidden = false;
       return;
     }
-    if (action === 'connect' || action === 'disconnect') hideDownloadLogin();
+    if (action === 'connect' || action === 'disconnect') {
+      hideDownloadLogin();
+      $('download-report').textContent = '';
+    }
     if (action === 'save' || (action === 'remove' && request.id === editingDownload)) {
       $('download-form').hidden = true;
       editingDownload = '';
@@ -2311,6 +2319,10 @@ $('download-new').onclick = () => editDownload();
 $('download-cancel').onclick = () => { $('download-form').hidden = true; editingDownload = ''; };
 $('download-refresh').onclick = () => refreshDownloads();
 for (const provider of Object.keys(downloadNames)) {
+  $('download-diagnose-' + provider).onclick = () => {
+    $('download-report').textContent = '';
+    refreshDownloads({action:'diagnose',provider});
+  };
   $('download-test-' + provider).onclick = () => refreshDownloads({action:'probe',provider});
 }
 $('download-save').onclick = () => refreshDownloads({action:'save', id:editingDownload});

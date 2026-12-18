@@ -58,6 +58,10 @@ const path = require('node:path');
             if (arg.dest === '/vol2/只读') return r.fulfill({status:400,json:{ok:false,error:'输出目录不可写'}});
             return r.fulfill({json:{ok:true,verified:true}});
           }
+          if (arg.action === 'diagnose') {
+            return r.fulfill({json:{ok:true, report:arg.provider === 'baidu' ?
+              '百度网盘 · 只读诊断\n完成列表 · 1 条' : '下载中心 · 只读诊断\n任务列表共 2 条'}});
+          }
           if (arg.action === 'authorize') return r.fulfill({json:{ok:true,url:loginURL}});
           if (arg.action === 'connect') {
             obj.sessionSaved = true;
@@ -67,7 +71,7 @@ const path = require('node:path');
             assert.equal(arg.provider, 'baidu');
             connected = true;
             obj.probeCount = 7;
-            obj.probeSummary = '百度下载完成列表返回 7 条，去重后可跟踪 5 条。已跳过 重复任务 2 条';
+            obj.probeSummary = '百度下载完成列表返回 7 条，去重后确认完成 5 条。已跳过 重复任务 2 条';
           }
           if (arg.action === 'save') {
             if (arg.id) monitors = monitors.filter(m => m.id !== arg.id);
@@ -586,8 +590,15 @@ const path = require('node:path');
     assert.equal(await page.isVisible('#download-logout'),true);
     await page.click('#download-test-baidu');
     await page.waitForFunction(() => document.querySelector('#download-notice').textContent.includes('返回 7 条'));
-    assert.match(await page.textContent('#download-notice'), /可跟踪 5 条.*重复任务 2 条.*不会触发解压/);
+    assert.match(await page.textContent('#download-notice'), /确认完成 5 条.*重复任务 2 条.*不会触发解压/);
     assert.equal(await page.isVisible('#download-alert'),false);
+    await page.click('#download-diagnostics summary');
+    await page.click('#download-diagnose-baidu');
+    await page.waitForFunction(() => document.querySelector('#download-report').textContent.includes('完成列表'));
+    await page.click('#download-diagnose-fnos');
+    await page.waitForFunction(() => document.querySelector('#download-report').textContent.includes('任务列表共 2 条'));
+    assert.equal(monitors.length,0);
+    await page.click('#download-diagnostics summary');
     await page.click('#download-new');
     assert.equal(await page.isChecked('#download-follow'),false);
     assert.equal(await page.isChecked('#download-delete'),false);

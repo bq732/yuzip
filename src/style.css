@@ -1020,7 +1020,7 @@ input[type=checkbox]{accent-color:#1869e3}
 #download-panel .card-head .path-row{margin:0}
 #download-panel :is(input[type=text],input[type=password]){flex:1 1 220px;min-width:0}
 #download-panel a{color:var(--accent-ink)}
-#download-limited summary{cursor:pointer;color:var(--accent-ink);font-size:13px}
+#download-diagnostics summary,#download-limited summary{cursor:pointer;color:var(--accent-ink);font-size:13px}
 #download-consent{line-height:1.65;font-size:14px;margin:0 0 6px}
 #download-panel :is(.hint,.download-path){overflow-wrap:anywhere;white-space:pre-wrap}
 #download-notice:not(:empty){color:var(--warn)}

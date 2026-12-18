@@ -33,7 +33,8 @@ class DownloadTest(unittest.TestCase):
         self.output.mkdir()
         self.rows = []
         self.cloud = []
-        self.files = []
+        self.files = None
+        self.info = {}
         self.cli = patch.object(api, "fncli", side_effect=self.request)
         self.cli.start()
         self.addCleanup(self.cli.stop)
@@ -45,8 +46,17 @@ class DownloadTest(unittest.TestCase):
             return {"uid": int(uid), "token_persisted": True, "refresh_token_persisted": True}
         if args == ("download", "ls"):
             return {"tasks": self.rows}
+        if args[:2] == ("download", "info"):
+            return self.info[int(args[2])]
         if args[:2] == ("download", "files"):
-            return self.files
+            if self.files is not None:
+                return self.files
+            row = next(r for r in self.rows if str(r["id"]) == args[2])
+            return [dict(name=row["name"], size=row["total_size"], priority=1)]
+        if args == ("baidu-netdisk", "status"):
+            return {"authorized": True}
+        if args[:3] == ("baidu-netdisk", "task", "info"):
+            return {"list": []}
         if args[0] == "baidu-netdisk":
             self.assertEqual(args[1:7], ("task", "list", "--transfer", "download", "--state", "completed"))
             return {"list": self.cloud}
@@ -67,10 +77,12 @@ class DownloadTest(unittest.TestCase):
         return path
 
     def report(self, path, **extra):
-        row = dict(id=len(self.rows)+1, state="complete", type="aria2", save_dir=str(path.parent),
+        completed = extra.pop("completion_date", 1710100000)
+        row = dict(id=len(self.rows)+1, save_dir=str(path.parent),
                    name=path.name, total_size=path.stat().st_size)
         row.update(extra)
         self.rows.append(row)
+        self.info[row["id"]] = dict(completion_date=completed, save_path=str(path))
 
     def test_in_place_and_recursion(self):
         server.update_settings({"deleteOriginal": True}, self.uid)
@@ -96,9 +108,9 @@ class DownloadTest(unittest.TestCase):
     def test_completed_only_no_scan(self):
         rid = self.add()
         path = self.archive(self.source)
-        self.report(path, state="pausedDL")
-        self.report(path, state="downloading")
-        self.report(path, state="failed")
+        self.report(path, state="pausedDL", completion_date=0)
+        self.report(path, state="downloading", completion_date=0)
+        self.report(path, state="failed", completion_date=0)
         self.report(path, error_code=7)
         self.report(path, total_size=5)
         self.report(self.archive(self.sub))
@@ -111,10 +123,67 @@ class DownloadTest(unittest.TestCase):
         with patch.object(os, "listdir", side_effect=AssertionError("禁止扫描")), patch.object(jobs, "submit_job") as submit:
             self.action("check", id=rid)
             submit.assert_not_called()
-            self.rows[0]["state"] = "complete"
+            self.info[1]["completion_date"] = 1710100000
             self.action("check", id=rid)
             submit.assert_called_once()
             self.assertEqual(submit.call_args.args[2]["path"], str(path))
+
+    def test_fnos_unverified_state_never_submits(self):
+        rid = self.add()
+        path = self.archive(self.source)
+        for state in ("finished", "pausedUP", "complete", "uploading", "stalledUP", 4):
+            self.report(path, state=state, type="aria2", completion_date=None)
+            self.rows[-1]["completion_date"] = 12345  # 摘要不得代替详情
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            submit.assert_not_called()
+            self.info[1]["completion_date"] = 1710100000
+            self.info[1]["save_path"] = str(self.source)
+            self.assertIn("完整 NAS", self.action("check", id=rid)["rules"][0]["error"])
+            submit.assert_not_called()
+            self.info[1]["save_path"] = str(path)
+            self.action("check", id=rid)
+            submit.assert_called_once()
+
+    def test_baidu_no_directory_guessing_or_path_precedence(self):
+        rid = self.add("baidu", True)
+        path = self.archive(self.source)
+        other = self.archive(self.sub)
+        row = dict(id=17, status=5, name=path.name, size=path.stat().st_size, savePath=str(self.source))
+        self.cloud.append(row)
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            row.update(savePath=str(path), targetPath=str(other))
+            self.action("check", id=rid)
+            submit.assert_not_called()
+            row.update(targetPath=str(path))
+            self.action("check", id=rid)
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(path))
+
+    def test_diagnostics_redacted_and_side_effect_free(self):
+        self.add("baidu")
+        self.add()
+        path = self.archive(self.source, "private-file.zip")
+        self.report(path)
+        row = dict(id="private-id", status=5, name=path.name, savePath=str(self.source),
+                   size=path.stat().st_size, currentSize=0, uid="private-user",
+                   url="private-url", token="private-token")
+        before = Path(dl._download_store(self.uid)).read_bytes()
+        with patch.object(jobs, "submit_job") as submit, patch.object(dl, "verify_download") as verify:
+            with patch.object(api, "fncli", side_effect=[{"authorized":True}, {"list":[row]},
+                                                         {"list":[dict(row, savePath=str(path))]}]):
+                a = self.action("diagnose", provider="baidu")["report"]
+            b = self.action("diagnose", provider="fnos")["report"]
+            self.assertIn("末段与 name 不同", a)
+            self.assertIn("末段与 name 一致", a)
+            self.assertIn("currentSize 与 size 不同", a)
+            self.assertIn("completion_date 为正整数", b)
+            self.assertNotIn("private-", a+b)
+            self.assertNotIn(str(self.source), a+b)
+            submit.assert_not_called()
+            verify.assert_not_called()
+        self.assertEqual(before, Path(dl._download_store(self.uid)).read_bytes())
 
     def test_baidu_and_dedup(self):
         rid = self.add("baidu", True, self.output)
@@ -141,19 +210,19 @@ class DownloadTest(unittest.TestCase):
     def test_baidu_cloud_account_does_not_replace_gateway_user(self):
         rid = self.add("baidu")
         path = self.archive(self.source)
-        row = dict(taskId=7, uid="cloud-id", status="5", name=path.name, save_path=str(path),
-                   size=path.stat().st_size, current_size=path.stat().st_size)
+        row = dict(id=7, uid="cloud-id", status="5", name=path.name, savePath=str(path),
+                   size=path.stat().st_size, currentSize=path.stat().st_size)
         self.cloud.append(row)
         with patch.object(acl, "acl_denied", wraps=acl.acl_denied) as check, patch.object(jobs, "submit_job") as submit:
             self.action("check", id=rid)
             submit.assert_called_once()
             check.assert_any_call(str(path), self.uid)
             self.assertEqual(submit.call_args.args[2]["uid"], int(self.uid))
-            self.cloud.append(dict(row, taskId=8, nasUid=999))
+            self.cloud.append(dict(row, id=8, nasUid=999))
             self.assertIn("NAS 用户不符", self.action("check", id=rid)["rules"][0]["summary"])
             submit.assert_called_once()
         with patch.object(acl, "acl_denied", return_value=True) as denied, patch.object(jobs, "submit_job") as submit:
-            self.cloud.append(dict(row, taskId=9))
+            self.cloud.append(dict(row, id=9))
             self.action("check", id=rid)
             denied.assert_called_once_with(str(path), self.uid)
             submit.assert_not_called()
@@ -162,16 +231,24 @@ class DownloadTest(unittest.TestCase):
         rows = [dict(id=5, status=5, uid="cloud-identifier", name="secret.zip"), dict(id=5, status=5),
                 dict(id=6, status=6), dict(id=7, status=5, failCode=23), dict(id=8, status=5, currentSize=4, size=8),
                 dict(id=9), dict(status=5)]
-        with patch.object(api, "fncli", side_effect=[{"list":rows}, {"authorized":True}]):
+        with patch.object(api, "fncli", side_effect=[{"authorized":True}, {"list":rows}]):
             result = self.action("probe", provider="baidu")
         self.assertEqual(result["probeCount"], 7)
-        self.assertIn("可跟踪 2 条", result["probeSummary"])
+        self.assertIn("确认完成 2 条", result["probeSummary"])
         for reason in ("重复任务", "非完成状态", "任务报告错误", "缺少状态", "缺少有效任务 ID"):
             self.assertIn(reason, result["probeSummary"])
         self.assertNotIn("secret.zip", str(result))
         self.assertNotIn("cloud-identifier", str(result))
-        with patch.object(api, "fncli", side_effect=[{"list":[]}, {"authorized":True}]):
+        with patch.object(api, "fncli", side_effect=[{"authorized":True}, {"list":[]}]):
             self.assertIn("接口返回 0 条", self.action("probe", provider="baidu")["probeSummary"])
+
+    def test_ambiguous_envelopes_do_not_count_as_completed_downloads(self):
+        with patch.object(api, "fncli", return_value={"stats": {}}):
+            self.assertIn("仅返回统计信息", self.action("probe", provider="fnos")["probeSummary"])
+        for body in ({"code": 200, "list": []}, {"data": {"errno": 1, "list": []}},
+                     {"records": [{"id": 1, "status": 5}]}):
+            with patch.object(api, "fncli", return_value=body), self.assertRaises(ValueError):
+                api.completed_tasks(self.uid, "baidu")
 
     def test_baidu_partial_pages_and_inconsistent_total(self):
         first = {"list":[{"id":1, "status":5}], "total":2}
@@ -189,14 +266,14 @@ class DownloadTest(unittest.TestCase):
         del state["rules"][0]["baiduVersion"]
         dl._save_downloads(self.uid, state)
         old = self.archive(self.source, "old.zip")
-        row = dict(id=1, status=5, uid=888888, name=old.name, size=old.stat().st_size, savePath=str(self.source))
+        row = dict(id=1, status=5, uid=888888, name=old.name, size=old.stat().st_size, savePath=str(old))
         self.cloud.append(row)
         with patch.object(jobs, "submit_job") as submit:
             rule = self.action("check", id=rid)["rules"][0]
             self.assertIn("升级后已同步 1 条", rule["last"])
             submit.assert_not_called()
             new = self.archive(self.source, "new.zip")
-            self.cloud.append(dict(row, id=2, name=new.name, size=new.stat().st_size))
+            self.cloud.append(dict(row, id=2, name=new.name, size=new.stat().st_size, savePath=str(new)))
             self.action("check", id=rid)
             self.action("check", id=rid)
             submit.assert_called_once()
@@ -208,7 +285,7 @@ class DownloadTest(unittest.TestCase):
         content = path.read_bytes()
         path.unlink()
         self.cloud.append(dict(id="12", name=path.name, status=5, size=len(content), currentSize=0,
-                               savePath=str(self.source)))
+                               savePath=str(path)))
         with patch.object(jobs, "submit_job") as submit:
             first = self.action("check", id=rid)["rules"][0]
             self.assertIn("重试", first["error"])
@@ -284,7 +361,7 @@ class DownloadTest(unittest.TestCase):
         path = self.source / "locked.7z"
         subprocess.run([server.SEVENZ, "a", "-psecret", "-mhe=on", str(path), "item"], cwd=self.source,
                        check=True, stdout=subprocess.DEVNULL)
-        self.cloud.append(dict(id=12, name=path.name, savePath=str(self.source), status=5,
+        self.cloud.append(dict(id=12, name=path.name, savePath=str(path), status=5,
                                size=path.stat().st_size, currentSize=0))
         with patch.object(dl.settings._yz_vault, "vault_list",
                           return_value=[{"password": "bad"}, {"password": "secret"}]):
@@ -317,7 +394,7 @@ class DownloadTest(unittest.TestCase):
         path = self.source / "outer.zip"
         with zipfile.ZipFile(path,"w") as z:
             z.write(nested, "inner.zip")
-        self.cloud.append(dict(id=31, status=5, name=path.name, savePath=str(self.source),
+        self.cloud.append(dict(id=31, status=5, name=path.name, savePath=str(path),
                                size=path.stat().st_size, currentSize=0))
         with patch.object(acl, "may_remove_original", return_value=False):
             self.assertIn("原包写入", self.action("check", id=rid)["rules"][0]["error"])
@@ -374,13 +451,14 @@ class DownloadTest(unittest.TestCase):
         rid = self.add(recursive=True)
         path = self.archive(self.sub)
         self.report(path, type="qbt", save_dir=str(self.source), state="pausedUP")
-        self.files = [dict(name="sub/test.zip", size=path.stat().st_size, priority=p, progress=v)
-                      for p, v in [(0,1), (1,0.9)]]
+        self.files = [dict(name=str(path), size=path.stat().st_size, priority=0)]
+        self.info[1]["save_path"] = str(self.source)
         with patch.object(jobs, "submit_job") as submit:
             self.action("check", id=rid)
             submit.assert_not_called()
             self.files.append(dict(self.files[0], priority=1))
             self.rows[0]["id"] = 2
+            self.info[2] = self.info[1]
             self.action("check", id=rid)
             submit.assert_called_once()
             params = submit.call_args.args[2]
@@ -442,7 +520,7 @@ class DownloadTest(unittest.TestCase):
     def test_download_only_without_user_scope(self):
         rid = self.add()
         login = dict(token_persisted=True, refresh_token_persisted=True)
-        with patch.object(api, "fncli", side_effect=[login, {"tasks":[]}, ValueError(api.BAIDU_ROUTE)]):
+        with patch.object(api, "fncli", side_effect=[login, {"tasks":[]}, {"authorized": True}, ValueError(api.BAIDU_ROUTE)]):
             state = self.action("connect", code="download-only")
         self.assertTrue(state["connected"])
         self.assertEqual(list(state["providerErrors"]), ["baidu"])
@@ -452,16 +530,16 @@ class DownloadTest(unittest.TestCase):
             self.action("check", id=rid)
             denied.assert_called_once_with(str(path), self.uid)
             submit.assert_not_called()
-        with patch.object(api, "fncli", side_effect=[{"list": []}, {"authorized": True}]):
+        with patch.object(api, "fncli", side_effect=[{"authorized": True}, {"list": []}]):
             self.assertFalse(self.action("probe", provider="baidu")["providerErrors"])
 
     def test_both_without_user_scope(self):
         login = dict(uid=None, token_persisted=True, refresh_token_persisted=True)
-        with patch.object(api, "fncli", side_effect=[login, {"tasks":[]}, {"list":[]}]) as calls:
+        with patch.object(api, "fncli", side_effect=[login, {"tasks":[]}, {"authorized":True}, {"list":[]}]) as calls:
             state = self.action("connect", code="both")
             self.assertTrue(state["connected"])
             self.assertFalse(state["providerErrors"])
-            self.assertEqual([c.args[1] for c in calls.call_args_list], ["login", "download", "baidu-netdisk"])
+            self.assertEqual([c.args[1] for c in calls.call_args_list], ["login", "download", "baidu-netdisk", "baidu-netdisk"])
 
     def test_baidu_only_and_reconnect(self):
         rid = self.add("baidu", True)
@@ -475,7 +553,7 @@ class DownloadTest(unittest.TestCase):
             self.assertEqual(args[0], "baidu-netdisk")
             return self.request(uid, *args)
         path = self.archive(self.sub)
-        self.cloud.append(dict(id="1", status=5, name=path.name, savePath=str(self.sub), size=path.stat().st_size))
+        self.cloud.append(dict(id="1", status=5, name=path.name, savePath=str(path), size=path.stat().st_size))
         with patch.object(api, "fncli", side_effect=limited), patch.object(jobs, "submit_job") as submit:
             state = self.action("connect", code="limited")
             self.assertEqual(list(state["providerErrors"]), ["fnos"])
@@ -489,9 +567,9 @@ class DownloadTest(unittest.TestCase):
 
     def test_empty_download_center_with_baidu_denied(self):
         login = dict(uid=None, token_persisted=True, refresh_token_persisted=True)
-        for empty in ({"stats": {}}, {}, {"tasks": None}, {"body": {"stats": {"dl_speed": 0}}},
+        for empty in ({"stats": {}}, {"body": {"stats": {"dl_speed": 0}}},
                       {"data": {"rsp": {"code": 200, "body": {"tasks": []}}}}):
-            with patch.object(api, "fncli", side_effect=[login, empty, ValueError(api.BAIDU_ROUTE)]):
+            with patch.object(api, "fncli", side_effect=[login, empty, {"authorized": True}, ValueError(api.BAIDU_ROUTE)]):
                 view = self.action("connect", code="new")
                 self.assertTrue(view["connected"])
                 self.assertEqual(list(view["providerErrors"]), ["baidu"])
@@ -506,13 +584,13 @@ class DownloadTest(unittest.TestCase):
         self.report(self.archive(self.source))
         raw = json.dumps({"tasks": self.rows}, ensure_ascii=False)
         block = {"data": raw, "total_size": len(raw.encode()), "offset": 0}
-        for response in ({"data": {"block": block}}, {"data": {"body": raw}}, {"tasks": {"1": self.rows[0]}},
+        for response in ({"data": {"block": block}}, {"data": {"body": raw}},
                          {"rsp": {"code": 200, "body": {"tasks": self.rows}}}):
             with patch.object(api, "fncli", return_value=response):
-                self.assertEqual(list(api.completed_tasks(self.uid, "fnos").values()), self.rows)
+                self.assertEqual(api._fnos_tasks(self.uid), self.rows)
         rid = self.add()
         before = Path(dl._download_store(self.uid)).read_bytes()
-        for malformed in ({"block": dict(block, offset=1)}, {"block": dict(block, total_size=1)},
+        for malformed in ({}, {"tasks": None}, {"block": dict(block, offset=1)}, {"block": dict(block, total_size=1)},
                           {"code": 403, "body": {}}, {"result": "fail", "data": {"stats": {}}},
                           {"body": {"errors": ["secret"]}}, {"secret": "private"}, {"tasks": ["secret"]},
                           {"tasks": {"1": {"id": 2}}}, {"stats": {}, "error_code": 403},
@@ -525,10 +603,10 @@ class DownloadTest(unittest.TestCase):
 
     def test_rejected_routes_keep_session_for_retry(self):
         login = dict(uid=None, token_persisted=True, refresh_token_persisted=True)
-        replies = [login, {"unexpected": 1}, ValueError(api.BAIDU_ROUTE)]
+        replies = [login, {"unexpected": 1}, {"authorized":True}, ValueError(api.BAIDU_ROUTE)]
         with patch.object(api, "fncli", side_effect=replies) as calls:
             self.action("connect", code="limited")
-            self.assertEqual(calls.call_count, 3)
+            self.assertEqual(calls.call_count, 4)
         view = self.action("list")
         self.assertFalse(view["connected"])
         self.assertTrue(view["sessionSaved"])
@@ -544,19 +622,19 @@ class DownloadTest(unittest.TestCase):
     def test_baidu_route_diagnostics(self):
         for status, hint in ((ValueError(api.BAIDU_ROUTE), "均返回 403"), ({"authorized": True}, "fileTask/list"),
                              ({"authorized": False}, "重新登录")):
-            with patch.object(api, "fncli", side_effect=[ValueError(api.BAIDU_ROUTE), status]):
+            with patch.object(api, "fncli", side_effect=[status, ValueError(api.BAIDU_ROUTE)]):
                 with self.assertRaisesRegex(ValueError, hint):
                     self.action("probe", provider="baidu")
-        with patch.object(api, "fncli", side_effect=[{"list":[]}, ValueError(api.BAIDU_ROUTE)]):
+        with patch.object(api, "fncli", side_effect=[ValueError(api.BAIDU_ROUTE), {"list":[]}]):
             self.assertEqual(self.action("probe", provider="baidu")["probeCount"], 0)
 
     def test_probe_does_not_consume_tasks(self):
         rid = self.add("baidu")
         before = Path(dl._download_store(self.uid)).read_bytes()
-        with patch.object(api, "fncli", side_effect=[{"list": [{"id":1, "status":5}]}, {"authorized": True}]):
+        with patch.object(api, "fncli", side_effect=[{"authorized": True}, {"list": [{"id":1, "status":5}]}]):
             self.assertEqual(self.action("probe", provider="baidu")["probeCount"], 1)
         for reply in ({"authorized": False}, {"code": 2000}, {"errno": -6}):
-            with patch.object(api, "fncli", side_effect=[{"list":[]}, reply]), self.assertRaisesRegex(ValueError, "重新登录"):
+            with patch.object(api, "fncli", side_effect=[reply, {"list":[]}]), self.assertRaisesRegex(ValueError, "重新登录"):
                 self.action("probe", provider="baidu")
         self.assertEqual(before, Path(dl._download_store(self.uid)).read_bytes())
         self.assertEqual(rid, self.action("list")["rules"][0]["id"])
@@ -592,7 +670,7 @@ class DownloadTest(unittest.TestCase):
         def mock(uid, *args):
             if args[:3] == ("baidu-netdisk", "task", "info"):
                 self.assertEqual(args[3], "folder")
-                return {"list": [dict(name=path.name, savePath=str(self.sub), size=size,
+                return {"list": [dict(name=path.name, savePath=str(path), size=size,
                                       currentSize=size, status=state, uid=55555, isDir="0") for state in (5, 6)]}
             return self.request(uid, *args)
         with patch.object(api, "fncli", side_effect=mock), patch.object(jobs, "submit_job") as submit:
@@ -604,7 +682,7 @@ class DownloadTest(unittest.TestCase):
         rid = self.add("baidu", True)
         self.cloud.append(dict(id=32, status=5, isDir=True, count=2))
         paths = [self.archive(self.sub, n) for n in ("a.zip", "b.zip")]
-        children = [dict(name=p.name, savePath=str(self.sub), size=p.stat().st_size,
+        children = [dict(name=p.name, savePath=str(p), size=p.stat().st_size,
                          currentSize=0, status=5) for p in paths]
         children[0]["size"] = 0
 
@@ -625,7 +703,7 @@ class DownloadTest(unittest.TestCase):
     def test_baidu_single_missing_size_uses_completed_details(self):
         rid = self.add("baidu")
         path = self.archive(self.source)
-        row = dict(id=77, name=path.name, status=5, size=0, savePath=str(self.source))
+        row = dict(id=77, name=path.name, status=5, size=0, savePath=str(path))
         self.cloud.append(row)
         with patch.object(api, "fncli", side_effect=[{"list": [row]}, {"list": [
                 dict(row, size=path.stat().st_size, currentSize=0)]}]) as cli, patch.object(jobs, "submit_job") as submit:
@@ -642,7 +720,7 @@ class DownloadTest(unittest.TestCase):
         with patch.object(api, "fncli", side_effect=self.request) as calls, patch.object(jobs, "submit_job") as submit:
             state = dl._load_downloads(self.uid)
             dl._download_check(self.uid, state, state["rules"])
-            self.assertEqual(calls.call_count, 2)
+            self.assertEqual(calls.call_count, 6)  # 两次列表，各两次 info 与 files
             self.assertEqual(submit.call_count, 2)
             state = dl._load_downloads(self.uid)
             dl._download_check(self.uid, state, state["rules"])

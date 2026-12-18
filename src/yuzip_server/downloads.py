@@ -318,8 +318,10 @@ def _download_check(uid, state, rules, *, history=False):
         try:
             _check_provider(state, provider)
             stats = {}
-            rows = sources.completed_tasks(uid, provider, stats)
-            summary = sources.baidu_summary(stats)
+            # 同一账号的多个监控共用列表与详情。所有监控都已处理的历史项无需反复查详情。
+            known = set.intersection(*(set(r["seen"]) for r in group)) if not history else set()
+            rows = sources.completed_tasks(uid, provider, stats, known=known)
+            summary = sources.task_summary(stats)
         except Exception as exc:
             for rule in group:
                 _DOWNLOAD_STATUS[uid, rule["id"]] = (time.time(), _check_error(exc), "")
@@ -369,6 +371,10 @@ def download_action(uid, data):
         rules = state["rules"]
         if action == "list":
             return _download_view(uid, state)
+        if action == "diagnose":
+            if "providerErrors" not in state:
+                raise ValueError("请先连接当前飞牛账号")
+            return {"report": sources.diagnose(uid, data.get("provider"))}
         if action == "authorize":
             return {"url": sources.authorize_url(uid)}
         if action in ("connect", "disconnect"):
@@ -412,7 +418,7 @@ def download_action(uid, data):
                         _DOWNLOAD_STATUS.pop((uid, rule["id"]), None)
                 _save_downloads(uid, state)
             return {**_download_view(uid, state), "probeCount": stats.get("received", count),
-                    "probeSummary": sources.baidu_summary(stats)}
+                    "probeSummary": sources.task_summary(stats)}
         else:
             rid = data.get("id")
             old = next((r for r in rules if r["id"] == rid), None)
@@ -452,7 +458,7 @@ def download_action(uid, data):
                     rows = sources.completed_tasks(uid, rule["provider"], stats)
                     _set_download_baseline(rule, rows)
                     if rule["enabled"]:
-                        _DOWNLOAD_STATUS[uid, rule["id"]] = (time.time(), "", sources.baidu_summary(stats))
+                        _DOWNLOAD_STATUS[uid, rule["id"]] = (time.time(), "", sources.task_summary(stats))
                 if old:
                     rules[rules.index(old)] = rule
                 else:

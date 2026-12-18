@@ -99,7 +99,7 @@ def exchange_code(uid, code):
         for provider in PROVIDERS:
             try:
                 if provider == "baidu":
-                    next(_baidu_tasks(uid), None)
+                    _probe_baidu(uid, first_only=True)
                 else:
                     _fnos_tasks(uid)
             except ValueError as exc:
@@ -140,41 +140,46 @@ def _baidu_error(data):
             raise ValueError(BAIDU_LOGIN)
         if str(data.get("code")) == "403":
             raise ValueError(BAIDU_ROUTE)
+        if any(key in data and str(data[key]) != "0" for key in ("code", "errno")):
+            raise ValueError("百度网盘返回非零业务错误码，未更新记录")
 
 
 def _baidu_status(uid):
     status = fncli(uid, "baidu-netdisk", "status")
     _baidu_error(status)
-    if not isinstance(status, dict) or status.get("authorized") is not True:
+    if not isinstance(status, dict) or not isinstance(status.get("authorized"), bool):
+        raise ValueError("百度网盘状态接口没有返回明确的授权状态")
+    if not status["authorized"]:
         raise ValueError(BAIDU_LOGIN)
 
 
-def probe(uid, provider, stats=None):
-    """分别验证百度任务列表和登录状态。仅手动检测时额外查询账号状态。"""
-    if provider != "baidu":
-        return len(completed_tasks(uid, provider))
-    try:
-        count = len(completed_tasks(uid, provider, stats))
-    except ValueError as exc:
-        if str(exc) != BAIDU_ROUTE:
-            raise
-        try:
-            _baidu_status(uid)
-        except ValueError as status_error:
-            if str(status_error) == BAIDU_ROUTE:
-                raise ValueError("百度网盘任务和账号状态接口均返回 403。请核对雨压缩的 Agent 授权中是否"
-                                 "已启用百度网盘。若已启用，请向飞牛反馈网关对 /app-baidu-netdisk "
-                                 "的访问被拒绝，无需增加其他权限") from None
-            raise ValueError("百度网盘任务接口返回 403，账号状态检测失败。%s" % status_error) from None
-        raise ValueError("百度账号状态正常，但飞牛网关拒绝任务列表（403）。请向飞牛反馈 "
-                         "/app-baidu-netdisk/api/v1/fileTask/list 被拒绝") from None
+def _probe_baidu(uid, stats=None, *, first_only=False):
+    # 先检查百度状态。状态接口被拒绝不代表任务列表同样被拒绝。
+    denied = False
     try:
         _baidu_status(uid)
     except ValueError as exc:
         if str(exc) != BAIDU_ROUTE:
             raise
-        # 账号信息查询被拒绝不影响已验证可读的任务接口。
-    return count
+        denied = True
+    try:
+        if first_only:
+            next(_baidu_tasks(uid), None)
+            return
+        return len(completed_tasks(uid, "baidu", stats))
+    except ValueError as exc:
+        if str(exc) != BAIDU_ROUTE:
+            raise
+        if denied:
+            raise ValueError("百度网盘任务和账号状态接口均返回 403。请核对百度网盘权限及飞牛网关。") from None
+        raise ValueError("百度账号状态正常，但飞牛网关拒绝任务列表（403）。请向飞牛反馈 "
+                         "/app-baidu-netdisk/api/v1/fileTask/list 被拒绝") from None
+
+
+def probe(uid, provider, stats=None):
+    if provider == "baidu":
+        return _probe_baidu(uid, stats)
+    return len(completed_tasks(uid, provider, stats))
 
 
 def _baidu_tasks(uid, task_id=None):
@@ -189,7 +194,7 @@ def _baidu_tasks(uid, task_id=None):
         _baidu_error(data)
         payload = data.get("data", data) if isinstance(data, dict) else data
         _baidu_error(payload)
-        rows = _task_list(data, ("list", "tasks", "items", "records", "files", "children", "taskList", "rows"))
+        rows = _task_list(data, ("list",))
         total = _download_number(payload.get("total")) if isinstance(payload, dict) else -1
         if total < 0 and isinstance(data, dict):
             total = _download_number(data.get("total"))
@@ -203,15 +208,7 @@ def _baidu_tasks(uid, task_id=None):
         fetched += len(rows)
         if fetched > 10200:
             break
-        for row in rows:
-            # 任务列表与逐文件详情可能使用不同字段名。保留原字段，不推断完成状态。
-            normalized = row.copy()
-            for key, alias in (("id", "taskId"), ("id", "fileTaskId"), ("currentSize", "current_size"),
-                               ("failCode", "fail_code"), ("createdAt", "created_at"),
-                               ("savePath", "save_path"), ("targetPath", "target_path"), ("isDir", "is_dir")):
-                if key not in normalized and alias in row:
-                    normalized[key] = row[alias]
-            yield normalized
+        yield from rows
         if not rows or (fetched >= expected if expected > 0 else len(rows) < page_size):
             return
     raise ValueError("百度网盘历史任务过多，请先清理已完成记录")
@@ -252,17 +249,15 @@ def _fnos_payload(value):
     raise ValueError("下载中心任务数据嵌套过深")
 
 
-def _fnos_tasks(uid):
+def _fnos_tasks(uid, stats=None):
     value = _fnos_payload(fncli(uid, "download", "ls"))
     if isinstance(value, dict):
-        # task.query 的 tasks 是可选字段。空队列可能只返回 stats 或空对象。
-        if value.get("tasks") is None and (not value or "tasks" in value or isinstance(value.get("stats"), dict)):
+        # tasks 是可选字段。统计响应能确认请求成功，不能据此断言下载器没有任务。
+        if "tasks" not in value and isinstance(value.get("stats"), dict):
+            if stats is not None:
+                stats["statsOnly"] = True
             return []
         rows = value.get("tasks")
-        # 兼容按任务 ID 索引的快照，不能把任意对象当成任务。
-        if isinstance(rows, dict) and all(isinstance(row, dict) and row.get("id") is not None
-                                          and str(row["id"]) == key for key, row in rows.items()):
-            rows = list(rows.values())
     else:
         rows = value
     if isinstance(rows, list) and all(isinstance(row, dict) and "id" in row for row in rows):
@@ -271,10 +266,6 @@ def _fnos_tasks(uid):
     shape = ("对象含 %d 个字段，缺少 tasks" % len(value) if isinstance(value, dict) and "tasks" not in value
              else "tasks 类型 %s" % type(rows).__name__)
     raise ValueError("下载中心已响应，但任务列表格式无法识别（%s）。未更新监控记录" % shape)
-
-
-def _baidu_folder(row):
-    return _download_number(row.get("count", 1)) > 1 or str(row.get("isDir")).lower() in ("1", "true")
 
 
 def _baidu_skip(uid, row):
@@ -286,37 +277,46 @@ def _baidu_skip(uid, row):
         return "缺少状态" if row.get("status") is None else "非完成状态"
     if str(row.get("failCode") or 0) != "0":
         return "任务报告错误"
-    # completed 组中 status=5 才是完成状态。currentSize 是进度快照，完成后仍可能
-    # 为 0 或滞后。入队时必须另用 size 核对 NAS 实际文件，再校验归档内容。
+    # completed 组的 status=5 表示已完成。currentSize 不参与完成或文件大小判定。
     return ""
 
 
-def baidu_summary(stats):
+def task_summary(stats):
     if not stats:
         return ""
+    if stats.get("statsOnly"):
+        return "下载中心仅返回统计信息，未提供任务列表"
+    if "fnos" in stats:
+        return "下载中心列表 %d 条，本次确认完成 %d 条，历史已登记 %d 条，未确认 %d 条" % (
+            stats["fnos"], stats["accepted"] - stats["known"], stats["known"], stats["fnos"] - stats["accepted"])
     if not stats["received"]:
         return "百度接口返回 0 条下载到 NAS 的已完成任务（未按目录筛选）"
-    text = "百度下载完成列表返回 %d 条，去重后可跟踪 %d 条" % (stats["received"], stats["accepted"])
+    text = "百度下载完成列表返回 %d 条，去重后确认完成 %d 条（尚未核对路径和文件）" % (stats["received"], stats["accepted"])
     if stats["skipped"]:
         text += "。已跳过 " + "、".join("%s %d 条" % item for item in stats["skipped"].items())
     return text
 
 
-def completed_tasks(uid, provider, stats=None):
+def _valid_id(tid):
+    return (isinstance(tid, (int, str)) and not isinstance(tid, bool)
+            and bool(str(tid).strip()) and str(tid).isprintable()
+            and len(str(tid)) <= 128 and not str(tid).startswith("-"))
+
+
+def completed_tasks(uid, provider, stats=None, *, known=()):
     """只接受成功终态。返回稳定的任务指纹，绝不将链接或账号资料写入历史。"""
     if provider == "baidu":
         rows = _baidu_tasks(uid)
         if stats is not None:
             stats.update(received=0, accepted=0, skipped={})
     elif provider == "fnos":
-        rows = _fnos_tasks(uid)
+        rows = _fnos_tasks(uid, stats)
     else:
         raise ValueError("未知下载器")
     result = {}
     for row in rows:
         tid = row.get("id")
-        valid_id = (isinstance(tid, (int, str)) and not isinstance(tid, bool)
-                    and bool(str(tid).strip()) and str(tid).isprintable() and not str(tid).startswith("-"))
+        valid_id = _valid_id(tid)
         if provider == "baidu":
             reason = _baidu_skip(uid, row) if valid_id else "缺少有效任务 ID"
             if stats is not None:
@@ -328,121 +328,215 @@ def completed_tasks(uid, provider, stats=None):
                 continue
             created = row.get("createdAt", "")
         else:
-            if not valid_id or not tid or str(row.get("uid", uid)) != uid:
+            if not valid_id or _download_number(tid) <= 0 or str(row.get("uid", uid)) != uid:
                 continue
-            # 飞牛直链及 BT。pausedUP 表示做种暂停，绝不接受 pausedDL。
-            state = str(row.get("state", "")).lower()
             if str(row.get("error_code") or 0) != "0" or row.get("error_message"):
                 continue
-            if state not in ("complete", "completed", "finished", "uploading",
-                             "stalledup", "pausedup", "forcedup", "stoppedup", "seeding"):
-                if not state.isdigit() or _download_number(row.get("completion_date")) <= 0:
-                    continue
             created = row.get("addition_time", "")
         key = hashlib.sha256(json.dumps([provider, str(tid), str(created)]).encode()).hexdigest()[:32]
         if provider == "baidu" and stats is not None and key in result:
             skipped = stats["skipped"]
             skipped["重复任务"] = skipped.get("重复任务", 0) + 1
+        if provider == "fnos" and key not in known:
+            # task.query 的 state、type 没有公开枚举。只查 task.getInfo 的完成时间。
+            info = _fnos_info(uid, tid)
+            if _download_number(info.get("completion_date")) <= 0:
+                continue
+            row = {**row, "_info": info}
         result[key] = row
+    if provider == "fnos" and stats is not None:
+        stats.update(fnos=len(rows), accepted=len(result), known=sum(k in known for k in result))
     if provider == "baidu" and stats is not None:
         stats["accepted"] = len(result)
     return result
 
 
-def _download_file(folder, name, size):
-    if (not isinstance(folder, str) or not os.path.isabs(folder) or not isinstance(name, str)
-            or not name or "\0" in name or "\\" in name or ".." in name.split("/")):
-        return None
-    if "\0" in folder or ".." in folder.split("/") or any(ord(c) < 32 for c in folder + name):
-        return None
-    path = os.path.normpath(os.path.join(folder, name))
-    if not path.startswith(os.path.normpath(folder).rstrip("/") + "/"):
-        return None
-    length = _download_number(size)
-    ext = nested._nested_extension(path)
-    if length > 0 and ext in nested.NESTED_ARCHIVE_EXTS and ext != "001":
-        return path, length
+def _fnos_info(uid, tid):
+    info = _fnos_payload(fncli(uid, "download", "info", str(tid)))
+    if not isinstance(info, dict) or str(info.get("id", tid)) != str(tid):
+        raise ValueError("下载中心任务详情不匹配，未更新记录")
+    if str(info.get("uid", uid)) != uid or info.get("error_message"):
+        raise ValueError("下载中心任务详情用户不符或报告错误")
+    return info
 
 
-def completed_files(uid, provider, row):
-    """只使用接口列出的文件。目录任务没有逐文件明细时不遍历 NAS 目录。"""
-    if provider == "baidu":
-        if _baidu_folder(row):
-            tid = str(row["id"])
-            if not tid.startswith("-") and len(tid) <= 128 and tid.isprintable():
-                children = list(_baidu_tasks(uid, tid))
-                if not children:
-                    raise ValueError("百度网盘尚未返回目录内文件明细")
-                problem = ""
-                for child in children:
-                    if _baidu_folder(child) or _baidu_skip(uid, child):
-                        continue
-                    try:
-                        yield from _baidu_file(child)
-                    except ValueError as exc:
-                        problem = str(exc)
-                if problem:
-                    raise ValueError(problem)
-            else:
-                raise ValueError("百度网盘目录任务 ID 无效")
-            return
-        try:
-            yield from _baidu_file(row)
-        except ValueError:
-            # 单文件列表可能缺少路径或大小，只用同一任务已完成的同名文件明细补齐。
-            tid = str(row["id"])
-            if len(tid) > 128:
-                raise
-            details = [item for item in _baidu_tasks(uid, tid)
-                       if item.get("name") == row.get("name") and not _baidu_folder(item)
-                       and not _baidu_skip(uid, item)]
-            if len(details) != 1:
-                raise
-            yield from _baidu_file(details[0])
-        return
-    yield from _fnos_files(uid, row)
+def _nas_path(value):
+    return (isinstance(value, str) and bool(config.VOL_RE.match(value))
+            and os.path.normpath(value) == value and "\\" not in value and value.isprintable())
+
+
+def _file_path(name, *values):
+    # 只接受下载器直接给出的完整路径，不能按字段顺序二选一或用目录拼出文件名。
+    if not isinstance(name, str) or not name or name in (".", "..") or "\\" in name:
+        return None
+    if len({p for p in values if _nas_path(p)}) > 1:
+        return None
+    if os.path.isabs(name):
+        if not _nas_path(name):
+            return None
+        if any(_nas_path(p) and p != name and not name.startswith(p.rstrip("/") + "/") for p in values):
+            return None
+        values = (name,)
+    elif ".." in name.split("/") or os.path.normpath(name) != name:
+        return None
+    paths = {path for path in values if _nas_path(path) and path.endswith("/" + name.lstrip("/"))}
+    if len(paths) != 1:
+        return None
+    return paths.pop()
+
+
+def _archive_name(name):
+    if not isinstance(name, str) or not name:
+        return False
+    ext = nested._nested_extension(name)
+    return ext in nested.NESTED_ARCHIVE_EXTS and ext != "001"
 
 
 def _baidu_file(row):
-    name, folder = row.get("name"), row.get("savePath")
-    if (not (isinstance(folder, str) and re.match(r"^/vol[0-9]+/", folder))
-            and isinstance(row.get("targetPath"), str) and re.match(r"^/vol[0-9]+/", row["targetPath"])):
-        folder = row["targetPath"]
-    if not isinstance(name, str) or "/" in name:
-        return
-    if nested._nested_extension(name) not in nested.NESTED_ARCHIVE_EXTS:
-        return
-    if not isinstance(folder, str) or not os.path.isabs(folder) or _download_number(row.get("size")) <= 0:
-        raise ValueError("百度网盘未返回有效的本地路径或文件大小")
-    folder = folder.rstrip("/")
-    if os.path.basename(folder) == name:
-        folder = os.path.dirname(folder)
-    item = _download_file(folder, name, row.get("size"))
-    if item:
-        yield item
+    name = row.get("name")
+    if not _archive_name(name):
+        return None
+    if "/" in name:
+        raise ValueError("百度文件名无法与完整 NAS 路径核对")
+    path = _file_path(name, row.get("savePath"), row.get("targetPath"))
+    if not path:
+        raise ValueError("百度网盘未提供唯一、与文件名一致的完整 NAS 文件路径")
+    size = _download_number(row.get("size"))
+    if size <= 0:
+        raise ValueError("百度网盘未提供有效的文件大小")
+    return path, size
 
 
-def _fnos_files(uid, row):
-    folder = row.get("save_dir") or row.get("save_path")
-    if str(row.get("type", "")).lower() in ("aria2", "aria2c", "http", "https", "ftp"):
-        item = _download_file(folder, row.get("name"), row.get("total_size") or row.get("size"))
-        if item:
-            yield item
+def _baidu_files(uid, row):
+    tid = str(row["id"])
+    if len(tid) > 128 or tid.startswith("-") or not tid.isprintable():
+        raise ValueError("百度网盘任务 ID 无效")
+    try:
+        direct = _baidu_file(row)
+    except ValueError:
+        direct = None
+    if direct:
+        yield direct
         return
-    if _download_number(row["id"]) <= 0:
+    # 不根据 count、isDir 判断目录。只处理接口实际给出的已完成条目。
+    details = list(_baidu_tasks(uid, tid))
+    if not details:
+        raise ValueError("百度网盘没有提供可核对的文件明细")
+    problem = ""
+    for child in details:
+        if _baidu_skip(uid, child):
+            continue
+        try:
+            item = _baidu_file(child)
+            if item:
+                yield item
+        except ValueError as exc:
+            problem = str(exc)
+    if problem:
+        raise ValueError(problem)
+
+
+def _fnos_details(uid, tid):
+    return _task_list(_fnos_payload(fncli(uid, "download", "files", str(tid))), ("files",))
+
+
+def completed_files(uid, provider, row):
+    """只使用下载器的明细。无完整路径时禁止扫描目录、匹配同名文件或猜测路径。"""
+    if provider == "baidu":
+        yield from _baidu_files(uid, row)
         return
-    files = _task_list(_fnos_payload(fncli(uid, "download", "files", str(row["id"]))), ("files",))
+    if provider != "fnos" or _download_number(row.get("_info", {}).get("completion_date")) <= 0:
+        raise ValueError("未取得下载中心详情中的完成时间")
+    files = _fnos_details(uid, row["id"])
     if not files:
         raise ValueError("下载中心尚未返回逐文件明细")
-    pending = False
+    problem = ""
     for file in files:
-        if str(file.get("priority", 1)) == "0":
+        name = file.get("name")
+        if str(file.get("priority")) == "0" or not _archive_name(name):
             continue
-        if str(file.get("progress")) not in ("1", "1.0"):
-            pending = True
+        if str(file.get("priority")) not in ("1", "7"):
+            problem = "下载中心未明确该文件是否已选中下载"
             continue
-        item = _download_file(folder, file.get("name"), file.get("size"))
-        if item:
-            yield item
-    if pending:
-        raise ValueError("下载中心还有文件未确认完成")
+        path = _file_path(name, row["_info"].get("save_path"))
+        size = _download_number(file.get("size"))
+        if not path or size <= 0:
+            problem = "下载中心未提供唯一的完整 NAS 文件路径或文件大小"
+            continue
+        yield path, size
+    if problem:
+        raise ValueError(problem)
+
+
+def _diagnostic_path(value, name):
+    if value is None:
+        return "缺失"
+    if not _nas_path(value):
+        return "不是规范的 NAS 路径"
+    return "末段与 name 一致" if os.path.basename(value) == name else "末段与 name 不同"
+
+
+def _describe_rows(rows, provider):
+    """只输出预定义字段的统计和路径关系。禁止回显原始键值、任务标识和文件路径。"""
+    if not rows:
+        return "0 条"
+    file = next((r for r in rows if _archive_name(r.get("name"))), rows[0])
+    name = file.get("name")
+    parts = ["共 %d 条，以下为首条压缩包记录或首条记录" % len(rows)]
+    fields = (("id", "name", "status", "size", "currentSize", "savePath", "targetPath", "failCode")
+              if provider == "baidu" else ("name", "size", "priority", "progress"))
+    parts.append("样本包含 " + ("、".join(k for k in fields if k in file) or "未找到标准字段"))
+    if provider == "baidu":
+        parts.append("status=5 %d 条" % sum(str(r.get("status")) == "5" for r in rows))
+        parts.extend(k + " " + _diagnostic_path(file.get(k), name) for k in ("savePath", "targetPath"))
+        if _download_number(file.get("currentSize")) >= 0 and _download_number(file.get("size")) > 0:
+            parts.append("currentSize 与 size " + ("相同" if _download_number(file["currentSize"]) ==
+                                                  _download_number(file["size"]) else "不同"))
+    else:
+        parts.append("priority " + ("已选" if str(file.get("priority")) in ("1", "7") else "未确认选中"))
+    parts.append("name " + ("完整 NAS 路径" if _nas_path(name) else
+                           "非绝对路径" if isinstance(name, str) and name and not name.startswith("/") else "无法确认"))
+    parts.append("size " + ("正整数" if _download_number(file.get("size")) > 0 else "缺失或无效"))
+    return "，".join(parts)
+
+
+def diagnose(uid, provider):
+    """手动只读采样。独立于轮询与历史补查，不调用文件系统、任务队列和去重存储。"""
+    if provider not in PROVIDERS:
+        raise ValueError("请选择下载器")
+    lines = [PROVIDERS[provider] + " · 只读诊断"]
+    try:
+        if provider == "baidu":
+            try:
+                _baidu_status(uid)
+                lines.append("账号状态接口返回已授权")
+            except ValueError as exc:
+                lines.append(str(exc))
+            rows = list(_baidu_tasks(uid))
+            lines.append("完成列表 · " + _describe_rows(rows, provider))
+            rows = [r for r in rows if not _baidu_skip(uid, r)]
+            if rows:
+                sample = next((r for r in rows if _archive_name(r.get("name"))), rows[0])
+                tid = sample.get("id")
+                if not _valid_id(tid):
+                    lines.append("样本缺少有效 id，未查详情")
+                else:
+                    detail = list(_baidu_tasks(uid, str(tid)))
+                    lines.append("该任务明细 · " + _describe_rows(detail, provider))
+        else:
+            stats = {}
+            rows = _fnos_tasks(uid, stats)
+            lines.append(task_summary(stats) if stats else "任务列表共 %d 条" % len(rows))
+            rows = [r for r in rows if _download_number(r.get("id")) > 0 and str(r.get("uid", uid)) == uid]
+            if rows:
+                sample = next((r for r in rows if _archive_name(r.get("name"))), rows[0])
+                info = _fnos_info(uid, sample["id"])
+                lines.append("样本 completion_date " + ("为正整数" if _download_number(
+                    info.get("completion_date")) > 0 else "缺失或非正整数"))
+                files = _fnos_details(uid, sample["id"])
+                lines.append("该任务文件 · " + _describe_rows(files, provider))
+                file = next((r for r in files if _archive_name(r.get("name"))), files[0] if files else {})
+                lines.append("save_path " + _diagnostic_path(info.get("save_path"), file.get("name")))
+    except ValueError as exc:
+        lines.append(str(exc))
+    return "\n".join(lines)

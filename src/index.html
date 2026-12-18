@@ -253,6 +253,15 @@
             <button class="ghost" id="download-cancel-auth">取消</button>
           </div>
         </div>
+        <details id="download-diagnostics" hidden>
+          <summary>只读诊断</summary>
+          <p class="hint">查询列表和一条任务的明细。只显示统计和字段关系，不展示账号、文件名或路径。不会读写下载文件、触发解压或修改检查进度。</p>
+          <div class="path-row">
+            <button class="ghost" id="download-diagnose-baidu">诊断百度网盘</button>
+            <button class="ghost" id="download-diagnose-fnos">诊断下载中心</button>
+          </div>
+          <p class="hint" id="download-report" role="status"></p>
+        </details>
         <p id="download-notice" role="status" class="hint"></p>
         <div id="download-form" hidden>
           <h3 id="download-form-title">添加监控</h3>
