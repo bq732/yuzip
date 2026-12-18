@@ -51,6 +51,24 @@ bindPasswordVisibility($('vault-pass'), $('vault-pass-show'));
 bindPasswordVisibility($('vault-edit-pass'), $('vault-edit-pass-show'));
 bindPasswordVisibility($('backup-pass'), $('backup-pass-show'));
 
+// 设置页密码框的清除按钮：有内容时显示，点击清空并回到输入框。
+function syncPasswordClear(input, button) {
+  if (!input || !button) return;
+  button.hidden = !input.value;
+}
+function bindPasswordClear(input, button) {
+  if (!input || !button) return;
+  input.addEventListener('input', () => syncPasswordClear(input, button));
+  button.onclick = () => {
+    input.value = '';
+    syncPasswordClear(input, button);
+    try { input.focus({ preventScroll: true }); } catch { /* ignore */ }
+  };
+  syncPasswordClear(input, button);
+}
+bindPasswordClear($('vault-pass'), $('vault-pass-clear'));
+bindPasswordClear($('vault-edit-pass'), $('vault-edit-pass-clear'));
+
 // 手输和密码库引用都可以清空。
 let pwdClearAllowed = false;
 function syncPwdSaveLabel() {

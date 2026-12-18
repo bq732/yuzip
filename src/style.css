@@ -314,6 +314,7 @@ label.inline-field select{min-width:88px}
   background:transparent;color:var(--muted);font-size:16px;line-height:1;
   cursor:pointer;z-index:2;transition:background .15s var(--ease),color .15s var(--ease);
 }
+.pwd-clear[hidden]{display:none}
 .pwd-clear svg{display:block;width:16px;height:16px;flex:none;pointer-events:none}
 .pwd-show .eye-off{display:none}
 .pwd-show.active{color:var(--accent);background:var(--accent-weak)}
@@ -351,7 +352,16 @@ button.icon{padding:7px 10px;line-height:1}
   background:var(--blue);border-color:#2171da;color:white;font-weight:600;
   box-shadow:inset 0 1px 1px #ffffff73,inset 0 -2px 3px #032c961a,0 4px 12px #0750c629;
 }
-.primary:not(:disabled):hover{filter:brightness(1.07)}
+/* 主按钮悬浮保持品牌蓝/白字：不能落到通用 button:hover 的浅色底上。 */
+.primary:not(:disabled):hover,
+#btn-archive.primary:not(:disabled):hover{
+  background:var(--accent-hover);border-color:var(--accent-hover);color:#fff;
+  filter:brightness(1.07);
+}
+:root[data-ui-style=glass] .primary:not(:disabled):hover,
+:root[data-ui-style=glass] #btn-archive.primary:not(:disabled):hover{
+  background:var(--blue);border-color:#2171da;color:#fff;filter:brightness(1.07);
+}
 :where([data-ui-style=glass]) :is(.primary,.ghost){border-radius:30px}
 .ghost{box-shadow:var(--shine)}
 .primary:disabled{
@@ -819,6 +829,29 @@ textarea:focus,input[type=search]:focus{outline:2px solid var(--accent)}
 .fold[aria-expanded=false]::after{transform:translateY(-3px) rotate(135deg)}
 :is(.defaults,.appearance) select{width:100%;min-width:0}
 :is(.defaults,.appearance) label{min-width:0}
+.field-label{font-size:12.5px;color:var(--muted);line-height:1.35}
+.appearance-choice{min-width:0;display:flex;flex-direction:column;gap:5px}
+/* 外观风格用分段按钮：一次点击直接切换，避免下拉首次点开被关闭。 */
+.seg{
+  display:flex;gap:3px;padding:3px;min-width:0;
+  border:1px solid var(--line-strong);border-radius:var(--r-sm);
+  background:var(--bg-sunken);
+}
+.seg button{
+  flex:1 1 0;min-width:0;padding:7px 8px;line-height:1.25;
+  border:1px solid transparent;background:transparent;color:var(--muted);
+  box-shadow:none;border-radius:calc(var(--r-sm) - 2px);font-weight:500;
+}
+.seg button:hover:not(:disabled){background:var(--line);border-color:transparent;color:var(--ink)}
+.seg button[aria-pressed=true],
+.seg button[aria-pressed=true]:hover{
+  background:var(--bg-elev);border-color:var(--line);color:var(--ink);
+  font-weight:600;box-shadow:var(--shadow-1);
+}
+.seg button:disabled{opacity:.55;cursor:not-allowed}
+.seg button:active{transform:none}
+:where([data-ui-style=glass]) .seg{border-radius:30px}
+:where([data-ui-style=glass]) .seg button{border-radius:28px}
 .browse-crumb{white-space:normal}
 .browse-crumb .ghost{padding:4px 7px}
 .batch-group{text-align:left;color:var(--accent-ink)}
