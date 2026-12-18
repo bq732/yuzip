@@ -194,32 +194,36 @@
        <div class="action-bar">
          <div class="card-head"><h2>解压选项</h2><small>仅本次</small></div>
          <div class="action-fields">
-           <div class="action-options">
-             <label class="inline-field" for="ex-threads">线程数
-               <select id="ex-threads"><option value="0" selected>自动</option><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option></select>
-             </label>
-             <div class="grow field">
-               <label for="extract-dest">输出目录</label>
-               <span class="path-row">
-                 <input id="extract-dest" type="text" placeholder="留空则解压到压缩包所在目录">
-                 <button id="btn-pick-dest" class="ghost" type="button" title="选择保存目录">浏览…</button>
-               </span>
+           <div class="action-fields-main">
+             <div class="action-options">
+               <label class="inline-field" for="ex-threads">线程数
+                 <select id="ex-threads"><option value="0" selected>自动</option><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option></select>
+               </label>
+               <div class="grow field">
+                 <label for="extract-dest">输出目录</label>
+                 <span class="path-row">
+                   <input id="extract-dest" type="text" placeholder="留空则解压到压缩包所在目录">
+                   <button id="btn-pick-dest" class="ghost" type="button" title="选择保存目录">浏览…</button>
+                 </span>
+               </div>
              </div>
+             <p class="hint" id="target-preview"></p>
+             <label>遇到同名目录<select id="policy"><option value="rename">自动重命名整个文件夹</option><option value="skip">合并，跳过同名文件</option><option value="overwrite">合并，覆盖同名文件</option></select></label>
+             <p class="warn hint" id="overwrite-warning" hidden>将替换同名文件。<button class="ghost" id="preview-files">查看覆盖清单</button></p>
            </div>
-           <p class="hint" id="target-preview"></p>
-           <label>遇到同名目录<select id="policy"><option value="rename">自动重命名整个文件夹</option><option value="skip">合并，跳过同名文件</option><option value="overwrite">合并，覆盖同名文件</option></select></label>
-           <p class="warn hint" id="overwrite-warning" hidden>将替换同名文件。<button class="ghost" id="preview-files">查看覆盖清单</button></p>
-           <label class="check switch"><input id="once-recursive" type="checkbox">解压内层压缩包</label>
-           <details id="once-nested"><summary>嵌套与清理选项</summary>
-             <label class="check"><input id="once-clean" type="checkbox">解压成功后删除中间包</label>
-             <label class="check"><input id="once-protect-resources" type="checkbox">跳过程序资源目录</label>
-             <label class="check"><input id="once-pair-volumes" type="checkbox">自动配对并解压分卷</label>
-             <label class="check"><input id="once-hidden" type="checkbox">识别并解压隐藏压缩包（较慢）</label>
-             <label class="check"><input id="once-carriers" type="checkbox">保留隐藏压缩包载体</label>
-             <p id="limit-summary" class="hint"></p>
-           </details>
-           <label class="check switch"><input id="once-keep" type="checkbox" checked>本次保留原包</label>
-           <p class="warn hint" id="delete-warning" hidden>全部成功后将删除原包。选择性解压仍会保留。</p>
+           <div class="action-fields-more">
+             <label class="check switch"><input id="once-recursive" type="checkbox">解压内层压缩包</label>
+             <details id="once-nested"><summary>嵌套与清理选项</summary>
+               <label class="check"><input id="once-clean" type="checkbox">解压成功后删除中间包</label>
+               <label class="check"><input id="once-protect-resources" type="checkbox">跳过程序资源目录</label>
+               <label class="check"><input id="once-pair-volumes" type="checkbox">自动配对并解压分卷</label>
+               <label class="check"><input id="once-hidden" type="checkbox">识别并解压隐藏压缩包（较慢）</label>
+               <label class="check"><input id="once-carriers" type="checkbox">保留隐藏压缩包载体</label>
+               <p id="limit-summary" class="hint"></p>
+             </details>
+             <label class="check switch"><input id="once-keep" type="checkbox" checked>本次保留原包</label>
+             <p class="warn hint" id="delete-warning" hidden>全部成功后将删除原包。选择性解压仍会保留。</p>
+           </div>
           </div>
           <div class="run-bar"><button id="precheck-cancel" class="ghost" hidden>取消预检</button><span id="sel-count" aria-live="polite"></span><button id="btn-extract" class="primary" disabled>解压全部</button></div>
         </div>

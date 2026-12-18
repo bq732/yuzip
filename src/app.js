@@ -572,11 +572,14 @@ const vaultGuard = createStaleGuard();
 function invalidateVault() { vaultGuard.invalidate(); vaultLoaded = false; vaultPromise = null; }
 
 function reloadVault() { invalidateVault(); return loadVault(); }
-function loadVault() {
+function loadVault(quiet = false) {
   if (vaultLoaded) return Promise.resolve();
-  if (vaultPromise) return vaultPromise;
+  if (vaultPromise) {
+    if (!quiet) vaultPromise.reportError = true;
+    return vaultPromise;
+  }
   const seq = vaultGuard.next();
-  vaultPromise = api('/api/vault', 'POST', { action: 'list' }).then((r) => {
+  const promise = api('/api/vault', 'POST', { action: 'list' }).then((r) => {
     if (!vaultGuard.isCurrent(seq)) return;
     vault = r.items || [];
     $('vault-count').textContent = vault.length + " / " + (r.capacity || 200);
@@ -586,11 +589,13 @@ function loadVault() {
   }).catch((e) => {
     if (!vaultGuard.isCurrent(seq)) return;
     vaultLoaded = false;
-    toast('密码库读取失败: ' + e.message);
+    if (promise.reportError || !quiet) toast('密码库读取失败: ' + e.message);
   }).finally(() => {
     if (vaultGuard.isCurrent(seq)) vaultPromise = null;
   });
-  return vaultPromise;
+  promise.reportError = !quiet;
+  vaultPromise = promise;
+  return promise;
 }
 function maskVaultPasswords() {
   for (const pw of document.querySelectorAll('#vault-list .vault-pw')) pw.textContent = '••••••';
@@ -4150,7 +4155,8 @@ async function initializeAccount(request) {
   loadRecoveries(true);
   if (activeTab === 'settings') { loadVault(); loadAuthorizations(); }
   else if (!startupPath) {
-    // 打开前端即预热设置页的授权状态，首次进入设置页不再出现按钮禁用、共享按钮晚到。失败静默，进设置页时再提示。
+    // 打开前端即预热设置页的密码库与授权状态，首次进入设置页不再出现空列表、按钮禁用或卡片下移。
+    loadVault(true);
     loadAuthorizations(true);
   }
   // 文件关联优先，避免恢复后台任务抢走焦点、打断仍在等待授权的打开操作。

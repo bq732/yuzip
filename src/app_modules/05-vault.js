@@ -3,11 +3,14 @@ const vaultGuard = createStaleGuard();
 function invalidateVault() { vaultGuard.invalidate(); vaultLoaded = false; vaultPromise = null; }
 
 function reloadVault() { invalidateVault(); return loadVault(); }
-function loadVault() {
+function loadVault(quiet = false) {
   if (vaultLoaded) return Promise.resolve();
-  if (vaultPromise) return vaultPromise;
+  if (vaultPromise) {
+    if (!quiet) vaultPromise.reportError = true;
+    return vaultPromise;
+  }
   const seq = vaultGuard.next();
-  vaultPromise = api('/api/vault', 'POST', { action: 'list' }).then((r) => {
+  const promise = api('/api/vault', 'POST', { action: 'list' }).then((r) => {
     if (!vaultGuard.isCurrent(seq)) return;
     vault = r.items || [];
     $('vault-count').textContent = vault.length + " / " + (r.capacity || 200);
@@ -17,11 +20,13 @@ function loadVault() {
   }).catch((e) => {
     if (!vaultGuard.isCurrent(seq)) return;
     vaultLoaded = false;
-    toast('密码库读取失败: ' + e.message);
+    if (promise.reportError || !quiet) toast('密码库读取失败: ' + e.message);
   }).finally(() => {
     if (vaultGuard.isCurrent(seq)) vaultPromise = null;
   });
-  return vaultPromise;
+  promise.reportError = !quiet;
+  vaultPromise = promise;
+  return promise;
 }
 function maskVaultPasswords() {
   for (const pw of document.querySelectorAll('#vault-list .vault-pw')) pw.textContent = '••••••';
