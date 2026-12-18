@@ -16,7 +16,7 @@
     const root = document.documentElement;
     if (window === window.top) root.dataset.starting = 'window';
     else if (window.frameElement) {
-      // 只用于加载期间匹配嵌入元素的画布，不据此决定应用主题。跨域时 frameElement 为 null。
+      // 模块加载前先匹配内外画布，具体主题由主题模块单独选择。
       const scheme = getComputedStyle(window.frameElement).colorScheme;
       if (scheme) root.style.setProperty('--frame-scheme', scheme);
     }

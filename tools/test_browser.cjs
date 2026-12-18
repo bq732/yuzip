@@ -35,7 +35,7 @@ const path = require('node:path');
       if (sizeLimit) assert.match(text,/绕过体积上限.*占满磁盘/);
       else assert.doesNotMatch(text,/绕过体积上限|占满磁盘|继续解压|取消解压/);
     };
-    let configGate, failConfig = false, configReads = 0, rootReads = 0;
+    let configGate, moduleGate, failConfig = false, configReads = 0, rootReads = 0;
     const settings = {deleteOriginal:true,defaultFormat:'7z',protectResources:true,pairVolumes:true};
     const grants = new Set(), files = new Set(), shared = new Set(['/vol1/shared']), asked = [];
     let admin = false, denyDelete = false, deleteChecks = 0;
@@ -120,10 +120,23 @@ const path = require('node:path');
         }
         return r.fulfill({json:obj});
       }
-      if (name === 'host.html') return r.fulfill({contentType:'text/html',
-        body:'<!doctype html><style>body{margin:0;background:#ff0044}iframe{display:block;border:0;width:100vw;height:100vh}</style>' +
-          '<iframe name="app" style="color-scheme:' + (url.searchParams.has('dark') ? 'dark' : 'light') +
-          '" src="index.html?startup&slowHost&mobileHost=1"></iframe>'});
+      if (name === 'index.html' && moduleGate) {
+        // 使用独立模块地址，防止 WebKit 直接使用上一页已解析的模块。
+        const html = require('node:fs').readFileSync('src/index.html','utf8');
+        return r.fulfill({contentType:'text/html', body:html.replaceAll('"app.js"','"app.js?v=held"')});
+      }
+      if (name === 'app.js' && url.searchParams.get('v') === 'held') await moduleGate;
+      if (name === 'host.html') {
+        const background = url.searchParams.has('dark') ? '#101827' :
+          url.searchParams.has('light') ? '#f2f5fb' : url.searchParams.has('clear') ? 'transparent' : '#ff0044';
+        const overlay = url.searchParams.has('overlay') ? 'rgba(255,255,255,.65)' : 'transparent';
+        const scheme = url.searchParams.has('darkScheme') ? 'dark' : 'light';
+        return r.fulfill({contentType:'text/html',
+          body:'<!doctype html><style>body{margin:0;background:' + background + '}main{background:' + overlay +
+            '}iframe{display:block;border:0;width:100vw;height:100vh;color-scheme:' + scheme + '}</style>' +
+            '<main><div><iframe name="app" ' + (moduleGate ? 'data-src' : 'src') +
+            '="index.html?startup&slowHost&mobileHost=1"></iframe></div></main>'});
+      }
       if (name === 'vendor/trimjs.js') return r.fulfill({
         contentType:'application/javascript',
         body:`export class TrimApp {
@@ -208,12 +221,11 @@ const path = require('node:path');
     await page.setViewportSize({width:1280,height:800});
     await page.goto('http://yuzip.test/index.html?startup&slowHost');
     await page.waitForFunction(() => window.reads?.length && document.documentElement.dataset.uiStyle === 'glass');
-    assert(await page.isHidden('#theme-toggle'));
+    await initial(['dark','flat','glass','flat']);
     await page.evaluate(() => {
       window.change('dark');
       window.reads.forEach(resolve => resolve({theme:'light'}));
     });
-    await initial(['dark','flat','glass','flat']);
     assert.equal(await page.getAttribute('html','data-theme'),'dark');
     await page.evaluate(() => localStorage.setItem('com.yu.yuzip.theme','dark'));
     settings.navStyle = 'glass';
@@ -222,7 +234,7 @@ const path = require('node:path');
     await initial(['dark','flat','glass','flat']);
     assert.equal(await page.evaluate(() => window.themeReads || 0),0);
     await page.evaluate(() => localStorage.removeItem('com.yu.yuzip.theme'));
-    // 在宿主响应前采样真正的 iframe 画布。透明 CSS 在内外 color-scheme 不同时仍可能被补成黑白底。
+    // 模块下载期间采样真正的 iframe 画布。透明 CSS 在内外 color-scheme 不同时仍可能被补成黑白底。
     const hostBackgroundVisible = async () => {
       const shot = (await page.screenshot({clip:{x:7,y:7,width:3,height:3}})).toString('base64');
       return page.evaluate(async encoded => {
@@ -236,21 +248,42 @@ const path = require('node:path');
       }, shot);
     };
     await page.setViewportSize({width:390,height:844});
+    let releaseModule;
+    moduleGate = new Promise(resolve => { releaseModule = resolve; });
+    await page.emulateMedia({colorScheme:'dark'});
+    // 先等宿主页加载完再启动 iframe，避免 WebKit 截图等待被暂停的子页面加载。
+    await page.goto('http://yuzip.test/host.html');
+    await page.locator('iframe').evaluate(el => { el.src = el.dataset.src; });
+    await page.waitForFunction(() => {
+      const doc = document.querySelector('iframe')?.contentDocument;
+      return doc?.documentElement?.dataset.starting === 'frame' && !!doc.querySelector('link[rel=stylesheet]')?.sheet;
+    });
+    assert(await hostBackgroundVisible(), '启动画布遮挡了飞牛背景');
+    releaseModule();
+    moduleGate = null;
+    await page.frame({name:'app'}).waitForFunction(() => !!window.firstFrame);
     for (const theme of ['light','light','dark','dark']) {
-      // 设备配色故意与宿主相反，同时覆盖关闭期间切换、同主题反复重开两种情况。
+      // 设备、iframe 配色声明故意与底色相反。飞牛未响应时就应显示正确的第一帧。
       await page.emulateMedia({colorScheme:theme === 'dark' ? 'light' : 'dark'});
-      await page.goto('http://yuzip.test/host.html?' + theme);
+      const previous = await page.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme'));
+      await page.goto('http://yuzip.test/host.html?' + (theme === 'dark' ? 'dark' : 'light&darkScheme'));
       const app = page.frame({name:'app'});
       await app.waitForFunction(() => window.reads?.length);
-      assert(await app.isHidden('#theme-toggle'), '飞牛回复前不应展示上次的界面');
-      assert(await hostBackgroundVisible(), '启动画布遮挡了飞牛背景 ' + theme);
-      await app.evaluate(theme => window.reads.forEach(resolve => resolve({theme})),theme);
+      assert(await app.isVisible('#theme-toggle'), '等待飞牛主题时应能操作界面');
       await app.waitForFunction(() => !!window.firstFrame);
       assert.deepEqual(await app.evaluate(() => window.firstFrame),[theme,'flat','glass','glass']);
+      assert.equal(await app.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme')),previous);
+      await app.evaluate(theme => window.reads.forEach(resolve => resolve({theme})),theme);
       assert.equal(await app.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme')),theme);
     }
-    console.log('PASS transparent startup and first visible frame after theme changes and repeated opens');
-    // 嵌入窗口的桥接超时也要显示界面；等到返回时仍以飞牛为准。
+    for (const [query,expected] of [['dark&overlay&darkScheme','light'],['clear','light'],['clear&darkScheme','dark']]) {
+      await page.goto('http://yuzip.test/host.html?' + query);
+      const app = page.frame({name:'app'});
+      await app.waitForFunction(() => !!window.firstFrame);
+      assert.equal(await app.evaluate(() => window.firstFrame[0]),expected,query);
+    }
+    console.log('PASS nonblocking first frame, outer backgrounds, translucent layers, scheme fallback and repeated opens');
+    // 外层为红色，只用于首帧；飞牛返回浅色时以飞牛为准。
     await page.goto('http://yuzip.test/host.html');
     const frame = page.frame({name:'app'});
     await frame.waitForFunction(() => window.reads?.length);

@@ -87,4 +87,4 @@ renderExtractChips();
 $('config-retry').onclick = () => initializeAccount(window.loadStartupConfig());
 initializeAccount(window.startupConfig);
 delete window.startupConfig;
-waitForFirstTheme().finally(() => { delete document.documentElement.dataset.starting; });
+delete document.documentElement.dataset.starting;
