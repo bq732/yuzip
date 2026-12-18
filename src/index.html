@@ -30,7 +30,8 @@
           if (frame) {
             window.startupFrame = frame;
             const scheme = getComputedStyle(frame).colorScheme;
-            if (scheme && scheme !== 'normal') root.style.setProperty('--frame-scheme', scheme);
+            // 保留 normal：透明 iframe 只有 normal/light 才真正透出宿主；light dark 会在深色系统下补成黑底。
+            if (scheme) root.style.setProperty('--frame-scheme', scheme);
           }
         }
       } catch { /* 外层不可读也要继续初始化。 */ }
