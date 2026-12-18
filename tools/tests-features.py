@@ -191,9 +191,10 @@ def _settings_ui_autosave_contract():
     assert 'id="panel-vault"' not in html
     panel = html.split('id="panel-settings"', 1)[1].split('</main>', 1)[0]
     assert re.findall(r"<h2>([^<]+)</h2>", panel) == ["密码库", "授权管理", "自动解压与密码", "清理与嵌套", "默认压缩与解压行为", "外观"]
+    # 外观风格为分段按钮，直接提供 flat/glass 两个选项。
     for style in ("navStyle", "uiStyle"):
-        options = panel.split('id="pref-%s"' % style, 1)[1].split('</select>', 1)[0]
-        assert re.findall(r'<option value="([^"]+)"', options) == ["flat", "glass"]
+        options = panel.split('id="pref-%s"' % style, 1)[1].split('</div>', 1)[0]
+        assert re.findall(r'data-value="([^"]+)"', options) == ["flat", "glass"], style
     for vault_id in ("vault-pass", "vault-label", "btn-vault-add", "vault-list"):
         assert panel.count('id="%s"' % vault_id) == 1, vault_id
     assert 'id="btn-save-settings"' not in html, "设置页不应保留手动保存按钮"
