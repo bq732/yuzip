@@ -143,6 +143,15 @@ html[data-starting]::before {
   font:14px system-ui,sans-serif; visibility:hidden; animation:startup-wait 0s .6s forwards;
 }
 @keyframes startup-wait { to { visibility:visible } }
+#config-status:not([hidden]){
+  position:fixed;left:50%;transform:translateX(-50%);bottom:calc(var(--nav-h,0px) + 24px);
+  z-index:50;display:flex;align-items:center;gap:10px;width:max-content;max-width:calc(100% - 32px);
+  padding:10px 16px;border:1px solid var(--edge);border-radius:16px;box-shadow:var(--float);
+  background:var(--sheet);color:var(--ink);font-size:14px;overflow-wrap:anywhere
+}
+#config-status.pending{visibility:hidden;animation:startup-wait 0s .25s forwards}
+#config-retry{flex:none}
+main [inert]{pointer-events:none}
 
 *{box-sizing:border-box}
 /* 在应用内部滚动，根背景铺满 iframe，包括短页面右侧预留的滚动条区域。 */

@@ -198,6 +198,8 @@ jobs:
           "$NODE_PATH/.bin/playwright" install --with-deps chromium webkit
           node tools/test_browser.cjs
           YUZIP_WEBKIT=1 node tools/test_browser.cjs
+          node tools/test_startup.cjs
+          YUZIP_WEBKIT=1 node tools/test_startup.cjs
 
   # macOS 上 /tmp 是 /private/tmp 的符号链接：验证 testlib.py 的 realpath 归一化修复，
   # 该修复在 Linux 上是 no-op，只有 macOS runner 能覆盖。
