@@ -1,42 +1,80 @@
 // —— 职责：飞牛主题同步与固定偏好 ——
-// 初始值与事件均来自飞牛。独立打开或桥接不可用时使用浅色。
+// 跟随模式先读取当前飞牛窗口，SDK 返回的主题始终优先。
 const themeChoices = {
   auto: ['跟随系统', 'M17.45 12a5.45 5.45 0 1 1-10.9 0 5.45 5.45 0 1 1 10.9 0ZM3 9A9.5 9.5 0 0 1 19 5.6M19 2.3v3.6h-3.6M21 15a9.5 9.5 0 0 1-16 3.4M5 21.7v-3.6h3.6'],
   dark: ['固定深色', 'M20 15A9 9 0 0 1 9 3a9 9 0 1 0 11 12Z'],
   light: ['固定浅色', 'M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1'],
 };
 const themeKey = 'com.yu.yuzip.theme';
+const hostThemeKey = 'com.yu.yuzip.hostTheme';
+const hostFrame = window.startupFrame;
+delete window.startupFrame;
+let startupTheme = window.mobileStartup?.theme;
+delete window.mobileStartup;
 let themeMode = 'auto', hostTheme = null, themeSeq = 0;
 try {
   const saved = localStorage.getItem(themeKey);
   if (Object.hasOwn(themeChoices, saved)) themeMode = saved;
 } catch {}
-// 首次读取可能被 pageshow、前后台切换或主题事件替代，只接受最新结果。
-let finishFirstTheme;
-const firstTheme = new Promise(resolve => { finishFirstTheme = resolve; });
-if (themeMode !== 'auto') finishFirstTheme();
-async function waitForFirstTheme() {
-  // 桥接无响应时沿用本次窗口上一次有效底色，保留对晚到结果的监听。
-  const {themeScope, theme} = document.documentElement.dataset;
-  const warm = themeScope && (theme === 'dark' || theme === 'light');
-  const timer = setTimeout(() => finishFirstTheme('timeout'), warm ? 150 : 2000);
-  const result = await firstTheme;
-  clearTimeout(timer);
-  if ((result === 'timeout' || warm) && !hostTheme && document.documentElement.dataset.theme === 'dark') {
-    hostTheme = 'dark';
+function backgroundRGBA(color) {
+  if (/^rgba?\(/.test(color)) return color.match(/[\d.]+/g).map(Number);
+  // 浏览器可能保留 color(srgb …)、oklch(…) 等写法。只转换 CSS 色值，不读取页面像素。
+  if (!color || !CSS.supports('color', color)) return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 1;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.fillStyle = color;
+  ctx.fillRect(0, 0, 1, 1);
+  const [r,g,b,a] = ctx.getImageData(0, 0, 1, 1).data;
+  return [r,g,b,a / 255];
+}
+function frameTheme(frame) {
+  // 飞牛桌面的 html.class 与当前主题可能不同。以下 DOM 仅用于首屏，移动端可能没有这些节点。
+  const mode = frame.ownerDocument.body?.getAttribute('theme-mode');
+  if (mode === 'dark' || mode === 'light') return mode;
+
+  // 底板和内容区是兄弟节点。限定到当前窗口，避免读到其他应用或桌面背景。
+  const shell = frame.closest('.trim-ui__app-layout--window');
+  const backdrop = shell?.querySelector(':scope > .trim-ui__app-layout--background');
+  let remaining = 1, brightness = 0, scheme;
+  for (let el = backdrop || frame; el; el = el.parentElement || el.getRootNode().host) {
+    const style = getComputedStyle(el);
+    const declared = style.colorScheme?.replace(/\bonly\b/g, '').trim();
+    if (!scheme && (declared === 'dark' || declared === 'light')) scheme = declared;
+    const rgba = backgroundRGBA(style.backgroundColor);
+    if (!rgba) break;
+    const [r,g,b,a = 1] = rgba;
+    brightness += remaining * a * (0.299*r + 0.587*g + 0.114*b);
+    remaining *= 1 - a;
+    // 即使后面一层全黑或全白也不改变判断时，不必继续查找。
+    if (brightness >= 128) return 'light';
+    if (brightness + 255 * remaining < 128) return 'dark';
+    if (el === shell || style.backgroundImage !== 'none') break;
   }
-  drawTheme();
+  // 飞牛浅色桌面会移除 theme-mode。只有当前桌面窗口的底色无法判定时才用这个信号。
+  if (shell && mode === null) return 'light';
+  return scheme;
+}
+function initialTheme() {
+  try {
+    const mode = hostFrame && frameTheme(hostFrame);
+    if (mode) return mode;
+  } catch { /* 宿主不可访问时仍可直接启动。 */ }
+  try { if (localStorage.getItem(hostThemeKey) === 'dark') return 'dark'; } catch {}
+  return 'light';
 }
 function drawTheme() {
   const [label, icon] = themeChoices[themeMode];
-  const effective = themeMode === 'auto' ? (hostTheme || 'light') : themeMode;
+  const effective = themeMode === 'auto' ? (hostTheme || initialTheme()) : themeMode;
   document.documentElement.dataset.theme = effective;
   document.documentElement.dataset.themeMode = themeMode;
   $('theme-icon').setAttribute('d', icon);
   $('theme-label').textContent = label;
   const btn = $('theme-toggle');
-  btn.title = label + (themeMode === 'auto' ? '（飞牛' + (effective === 'dark' ? '深色' : '浅色') + '）' : '') + '，点击切换到' + themeChoices[nextTheme()][0];
+  btn.title = label + (themeMode === 'auto' && hostTheme ? '（飞牛' + (effective === 'dark' ? '深色' : '浅色') + '）' : '') + '，点击切换到' + themeChoices[nextTheme()][0];
   btn.setAttribute('aria-label', btn.title);
+  btn.title += '。仅保存在当前浏览器，不跨设备同步';
 }
 function nextTheme() {
   return { auto: 'dark', dark: 'light', light: 'auto' }[themeMode];
@@ -49,44 +87,54 @@ function acceptHostTheme(value) {
     ? (deviceScheme.matches ? 'dark' : 'light') : setting;
   if (mode !== 'dark' && mode !== 'light') return;
   ++themeSeq;
-  finishFirstTheme();
   if (hostTheme !== mode) {
-    try {
-      const scope = document.documentElement.dataset.themeScope;
-      sessionStorage.setItem('com.yu.yuzip.hostTheme' + (scope ? '.' + scope : ''), mode);
-    } catch {}
+    // 外层底色只决定本次首帧，缓存只记飞牛实际确认的值。
+    try { localStorage.setItem(hostThemeKey, mode); } catch {}
     hostTheme = mode;
     drawTheme();
   }
 }
 async function refreshHostTheme() {
   const seq = ++themeSeq;
+  const pending = startupTheme;
+  startupTheme = null;
   if (themeMode !== 'auto' || document.hidden) return;
   try {
-    const config = await app.getPlatformConfig();
+    const config = await (pending || app.getPlatformConfig());
     if (seq === themeSeq && !document.hidden) acceptHostTheme(config);
-  } catch { /* 旧版宿主没有配置接口，保留最近一次有效主题。 */ }
-  finally {
-    if (seq === themeSeq && !document.hidden) finishFirstTheme();
-  }
+  } catch { /* 桥接不可用时保留当前显示的主题。 */ }
 }
 $('theme-toggle').onclick = () => {
   themeMode = nextTheme();
-  try { localStorage.setItem(themeKey, themeMode); } catch {}
+  try { localStorage.setItem(themeKey, themeMode); }
+  catch { toast('浏览器无法保存主题，本次窗口仍生效'); }
   drawTheme();
   refreshHostTheme();
 };
-if (themeMode !== 'auto') drawTheme();
+window.addEventListener('storage', event => {
+  if (event.key !== themeKey && event.key !== null) return;
+  themeMode = Object.hasOwn(themeChoices, event.newValue) ? event.newValue : 'auto';
+  drawTheme();
+  refreshHostTheme();
+});
+drawTheme();
 refreshHostTheme();
 (async () => {
   try {
+    await app.ready();
+    if (app.isWeb !== true || app.isStandaloneWeb !== false) return;
     await app.$on('os/theme', acceptHostTheme);
-  } catch { /* 移动端没有事件总线，通过外观变化与页面生命周期事件同步。 */ }
+  } catch { /* 宿主初始化失败时仍可通过页面生命周期事件重试读取。 */ }
 })();
 if (deviceScheme?.addEventListener) deviceScheme.addEventListener('change', refreshHostTheme);
 else deviceScheme?.addListener?.(refreshHostTheme);
 window.addEventListener('focus', refreshHostTheme);
-window.addEventListener('pageshow', refreshHostTheme);
+// 仅跳过首次加载自带的 pageshow，避免作废首个回复。移动端恢复时未必带 persisted 标志。
+let firstPageShow = true;
+window.addEventListener('pageshow', event => {
+  if (!firstPageShow || event.persisted) refreshHostTheme();
+  firstPageShow = false;
+});
 window.addEventListener('pagehide', () => { ++themeSeq; });
 document.addEventListener('resume', refreshHostTheme);
 document.addEventListener('visibilitychange', refreshHostTheme);

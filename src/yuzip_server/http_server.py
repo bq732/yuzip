@@ -126,20 +126,27 @@ def _asset(root, name):
     return tag, mime, data
 
 
-def _entry_html(root, data, uid):
+@functools.lru_cache(maxsize=2)
+def _render_entry(data, versions):
+    # 入口只包含公开界面。版本取决于模板和实际引用的资源，同版本重新打包也能检测变化。
+    for name, version in versions:
+        ref = b'"' + name.encode() + b'"'
+        data = data.replace(ref, ref[:-1] + b'?v=' + version.encode() + b'"')
+    version = hashlib.sha256(data).hexdigest()
+    data = data.replace(b'data-ui-version=""', b'data-ui-version="' + version.encode() + b'"', 1)
+    return version, data
+
+
+def _entry_html(root):
+    template = _asset(root, "index.html")
+    if not template:
+        raise FileNotFoundError("index.html")
+    versions = []
     for name in _ASSETS:
         asset = _asset(root, name)
         if asset:
-            ref = b'"' + name.encode() + b'"'
-            data = data.replace(ref, ref[:-1] + b'?v=' + asset[0][1:-1].encode() + b'"')
-    if _yz_core.valid_uid(uid):
-        config = _page_config(uid)
-        config["deferBrowseRoots"] = True
-        config["themeScope"] = str(int(uid))
-        payload = json.dumps(config, ensure_ascii=True, separators=(",", ":")).replace("<", "\\u003c")
-        data = data.replace(b'<script type="application/json" id="startup-config"></script>',
-                            b'<script type="application/json" id="startup-config">' + payload.encode() + b'</script>', 1)
-    return data
+            versions.append((name, asset[0][1:-1]))
+    return _render_entry(template[2], tuple(versions))
 
 
 def _accepts_gzip(value):
@@ -716,6 +723,10 @@ def _post_list_page(handler, data, uid):
 @_value_error_as_400
 def _post_authorizations(handler, data, uid):
     action = data.get("action", "list")
+    # X-Trim-Isadmin 由飞牛网关在转发时统一注入：服务端只监听 0600 的
+    # unix socket（默认仅属主网关可连），客户端无法直连伪造此头。
+    # 与 _can_set_parallel 不同，这里不能用 uid==0 替代——飞牛管理员不一定是 uid 0，
+    # 否则会破坏「管理员添加/撤销共享目录」这一合法功能。
     admin = handler.headers.get("X-Trim-Isadmin", "").lower() == "true"
     if action != "list" and handler.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
         raise ValueError("请使用 JSON 请求")
@@ -821,7 +832,12 @@ class Handler(BaseHTTPRequestHandler):
                 data = {"ok": True, "browseRoots": _yz_pathutil.authorized_roots(uid)}
             else:
                 data = _page_config(uid)
-                data["browseRoots"] = _yz_pathutil.authorized_roots(uid)
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                if query.get("startup") == ["1"]:
+                    data["deferBrowseRoots"] = True
+                    data["uiVersion"] = _entry_html(os.path.realpath(_yz_config.WWW_DIR))[0]
+                else:
+                    data["browseRoots"] = _yz_pathutil.authorized_roots(uid)
             _yz_http_helpers.json_response(self, 200, data)
             return
         if path in ("/api/jobs", "/api/job", "/api/job/log"):
@@ -902,11 +918,9 @@ class Handler(BaseHTTPRequestHandler):
         etag, mime, data = asset
         cache = "private, no-cache"
         if name == "index.html":
-            uid = self._uid()
-            data = _entry_html(www_root, data, uid)
+            _, data = _entry_html(www_root)
             etag = _content_tag(data)
-            if not _yz_core.valid_uid(uid):
-                cache = "no-store"
+            cache = "private, max-age=86400"
         elif name in _ASSETS:
             # 只有与当前内容严格匹配的地址才可直接复用，旧地址和无版本地址仍需校验。
             query = urllib.parse.urlsplit(self.path).query
@@ -926,7 +940,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         if compress:
-            data = _compressed_asset(data) if name in _ASSETS else gzip.compress(data, compresslevel=3, mtime=0)
+            data = _compressed_asset(data) if name in _ASSETS or name == "index.html" else gzip.compress(data, compresslevel=3, mtime=0)
             self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(data)))

@@ -133,16 +133,22 @@
 :root:not([data-theme-mode="auto"]) .half-disc{display:none}
 @media(max-width:640px){.topbar:has(#theme-toggle){position:static}}
 
-/* 模块和样式表下载期间只绘制底色，避免默认控件先出现并触发颜色过渡。 */
-html[data-starting] body { display:none }
+/* 首帧的隐藏与嵌入窗口底色在 index.html 里先于外部样式生效。 */
 html[data-starting="window"] { background:var(--bg); color:var(--muted) }
-html[data-starting="window"]:not([data-theme]) { background:Canvas; color:CanvasText; color-scheme:light dark }
-html[data-starting="frame"] { background:transparent; color-scheme:light dark }
 html[data-starting]::before {
   content:"正在加载雨压缩…"; position:fixed; inset:0; display:grid; place-items:center;
   font:14px system-ui,sans-serif; visibility:hidden; animation:startup-wait 0s .6s forwards;
 }
 @keyframes startup-wait { to { visibility:visible } }
+#config-status:not([hidden]){
+  position:fixed;left:50%;transform:translateX(-50%);bottom:calc(var(--nav-h,0px) + 24px);
+  z-index:50;display:flex;align-items:center;gap:10px;width:max-content;max-width:calc(100% - 32px);
+  padding:10px 16px;border:1px solid var(--edge);border-radius:16px;box-shadow:var(--float);
+  background:var(--sheet);color:var(--ink);font-size:14px;overflow-wrap:anywhere
+}
+#config-status.pending{visibility:hidden;animation:startup-wait 0s .25s forwards}
+#config-retry{flex:none}
+main [inert]{pointer-events:none}
 
 *{box-sizing:border-box}
 /* 在应用内部滚动，根背景铺满 iframe，包括短页面右侧预留的滚动条区域。 */

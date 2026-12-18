@@ -32,7 +32,10 @@ start() {
   export PYTHONUTF8=1
   export PYTHONDONTWRITEBYTECODE=1
   export PYTHONUNBUFFERED=1
-  local PY="$TRIM_APPDEST/runtime/bin/python3.12"
+  # 次版本号从包内实际文件探测，不在脚本里写死（升级内置 Python 时无需改运行时）。
+  # 打包时 bin/ 下只有一个 python3.<minor>，取第一个即可；无匹配时落到字面串，下面的 -x 检查会报错。
+  local py_candidates=("$TRIM_APPDEST"/runtime/bin/python3.*)
+  local PY="${py_candidates[0]}"
   if [ ! -x "$PY" ]; then
     echo "未找到内置 Python：$PY"
     return 1

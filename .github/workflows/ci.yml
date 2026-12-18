@@ -69,6 +69,7 @@ jobs:
               cp.read(path, encoding='utf-8')
               return {k: v.strip('"') for k, v in cp['common'].items()}
 
+          import re
           m = manifest_kv('src/manifest')
           zh = section('src/i18n/zh-CN')
           en = section('src/i18n/en-US')
@@ -79,11 +80,23 @@ jobs:
               errors.append('manifest.change_log != zh-CN.changelog')
           if set(zh) != set(en):
               errors.append('zh-CN 与 en-US 的键不一致')
+          # en-US 文案必须跟随版本漂移：版本号前缀与中文一致，且两者都带版本号。
+          # 只比版本号而非整段文案（中英文本差异是预期的），防止升级时忘记同步英文 changelog。
+          ver = m.get('version', '')
+          if not ver:
+              errors.append('manifest 缺少 version')
+          else:
+              for label, text in (('zh-CN', zh.get('changelog', '')), ('en-US', en.get('changelog', ''))):
+                  head = re.match(r'v(\d+\.\d+\.\d+)', text.strip())
+                  if not head:
+                      errors.append('%s.changelog 缺少版本号前缀' % label)
+                  elif head.group(1) != ver:
+                      errors.append('%s.changelog 版本 %s != manifest %s' % (label, head.group(1), ver))
           # 回归数不写入用户可见文案（manifest/i18n 只作描述），由下方 EXPECTED_REGRESS 守护。
           if errors:
               print('\n'.join(errors), file=sys.stderr)
               sys.exit(1)
-          print('manifest/i18n 同步校验通过')
+          print('manifest/i18n 同步校验通过（含 en-US 版本号）')
           PY
 
       # 唯一计数来源：tests-regress.py 增删用例时同步这里与 README「期望 N pass」。
@@ -91,6 +104,7 @@ jobs:
         env:
           YUZIP_DEV_NO_ACL: '1'
           EXPECTED_REGRESS: '220'
+          SKIP_MAX: '5'
           YUZIP_TMP: /tmp/yuzip-ci
         run: |
           set -euo pipefail
@@ -105,6 +119,12 @@ jobs:
           [ "$fail" = "0" ] || { echo "回归有 ${fail} 项失败"; exit 1; }
           total=$((pass + skip))
           [ "$declared" = "$total" ] || { echo "期望 ${declared} 项，实际 pass+skip=${total}"; exit 1; }
+          # 跳过必须显式列明细且设上限，防止关键用例因环境缺依赖长期静默跳过而 CI 全绿。
+          if [ "$skip" -gt 0 ]; then
+            echo "=== 跳过明细（${skip} 项）==="
+            grep '^SKIP ' /tmp/regress.out || true
+            [ "$skip" -le "$SKIP_MAX" ] || { echo "跳过 ${skip} 项超过上限 ${SKIP_MAX}"; exit 1; }
+          fi
 
       - name: 下载联动回归
         run: python3 tools/test_downloads.py
@@ -113,13 +133,33 @@ jobs:
         env:
           YUZIP_DEV_NO_ACL: '1'
           YUZIP_FEATURE_TMP: /tmp/yuzip-ci-features
-        run: python3 tools/tests-features.py
+          EXPECTED_FEATURES: '87'
+        run: |
+          set -euo pipefail
+          python3 tools/tests-features.py | tee /tmp/features.out
+          # 功能测试汇总行形如「87 pass, 0 fail」；缺行或有失败都要拦住。
+          declared="$EXPECTED_FEATURES"
+          summary=$(grep -oE '^[0-9]+ pass, [0-9]+ fail' /tmp/features.out | tail -1 || true)
+          pass=$(echo "$summary" | awk '{print $1}')
+          fail=$(echo "$summary" | awk '{print $3}')
+          [ -n "$summary" ] || { echo "未找到功能测试汇总行"; exit 1; }
+          [ "$fail" = "0" ] || { echo "功能测试有 ${fail} 项失败"; exit 1; }
+          [ "$declared" = "$pass" ] || { echo "期望 ${declared} 项，实际 pass=${pass}"; exit 1; }
 
       # 基线在 Apple Silicon 上采集；跨平台/共享 runner 波动较大，放宽到 10 倍只拦数量级退化。
+      # 基线含 cpu/child_cpu 字段时另行断言 CPU 时间（不受 IO/调度抖动影响）；结果上传 artifact 供趋势追踪。
       - name: 解压性能基准（对比基线）
         run: |
+          set -euo pipefail
           python3 tools/bench-extract.py --baseline tools/bench-baseline.json \
-            --size-mb 64 --runs 3 --max-regress 9
+            --size-mb 64 --runs 3 --max-regress 9 | tee "$RUNNER_TEMP/bench.out"
+
+      - name: 上传性能基准结果
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ github.run_id }}
+          path: ${{ runner.temp }}/bench.out
+          if-no-files-found: error
 
       - name: 定向测试
         env:
@@ -161,3 +201,76 @@ jobs:
           "$NODE_PATH/.bin/playwright" install --with-deps chromium webkit
           node tools/test_browser.cjs
           YUZIP_WEBKIT=1 node tools/test_browser.cjs
+          node tools/test_startup.cjs
+          YUZIP_WEBKIT=1 node tools/test_startup.cjs
+
+  # macOS 上 /tmp 是 /private/tmp 的符号链接：验证 testlib.py 的 realpath 归一化修复，
+  # 该修复在 Linux 上是 no-op，只有 macOS runner 能覆盖。
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 下载并校验 7-Zip (macOS arm64)
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o /tmp/7z-mac.tar.xz \
+            https://github.com/ip7z/7zip/releases/download/26.06/7z2606-mac.tar.xz
+          echo "b6f17920b4240940461dac8ef4009891881ac44d2a5ead625ede2ec8472185dd  /tmp/7z-mac.tar.xz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/7zmac"
+          tar -xJf /tmp/7z-mac.tar.xz -C "$RUNNER_TEMP/7zmac" 7zz
+          chmod +x "$RUNNER_TEMP/7zmac/7zz"
+          echo "YUZIP_7Z=$RUNNER_TEMP/7zmac/7zz" >> "$GITHUB_ENV"
+
+      - name: 语法检查（Python）
+        run: python3 -m py_compile src/server.py src/yuzip_server/*.py
+
+      - name: 回归与功能测试（macOS 路径）
+        env:
+          YUZIP_DEV_NO_ACL: '1'
+        run: |
+          set -euo pipefail
+          python3 tools/tests-regress.py
+          python3 tools/tests-features.py
+          python3 tools/test_split_bigfile.py
+      # frozen Python 3.15 的 os 无 getxattr；显式模拟该缺失，确保 ACL 查询走 AttributeError 降级而非崩溃。
+      - name: 无 getxattr 降级验证
+        env:
+          YUZIP_DEV_NO_ACL: '1'
+        run: |
+          set -euo pipefail
+          PYTHONPATH=src python3 - <<'PY'
+          import os
+          from unittest.mock import patch
+          from yuzip_server import acl
+          with patch.object(os, "geteuid", return_value=1000), \
+               patch.object(os, "access", return_value=True), \
+               patch.object(os, "getxattr", side_effect=AttributeError("os has no getxattr"), create=True):
+              assert acl._package_read_acl("/tmp") is False
+          print("PASS 无 os.getxattr 时 _package_read_acl 优雅降级为 False")
+          PY
+
+  # arm64 产物此前从未在 CI 构建/smoke：用原生 aarch64 runner 覆盖。
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 构建并验证 arm64 FPK
+        env:
+          YUZIP_ARCHS: arm
+          YUZIP_NOSIGN: '1'
+        run: |
+          set -euo pipefail
+          export FNPACK="$RUNNER_TEMP/fnpack"
+          curl -fsSL --retry 3 -o "$FNPACK" https://static2.fnnas.com/fnpack/fnpack-1.3.3-linux-arm
+          echo "213c05a3df07ff881110d9f227926cd2d19601fc4f621815e673bd9ec0ff9373  $FNPACK" | sha256sum -c -
+          chmod +x "$FNPACK"
+          bash build.sh
+          python3 tools/smoke_fpk.py dist/*-arm.fpk

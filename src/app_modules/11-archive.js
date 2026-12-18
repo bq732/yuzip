@@ -37,8 +37,8 @@ async function startExtractNow(automatic = false) {
       if (probe && probe.notice) toast(probe.notice);
       // 探测期间换包或改为多选，不能再按原路径提交全量解压。
       if (extractSelection().length !== 1 || path !== currentExtractPath() || listing !== originalListing) return;
-      if (automatic && (probe.fromSuffix || listing?.path !== path
-          || listing.fromSuffix || !cfg?.settings?.autoStartFromOpen)) return;
+      if (automatic && (probe.fromSuffix || listing?.path !== path || $('panel-extract').hidden
+          || listing.fromSuffix || cfg?.settings?.autoStartFromOpen !== true)) return;
     } catch (e) {
       showAlert('无法解压', e.message + '。已中止操作。');
       return;
@@ -348,7 +348,7 @@ const SINGLE_STREAM_FORMATS = ['xz', 'bz2', 'gz'];
 // 格式基础能力：优先取后端 /api/config 下发的 archiveCapabilities（唯一口径），
 // 仅在配置未加载/缺项时回退到 06a-config.js 的同构兜底表。
 function formatCapabilities(fmt) {
-  const table = (cfg && cfg.archiveCapabilities) || FALLBACK_CONFIG.archiveCapabilities;
+  const table = (cfg && cfg.archiveCapabilities) || fallbackCapabilities;
   return table[fmt] || { volume: false, archiveCodepage: false, password: false, passwordEncoding: false };
 }
 
@@ -480,55 +480,57 @@ $('btn-archive-pwd').onclick = () => {
   }, 'archive');
 };
 $('btn-archive').onclick = async () => {
-  // 慢网双击会起两个任务写同一输出文件，故防重
+  // 慢网双击会起两个任务写同一输出文件，故防重。
+  // 必须同步置位：校验阶段有多个 await，晚置位会让这些窗口内可并发进入。
   if (archiving) return;
-  const out = $('archive-out').value.trim();
-  const typed = normalizePathList($('src-path').value);
-  const allSources = mergePaths(sources, typed);
-  if (!allSources.length) { toast('请先添加要压缩的文件或文件夹'); return; }
-  if (cfg?.canRequestAccess) {
-    const first = allSources[0];
-    const destination = out || parentPath(first) + '/';
-    const ok = await ensureAccess({sources:allSources, output:destination});
-    if (!ok || archiving) return;
-    if (out !== $('archive-out').value.trim() ||
-        JSON.stringify(allSources) !== JSON.stringify(mergePaths(sources,normalizePathList($('src-path').value)))) {
-      toast('压缩路径已变化，请重新提交'); return;
-    }
-  }
-  // xz/bz2/gz 遇目录/多源会报退出码2，提前拦截并给建议
-  
-  const curFmt = $('archive-fmt').value;
-  if (SINGLE_STREAM_FORMATS.includes(curFmt)) {
-    // 手输路径可能还没统计过：先补齐大小/类型，再判断目录与多源
-    const unknown = allSources.filter(s => !sourceStats[s]);
-    if (unknown.length) {
-      try {
-        const items = await statPaths(unknown);
-        items.forEach((it, i) => {
-          sourceStats[unknown[i]] = it;
-          if (it.path) sourceStats[it.path] = it;
-        });
-      } catch (e) {  }
-    }
-    const anyDir = allSources.some(s => sourceStats[s] && sourceStats[s].dir);
-    if (allSources.length > 1 || anyDir) {
-      toast(curFmt + ' 只能压缩单个文件，目录或多个文件请改用 tar.' + curFmt);
-      return;
-    }
-  }
-  // 置灰项不再提交，避免后端按无效组合报错
-  const caps = capabilities();
-  const volume = caps.volume ? selectedVolumeValue() : '';
-  
-  const volRaw = ($('volume').value === 'custom') ? ($('volume-size').value || '').trim() : '';
-  if (caps.volume && $('volume').value === 'custom' && !/^[1-9]\d*$/.test(volRaw)) {
-    toast('请填写有效的分卷大小（正整数，单位 KB/MB/GB）'); return;
-  }
-  // 校验通过才清空并入来源，失败保留输入避免重填
-  sources = allSources; $('src-path').value = ''; refreshSources();
-  archiving = true; $('btn-archive').disabled = true;
+  archiving = true;
+  $('btn-archive').disabled = true;
   try {
+    const out = $('archive-out').value.trim();
+    const typed = normalizePathList($('src-path').value);
+    const allSources = mergePaths(sources, typed);
+    if (!allSources.length) { toast('请先添加要压缩的文件或文件夹'); return; }
+    if (cfg?.canRequestAccess) {
+      const first = allSources[0];
+      const destination = out || parentPath(first) + '/';
+      const ok = await ensureAccess({sources:allSources, output:destination});
+      if (!ok) return;
+      if (out !== $('archive-out').value.trim() ||
+          JSON.stringify(allSources) !== JSON.stringify(mergePaths(sources,normalizePathList($('src-path').value)))) {
+        toast('压缩路径已变化，请重新提交'); return;
+      }
+    }
+    // xz/bz2/gz 遇目录/多源会报退出码2，提前拦截并给建议
+  
+    const curFmt = $('archive-fmt').value;
+    if (SINGLE_STREAM_FORMATS.includes(curFmt)) {
+      // 手输路径可能还没统计过：先补齐大小/类型，再判断目录与多源
+      const unknown = allSources.filter(s => !sourceStats[s]);
+      if (unknown.length) {
+        try {
+          const items = await statPaths(unknown);
+          items.forEach((it, i) => {
+            sourceStats[unknown[i]] = it;
+            if (it.path) sourceStats[it.path] = it;
+          });
+        } catch (e) {  }
+      }
+      const anyDir = allSources.some(s => sourceStats[s] && sourceStats[s].dir);
+      if (allSources.length > 1 || anyDir) {
+        toast(curFmt + ' 只能压缩单个文件，目录或多个文件请改用 tar.' + curFmt);
+        return;
+      }
+    }
+    // 置灰项不再提交，避免后端按无效组合报错
+    const caps = capabilities();
+    const volume = caps.volume ? selectedVolumeValue() : '';
+  
+    const volRaw = ($('volume').value === 'custom') ? ($('volume-size').value || '').trim() : '';
+    if (caps.volume && $('volume').value === 'custom' && !/^[1-9]\d*$/.test(volRaw)) {
+      toast('请填写有效的分卷大小（正整数，单位 KB/MB/GB）'); return;
+    }
+    // 校验通过才清空并入来源，失败保留输入避免重填
+    sources = allSources; $('src-path').value = ''; refreshSources();
     const output = out || defaultOut();
     await startJob('/api/archive', {
       sources: allSources, output, fmt: $('archive-fmt').value,

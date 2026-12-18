@@ -7,7 +7,7 @@ function setMuted(control, disabled, title) {
 }
 
 
-// 兜底能力表只在 /api/config 拉取失败时使用，字段与后端 archive_format_capabilities 同构；
+// 格式控件初始化期间和旧后端缺少能力字段时使用，与 archive_format_capabilities 同构。
 // 正常路径由后端单点下发 archiveCapabilities（与 do_archive 实际分支保持一致）。
 const FALLBACK_FORMATS = ['7z', 'zip', 'tar', 'tar.gz', 'tar.bz2', 'tar.xz', 'tar.zst', 'gz', 'bz2', 'xz'];
 const FALLBACK_ZIP_LIKE = ['zip', 'jar', 'whl', 'apk', 'epub', 'docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp'];
@@ -25,34 +25,14 @@ function fallbackArchiveCapabilities() {
   }
   return caps;
 }
-const FALLBACK_CONFIG = {
-  codepages: [
-    { value: '', label: '自动 / UTF-8（默认）' }, { value: 'gbk', label: 'GBK / CP936（简体中文）' },
-    { value: 'gb18030', label: 'GB18030（简体中文扩展）' }, { value: 'big5', label: 'Big5 / CP950（繁体中文）' },
-    { value: 'cp932', label: 'Shift-JIS / CP932（日文）' }, { value: 'cp949', label: 'EUC-KR / CP949（韩文）' },
-    { value: 'cp437', label: 'CP437（DOS 西欧）' }, { value: 'cp850', label: 'CP850（DOS 拉丁）' }
-  ],
-  formats: FALLBACK_FORMATS,
-  archiveCapabilities: fallbackArchiveCapabilities(),
-  extractOnly: ['rar', 'rar5', 'arj', 'lzh', 'iso', 'cab', 'wim'],
-  home: '', browseRoots: []
-};
-async function loadConfig() {
-  try {
-    // 旧版入口或静态开发页未内嵌配置时，保留原有接口。
-    const raw = $('startup-config')?.textContent;
-    if (raw) {
-      try { cfg = JSON.parse(raw); } catch { /* 回退到接口 */ }
-    }
-    if (!cfg?.ok) cfg = await api('/api/config');
-    setStatus(true);
-  } catch (e) {
-    // 拉取失败给降级默认值，避免下拉永久空白
-    cfg = Object.assign({}, FALLBACK_CONFIG);
-    // 任务页可能未渲染，用 toast 保证提示可见
-    setStatus(false, '配置加载失败，已使用默认值: ' + e.message);
-    toast('配置加载失败，已使用默认值: ' + e.message);
+const fallbackCapabilities = fallbackArchiveCapabilities();
+
+function applyConfig(config) {
+  if (!config?.settings || typeof config.settings !== 'object' ||
+      !config.codepages?.length || !config.formats?.length || !Array.isArray(config.extractOnly)) {
+    throw Error('当前账号配置不完整');
   }
+  cfg = config;
   // 保留已推断代码页，避免重建下拉时冲掉
   const guessed = $('codepage') ? $('codepage').value : '';
   const buildCodepages = (sel) => {
@@ -77,12 +57,12 @@ async function loadConfig() {
 }
 
 async function initFromUrl() {
-  const p = new URLSearchParams(location.search).get('path');
-  if (!p) return;
+  const p = startupPath;
+  if (!p || extractSelection().length || activeTab !== 'extract') return;
   // 先申请再读取文件统计。等待时若用户改选，不启动来源于旧链接的任务。
   if (cfg?.canRequestAccess) {
     const seq = listGuard.next();
-    if (!await ensureAccess({files:[p]}) || !listGuard.isCurrent(seq) ||
+    if (!await ensureAccess({files:[p]}) || !listGuard.isCurrent(seq) || startupPath !== p ||
         extractSelection().length || $('panel-extract').hidden) return;
   }
   // 只进 chip，输入框留空，避免把长路径摊在界面上
@@ -91,7 +71,7 @@ async function initFromUrl() {
   invalidateListing();   // 同步已选文件 chip 与入口按钮
   $('path-hint').dataset.source = 'file-manager';  // 文件管理器来源标记（invalidate 之后）
   syncExtractMode();
-  if (cfg && cfg.settings && cfg.settings.autoStartFromOpen) setAutoStartPending(p);
+  if (cfg.settings.autoStartFromOpen === true) setAutoStartPending(p);
   doList();
 }
 

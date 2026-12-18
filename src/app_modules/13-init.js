@@ -20,23 +20,71 @@ try {
   if (!lang.startsWith('zh')) document.title = 'YuZip';
 } catch (e) {  }
 
-// 初始化须串行：先建下拉，否则 doList 设的代码页被冲掉
-async function initializePage() {
-  const themeReady = waitForFirstTheme();
+// 外观可独立使用。业务控件只在本次网关配置通过校验、下拉和一次性选项就绪后解锁。
+const accountSections = document.querySelectorAll(
+  '#panel-extract, #panel-create, #panel-tasks, #panel-settings .card:not(.appearance)');
+function lockAccountSections(locked) {
+  for (const section of accountSections) {
+    section.toggleAttribute('inert', locked);
+    section.setAttribute('aria-busy', String(locked));
+  }
+}
+// 兼容尚不支持 inert 的旧版内嵌浏览器。
+if (!('inert' in HTMLElement.prototype)) {
+  for (const type of ['click', 'keydown', 'beforeinput', 'change', 'focusin']) {
+    document.addEventListener(type, event => {
+      if (!event.target.closest?.('[inert]')) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (type === 'focusin') event.target.blur();
+    }, true);
+  }
+}
+
+async function initializeAccount(request) {
+  const status = $('config-status');
+  const retry = $('config-retry');
+  retry.hidden = true;
+  status.classList.add('pending');
+  $('config-message').textContent = startupPath ? '正在读取设置，随后打开压缩包…' : '正在读取当前账号设置…';
   try {
-    await loadConfig();
+    const {config, error, redirecting} = await request;
+    if (redirecting) return;
+    if (error) throw Error(error);
+    applyConfig(config);
+    migrateAppearance(cfg.settings);
     renderSettingsForm();
     resetOnceOptions();
     loadDefaults();
     restoreFolds();
-    await themeReady;
-  } finally {
-    delete document.documentElement.dataset.starting;
+  } catch (error) {
+    cfg = null;
+    $('config-message').textContent = '加载设置失败，文件操作已暂停。' + error.message;
+    status.classList.remove('pending');
+    retry.hidden = false;
+    return;
   }
+  status.hidden = true;
+  lockAccountSections(false);
   loadRecoveries(true);
+  if (activeTab === 'settings') { loadVault(); loadAuthorizations(); }
+  // 文件关联优先，避免恢复后台任务抢走焦点、打断仍在等待授权的打开操作。
   initFromUrl();
-  resumeBackgroundJobs();
+  if (activeTab === 'tasks') { startMonitor(); refreshDownloads(); }
+  else resumeBackgroundJobs();
 }
-initializePage();
+
+lockAccountSections(true);
+const restoredTab = document.documentElement.dataset.startupTab;
+if (restoredTab) {
+  startupPath = null;
+  showTab(restoredTab);
+}
+loadAppearance();
+restoreFolds();
 renderSources();
 renderExtractChips();
+$('config-retry').onclick = () => initializeAccount(window.loadStartupConfig());
+initializeAccount(window.startupConfig);
+delete window.startupConfig;
+delete document.documentElement.dataset.starting;
