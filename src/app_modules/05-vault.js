@@ -114,6 +114,7 @@ async function openVaultEdit(v) {
     r = await api('/api/vault', 'POST', {action:'reveal', id:v.id});
     if (editingVaultId !== v.id || activeTab !== 'settings' || document.hidden) return;
     $('vault-edit-pass').value = r.password;
+    syncPasswordClear($('vault-edit-pass'), $('vault-edit-pass-clear'));
   } catch (e) { toast(e.message); return; }
   $('vault-edit-encoding').value = passwordEncodingValue(r.encoding ?? v.encoding);
   $('vault-edit-label').value = v.label || '';
@@ -124,6 +125,7 @@ function closeVaultEdit() {
   closeModal('vault-edit-modal');
   editingVaultId = null;
   $('vault-edit-pass').value = '';
+  syncPasswordClear($('vault-edit-pass'), $('vault-edit-pass-clear'));
   $('vault-edit-encoding').value = '';
   $('vault-edit-label').value = '';
   syncPasswordVisibility($('vault-edit-pass'), $('vault-edit-pass-show'), false);
@@ -155,6 +157,7 @@ $('btn-vault-add').onclick = async () => {
       $('vault-encoding') ? $('vault-encoding').value : '')) {
     toast('已保存到密码库');
     $('vault-pass').value = '';
+    syncPasswordClear($('vault-pass'), $('vault-pass-clear'));
     $('vault-label').value = '';
     $('vault-encoding').value = '';
     syncPasswordVisibility($('vault-pass'), $('vault-pass-show'), false);

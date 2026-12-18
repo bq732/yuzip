@@ -81,33 +81,56 @@ else mobileNavigation?.addListener?.(syncThemeButtonStyle);
 // 只迁移从未设置过的风格。慢响应不能覆盖用户在等待期间的选择。
 const appearanceKeys = ['navStyle', 'uiStyle'];
 const missingStyles = new Set();
+const appearanceLabels = {navStyle:'导航栏风格',uiStyle:'界面风格'};
+function normalizeStyle(value) {
+  return value === 'glass' ? 'glass' : 'flat';
+}
+// 分段按钮替代原生下拉：直接显示全部选项，点一次即生效，不依赖下拉展开状态。
+function syncStyleButtons(key, value) {
+  const group = $('pref-' + key);
+  if (!group) return;
+  const selected = normalizeStyle(value);
+  for (const btn of group.querySelectorAll('button[data-value]')) {
+    const on = btn.dataset.value === selected;
+    btn.setAttribute('aria-pressed', String(on));
+    btn.classList.toggle('active', on);
+  }
+}
 function applyStyle(key, value) {
-  const control = $('pref-' + key);
-  control.value = value === 'glass' ? 'glass' : 'flat';
-  document.documentElement.dataset[key] = control.value;
+  const selected = normalizeStyle(value);
+  syncStyleButtons(key, selected);
+  document.documentElement.dataset[key] = selected;
   syncThemeButtonStyle();
   updateFoldSummaries();
 }
-function loadAppearance() {
+function selectAppearance(key, value) {
+  const selected = normalizeStyle(value);
   const state = $('appearance-state');
+  missingStyles.delete(key);
+  applyStyle(key, selected);
+  try {
+    localStorage.setItem('com.yu.yuzip.' + key, selected);
+    saveRetry(key);
+    state.textContent = '已保存在此浏览器';
+  } catch {
+    state.textContent = '保存失败，仅本次窗口生效';
+    // 恢复存储后点击重试：再次应用并尝试写入当前浏览器。
+    saveRetry(key, appearanceLabels[key], () => selectAppearance(key, selected));
+  }
+}
+function loadAppearance() {
   for (const key of appearanceKeys) {
-    const control = $('pref-' + key);
+    const group = $('pref-' + key);
     const value = document.documentElement.dataset[key];
     if (!value) missingStyles.add(key);
     applyStyle(key, value);
-    control.disabled = false;
-    control.onchange = () => {
-      missingStyles.delete(key);
-      applyStyle(key, control.value);
-      try {
-        localStorage.setItem('com.yu.yuzip.' + key, control.value);
-        saveRetry(key);
-        state.textContent = '已保存在此浏览器';
-      } catch {
-        state.textContent = '保存失败，仅本次窗口生效';
-        retryPreference(key, control, control.value);
-      }
-    };
+    for (const btn of group.querySelectorAll('button[data-value]')) {
+      btn.disabled = false;
+      btn.onclick = () => {
+        if (btn.getAttribute('aria-pressed') === 'true') return;
+        selectAppearance(key, btn.dataset.value);
+      };
+    }
   }
   window.addEventListener('storage', event => {
     for (const key of appearanceKeys) {
@@ -176,7 +199,10 @@ function updateFoldSummaries() {
     if (!card.classList.contains('folded')) continue;
     const summary = card.querySelector('.fold-summary');
     if (card.classList.contains('appearance')) {
-      const style = key => $('pref-' + key).selectedOptions[0].textContent;
+      const style = key => {
+        const btn = $('pref-' + key)?.querySelector('button[aria-pressed="true"]');
+        return btn ? btn.textContent : '';
+      };
       summary.textContent = '导航栏 ' + style('navStyle') + ' · 界面 ' + style('uiStyle');
     } else if (card.classList.contains('defaults')) {
       summary.textContent = [...card.querySelectorAll('select')].map(el => {
@@ -261,8 +287,7 @@ function saveRetry(id,label,retry) {
   area.hidden = !area.childElementCount;
 }
 function retryPreference(key,control,value) {
-  const labels = {navStyle:'导航栏风格',uiStyle:'界面风格',defaultFormat:'压缩格式',
-    defaultLevel:'压缩等级',defaultPolicy:'同名处理',defaultThreads:'线程数'};
+  const labels = {defaultFormat:'压缩格式',defaultLevel:'压缩等级',defaultPolicy:'同名处理',defaultThreads:'线程数'};
   saveRetry(key,labels[key],() => { control.value = value; control.onchange(); });
 }
 function restoreFolds() {

@@ -265,7 +265,7 @@ const path = require('node:path');
     await page.click('#tab-settings');
     await page.click('.appearance .fold');
     assert.match(await page.innerText('#appearance-note'),/当前浏览器.*其他浏览器或设备/);
-    await page.selectOption('#pref-navStyle','glass');
+    await page.click('#pref-navStyle button[data-value="glass"]');
     releaseConfig();
     configGate = null;
     await page.waitForSelector('#config-status',{state:'hidden'});
@@ -277,7 +277,7 @@ const path = require('node:path');
     assert.equal(await page.getAttribute('html','data-nav-style'),'glass');
     assert.equal(await page.getAttribute('html','data-ui-style'),'glass');
     assert(await page.isVisible('#pref-uiStyle'));
-    await page.selectOption('#pref-navStyle','flat');
+    await page.click('#pref-navStyle button[data-value="flat"]');
     await page.click('.appearance .fold');
     await page.setViewportSize({width:1280,height:800});
     await page.goto('http://yuzip.test/index.html?startup&slowHost');
@@ -591,9 +591,23 @@ const path = require('node:path');
       return [nav.content !== 'none', card.backgroundImage !== 'none'];
     });
     assert.deepEqual(await appearance(), [false,false]);
+    // 外观风格用分段按钮直接切换，不再使用原生下拉。
+    assert.equal(await page.locator('.appearance select').count(),0);
+    assert.equal(await page.getAttribute('#pref-navStyle button[data-value="flat"]','aria-pressed'),'true');
+    assert.equal(await page.getAttribute('#pref-uiStyle button[data-value="flat"]','aria-pressed'),'true');
+    // 浅色扁平风格主按钮悬浮保持蓝底白字，不能变白。
+    await page.hover('#btn-vault-add');
+    const primaryHover = await page.locator('#btn-vault-add').evaluate(el => {
+      const cs = getComputedStyle(el);
+      const m = cs.backgroundColor.match(/\d+/g).map(Number);
+      return {bg:cs.backgroundColor,color:cs.color,lum:0.299*m[0]+0.587*m[1]+0.114*m[2]};
+    });
+    assert(primaryHover.lum < 180,'主按钮悬浮不应变白：' + JSON.stringify(primaryHover));
+    assert.equal(primaryHover.color,'rgb(255, 255, 255)');
+    await page.mouse.move(1,1);
     for (const [nav,ui] of [['glass','flat'],['glass','glass'],['flat','glass'],['flat','flat']]) {
-      await page.selectOption('#pref-navStyle',nav);
-      await page.selectOption('#pref-uiStyle',ui);
+      await page.click(`#pref-navStyle button[data-value="${nav}"]`);
+      await page.click(`#pref-uiStyle button[data-value="${ui}"]`);
       await page.waitForFunction(() => document.querySelector('#appearance-state').textContent.includes('已保存在此浏览器'));
       for (const theme of ['light','dark']) {
         await page.mouse.move(1,1);
@@ -628,7 +642,7 @@ const path = require('node:path');
         }
       }
     }
-    await page.selectOption('#pref-navStyle','glass');
+    await page.click('#pref-navStyle button[data-value="glass"]');
     await page.waitForFunction(() => document.querySelector('#appearance-state').textContent.includes('已保存在此浏览器'));
     await page.reload({waitUntil:'networkidle'});
     assert.deepEqual(await appearance(),[true,false]);
@@ -640,7 +654,7 @@ const path = require('node:path');
         return window.saveItem.call(this,key,value);
       };
     });
-    await page.selectOption('#pref-uiStyle','glass');
+    await page.click('#pref-uiStyle button[data-value="glass"]');
     await page.waitForFunction(() => document.querySelector('#appearance-state').textContent.includes('失败'));
     assert.deepEqual(await appearance(),[true,true]);
     await page.evaluate(() => { Storage.prototype.setItem = window.saveItem; });
@@ -1147,6 +1161,18 @@ const path = require('node:path');
     if (await vaultCard2.evaluate(el => el.classList.contains('folded'))) await vaultCard2.locator('.fold').click();
     vaultCalls.length = 0;
     const rowsBefore = await page.locator('#vault-list .vault-row').count();
+    // 密码库设置框带 X 清除按钮，与显示密码按钮同高。
+    assert(await page.isHidden('#vault-pass-clear'));
+    await page.fill('#vault-pass','待清除');
+    assert(await page.isVisible('#vault-pass-clear'));
+    const passShowBox = await page.locator('#vault-pass-show').boundingBox();
+    const passClearBox = await page.locator('#vault-pass-clear').boundingBox();
+    assert.equal(passClearBox.width,passShowBox.width,'密码库 X 与显示密码按钮宽度一致');
+    assert.equal(passClearBox.height,passShowBox.height,'密码库 X 与显示密码按钮高度一致');
+    assert.equal(passClearBox.y,passShowBox.y,'密码库 X 与显示密码按钮顶部对齐');
+    await page.click('#vault-pass-clear');
+    assert.equal(await page.inputValue('#vault-pass'),'');
+    assert(await page.isHidden('#vault-pass-clear'));
     await page.fill('#vault-pass','无备注密码');
     await page.fill('#vault-label','');
     await page.click('#btn-vault-add');
@@ -1175,6 +1201,11 @@ const path = require('node:path');
     assert(await page.isVisible('#pwd-save-label-wrap'),'勾选写入密码库时应提供备注框');
     await page.fill('#pwd-input','备注密码');
     await page.fill('#pwd-save-label','弹窗备注');
+    assert(await page.isVisible('#pwd-clear'));
+    const pwdClearBox = await page.locator('#pwd-clear').boundingBox();
+    const pwdShowBox = await page.locator('#pwd-show').boundingBox();
+    assert.equal(pwdClearBox.height,pwdShowBox.height,'密码弹窗 X 与明文按钮高度一致');
+    assert.equal(pwdClearBox.width,pwdShowBox.width,'密码弹窗 X 与明文按钮宽度一致');
     const showBox = await page.locator('#pwd-show').boundingBox();
     const showStyleBefore = await page.locator('#pwd-show').evaluate(el => getComputedStyle(el).backgroundColor);
     await page.click('#pwd-show');

@@ -470,6 +470,24 @@ bindPasswordVisibility($('vault-pass'), $('vault-pass-show'));
 bindPasswordVisibility($('vault-edit-pass'), $('vault-edit-pass-show'));
 bindPasswordVisibility($('backup-pass'), $('backup-pass-show'));
 
+// 设置页密码框的清除按钮：有内容时显示，点击清空并回到输入框。
+function syncPasswordClear(input, button) {
+  if (!input || !button) return;
+  button.hidden = !input.value;
+}
+function bindPasswordClear(input, button) {
+  if (!input || !button) return;
+  input.addEventListener('input', () => syncPasswordClear(input, button));
+  button.onclick = () => {
+    input.value = '';
+    syncPasswordClear(input, button);
+    try { input.focus({ preventScroll: true }); } catch { /* ignore */ }
+  };
+  syncPasswordClear(input, button);
+}
+bindPasswordClear($('vault-pass'), $('vault-pass-clear'));
+bindPasswordClear($('vault-edit-pass'), $('vault-edit-pass-clear'));
+
 // 手输和密码库引用都可以清空。
 let pwdClearAllowed = false;
 function syncPwdSaveLabel() {
@@ -911,6 +929,7 @@ async function openVaultEdit(v) {
     r = await api('/api/vault', 'POST', {action:'reveal', id:v.id});
     if (editingVaultId !== v.id || activeTab !== 'settings' || document.hidden) return;
     $('vault-edit-pass').value = r.password;
+    syncPasswordClear($('vault-edit-pass'), $('vault-edit-pass-clear'));
   } catch (e) { toast(e.message); return; }
   $('vault-edit-encoding').value = passwordEncodingValue(r.encoding ?? v.encoding);
   $('vault-edit-label').value = v.label || '';
@@ -921,6 +940,7 @@ function closeVaultEdit() {
   closeModal('vault-edit-modal');
   editingVaultId = null;
   $('vault-edit-pass').value = '';
+  syncPasswordClear($('vault-edit-pass'), $('vault-edit-pass-clear'));
   $('vault-edit-encoding').value = '';
   $('vault-edit-label').value = '';
   syncPasswordVisibility($('vault-edit-pass'), $('vault-edit-pass-show'), false);
@@ -952,6 +972,7 @@ $('btn-vault-add').onclick = async () => {
       $('vault-encoding') ? $('vault-encoding').value : '')) {
     toast('已保存到密码库');
     $('vault-pass').value = '';
+    syncPasswordClear($('vault-pass'), $('vault-pass-clear'));
     $('vault-label').value = '';
     $('vault-encoding').value = '';
     syncPasswordVisibility($('vault-pass'), $('vault-pass-show'), false);
@@ -4162,33 +4183,56 @@ else mobileNavigation?.addListener?.(syncThemeButtonStyle);
 // 只迁移从未设置过的风格。慢响应不能覆盖用户在等待期间的选择。
 const appearanceKeys = ['navStyle', 'uiStyle'];
 const missingStyles = new Set();
+const appearanceLabels = {navStyle:'导航栏风格',uiStyle:'界面风格'};
+function normalizeStyle(value) {
+  return value === 'glass' ? 'glass' : 'flat';
+}
+// 分段按钮替代原生下拉：直接显示全部选项，点一次即生效，不依赖下拉展开状态。
+function syncStyleButtons(key, value) {
+  const group = $('pref-' + key);
+  if (!group) return;
+  const selected = normalizeStyle(value);
+  for (const btn of group.querySelectorAll('button[data-value]')) {
+    const on = btn.dataset.value === selected;
+    btn.setAttribute('aria-pressed', String(on));
+    btn.classList.toggle('active', on);
+  }
+}
 function applyStyle(key, value) {
-  const control = $('pref-' + key);
-  control.value = value === 'glass' ? 'glass' : 'flat';
-  document.documentElement.dataset[key] = control.value;
+  const selected = normalizeStyle(value);
+  syncStyleButtons(key, selected);
+  document.documentElement.dataset[key] = selected;
   syncThemeButtonStyle();
   updateFoldSummaries();
 }
-function loadAppearance() {
+function selectAppearance(key, value) {
+  const selected = normalizeStyle(value);
   const state = $('appearance-state');
+  missingStyles.delete(key);
+  applyStyle(key, selected);
+  try {
+    localStorage.setItem('com.yu.yuzip.' + key, selected);
+    saveRetry(key);
+    state.textContent = '已保存在此浏览器';
+  } catch {
+    state.textContent = '保存失败，仅本次窗口生效';
+    // 恢复存储后点击重试：再次应用并尝试写入当前浏览器。
+    saveRetry(key, appearanceLabels[key], () => selectAppearance(key, selected));
+  }
+}
+function loadAppearance() {
   for (const key of appearanceKeys) {
-    const control = $('pref-' + key);
+    const group = $('pref-' + key);
     const value = document.documentElement.dataset[key];
     if (!value) missingStyles.add(key);
     applyStyle(key, value);
-    control.disabled = false;
-    control.onchange = () => {
-      missingStyles.delete(key);
-      applyStyle(key, control.value);
-      try {
-        localStorage.setItem('com.yu.yuzip.' + key, control.value);
-        saveRetry(key);
-        state.textContent = '已保存在此浏览器';
-      } catch {
-        state.textContent = '保存失败，仅本次窗口生效';
-        retryPreference(key, control, control.value);
-      }
-    };
+    for (const btn of group.querySelectorAll('button[data-value]')) {
+      btn.disabled = false;
+      btn.onclick = () => {
+        if (btn.getAttribute('aria-pressed') === 'true') return;
+        selectAppearance(key, btn.dataset.value);
+      };
+    }
   }
   window.addEventListener('storage', event => {
     for (const key of appearanceKeys) {
@@ -4257,7 +4301,10 @@ function updateFoldSummaries() {
     if (!card.classList.contains('folded')) continue;
     const summary = card.querySelector('.fold-summary');
     if (card.classList.contains('appearance')) {
-      const style = key => $('pref-' + key).selectedOptions[0].textContent;
+      const style = key => {
+        const btn = $('pref-' + key)?.querySelector('button[aria-pressed="true"]');
+        return btn ? btn.textContent : '';
+      };
       summary.textContent = '导航栏 ' + style('navStyle') + ' · 界面 ' + style('uiStyle');
     } else if (card.classList.contains('defaults')) {
       summary.textContent = [...card.querySelectorAll('select')].map(el => {
@@ -4342,8 +4389,7 @@ function saveRetry(id,label,retry) {
   area.hidden = !area.childElementCount;
 }
 function retryPreference(key,control,value) {
-  const labels = {navStyle:'导航栏风格',uiStyle:'界面风格',defaultFormat:'压缩格式',
-    defaultLevel:'压缩等级',defaultPolicy:'同名处理',defaultThreads:'线程数'};
+  const labels = {defaultFormat:'压缩格式',defaultLevel:'压缩等级',defaultPolicy:'同名处理',defaultThreads:'线程数'};
   saveRetry(key,labels[key],() => { control.value = value; control.onchange(); });
 }
 function restoreFolds() {
