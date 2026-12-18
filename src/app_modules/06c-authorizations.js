@@ -35,7 +35,8 @@ function renderAuthorizations(result) {
       button.onclick = () => showConfirm(
         (personal ? '撤销这项个人授权？若上级目录或应用仍有授权，此目录仍可访问。' :
           '撤销这项共享授权将影响所有使用雨压缩的账号。') + '不会删除文件。\n' + path,
-        () => loadAuthorizations(path, !personal), null, personal ? '撤销个人授权' : '撤销共享授权', '撤销授权');
+        () => loadAuthorizations(path, !personal),
+        { title: personal ? '撤销个人授权' : '撤销共享授权', action: '撤销授权' });
       row.append(button);
     }
     list.append(row);

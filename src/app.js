@@ -114,7 +114,7 @@ function showTab(name) {
     p.setAttribute('aria-hidden', on ? 'false' : 'true');
   }
   const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  if (changed) window.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
+  if (changed) document.body.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
   if (name === 'settings') { loadVault(); loadAuthorizations(); }
   else if (changed) maskVaultPasswords();
   if (name === 'tasks') { startMonitor(); loadRecoveries(); refreshDownloads(); }
@@ -179,10 +179,12 @@ const firstTheme = new Promise(resolve => { finishFirstTheme = resolve; });
 if (themeMode !== 'auto') finishFirstTheme();
 async function waitForFirstTheme() {
   // 桥接无响应时沿用本次窗口上一次有效底色，保留对晚到结果的监听。
-  const timer = setTimeout(() => finishFirstTheme('timeout'), 2000);
+  const {themeScope, theme} = document.documentElement.dataset;
+  const warm = themeScope && (theme === 'dark' || theme === 'light');
+  const timer = setTimeout(() => finishFirstTheme('timeout'), warm ? 150 : 2000);
   const result = await firstTheme;
   clearTimeout(timer);
-  if (result === 'timeout' && !hostTheme && document.documentElement.dataset.theme === 'dark') {
+  if ((result === 'timeout' || warm) && !hostTheme && document.documentElement.dataset.theme === 'dark') {
     hostTheme = 'dark';
   }
   drawTheme();
@@ -211,7 +213,10 @@ function acceptHostTheme(value) {
   ++themeSeq;
   finishFirstTheme();
   if (hostTheme !== mode) {
-    try { sessionStorage.setItem('com.yu.yuzip.hostTheme', mode); } catch {}
+    try {
+      const scope = document.documentElement.dataset.themeScope;
+      sessionStorage.setItem('com.yu.yuzip.hostTheme' + (scope ? '.' + scope : ''), mode);
+    } catch {}
     hostTheme = mode;
     drawTheme();
   }
@@ -747,7 +752,12 @@ const FALLBACK_CONFIG = {
 };
 async function loadConfig() {
   try {
-    cfg = await api('/api/config');
+    // 旧版入口或静态开发页未内嵌配置时，保留原有接口。
+    const raw = $('startup-config')?.textContent;
+    if (raw) {
+      try { cfg = JSON.parse(raw); } catch { /* 回退到接口 */ }
+    }
+    if (!cfg?.ok) cfg = await api('/api/config');
     setStatus(true);
   } catch (e) {
     // 拉取失败给降级默认值，避免下拉永久空白
@@ -840,14 +850,19 @@ $('alert-ok').onclick = () => {
 
 // 按到达顺序排队，避免后到者覆盖回调导致串任务
 const confirmQueue = createCallbackQueue((item) => {
-  $('size-confirm-title').textContent = item.title || '体积超限提醒';
-  $('size-confirm-ok').textContent = item.action || '继续解压';
-  $('size-confirm-cancel').textContent = item.title ? '取消' : '取消解压';
+  $('size-confirm-title').textContent = item.title;
+  $('size-confirm-ok').textContent = item.action;
+  $('size-confirm-cancel').textContent = item.cancel;
   $('size-confirm-message').textContent = item.message;
+  const hint = $('size-confirm-hint');
+  hint.textContent = item.hint;
+  hint.hidden = !item.hint;
   openModal('size-confirm-modal', '#size-confirm-ok');
 });
-function showConfirm(message, onOk, onCancel, title, action) {
-  confirmQueue.push({ title, action, message: message || '', onOk: onOk || null, onCancel: onCancel || null });
+function showConfirm(message, onOk, {
+  title = '确认操作', action = '确认', cancel = '取消', hint = '', onCancel = null
+} = {}) {
+  confirmQueue.push({ title, action, cancel, hint, message: message || '', onOk, onCancel });
 }
 
 function settleConfirm(which) {
@@ -1096,7 +1111,8 @@ function renderAuthorizations(result) {
       button.onclick = () => showConfirm(
         (personal ? '撤销这项个人授权？若上级目录或应用仍有授权，此目录仍可访问。' :
           '撤销这项共享授权将影响所有使用雨压缩的账号。') + '不会删除文件。\n' + path,
-        () => loadAuthorizations(path, !personal), null, personal ? '撤销个人授权' : '撤销共享授权', '撤销授权');
+        () => loadAuthorizations(path, !personal),
+        { title: personal ? '撤销个人授权' : '撤销共享授权', action: '撤销授权' });
       row.append(button);
     }
     list.append(row);
@@ -2225,11 +2241,11 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
     if (connected && rule.enabled) add('补查历史', () => showConfirm(
       '检查下载器中「' + rule.source + '」' + (rule.recursive ? '及子目录' : '') +
       '的全部已完成记录，提交未处理的压缩包。此次补查保留原包，遇到重名自动另存。',
-      () => run('history'), null, '补查历史下载', '开始补查'));
+      () => run('history'), { title: '补查历史下载', action: '开始补查' }));
     if (connected) add('编辑', () => editDownload(rule));
     if (connected || rule.enabled) add(rule.enabled ? '暂停' : '启用', () => run(rule.enabled ? 'pause' : 'resume'));
     add('移除', () => showConfirm('移除对「' + rule.source + '」的监控？已提交的任务和文件不受影响。',
-      () => run('remove'), null, '移除监控', '移除'));
+      () => run('remove'), { title: '移除监控', action: '移除' }));
     row.append(title, paths, prefs, details, actions);
     list.append(row);
   }
@@ -2335,7 +2351,7 @@ $('download-connect').onclick = () => {
   refreshDownloads({action:'connect',code});
 };
 $('download-logout').onclick = () => showConfirm('断开后停止查询所有下载器，保留监控配置。可在飞牛授权管理中撤销设备授权。',
-  () => refreshDownloads({action:'disconnect'}), null, '断开下载联动', '断开');
+  () => refreshDownloads({action:'disconnect'}), { title: '断开下载联动', action: '断开' });
 
 // —— 职责：任务轮询、任务行渲染、启动任务 ——
 function rememberJob(id) {
@@ -2505,7 +2521,7 @@ const TASK_ACTIONS = {
   },
   confirm: {
     cls: 'ghost task-confirm', text: '查看并确认',
-    onclick: j => () => retrySizeConfirm(j.id, j.error),
+    onclick: j => () => showSizeConfirm(j.id, j.error),
   },
   stop: {
     cls: 'ghost danger task-stop', text: '停止任务',
@@ -2854,9 +2870,7 @@ async function refreshTasks() {
           retryPasswordJob(j.id, j.kind);
         } else if (j.needConfirm && !j.ok) {
           rememberJob(j.id);
-          showConfirm(j.error,
-            () => resolveSizeConfirm(j.id, 'continued'),
-            () => resolveSizeConfirm(j.id, 'cancelled'));
+          showSizeConfirm(j.id, j.error);
         } else if (firstTaskSync && !jobParams.has(j.id)) {
           // 仅跳过首刷时的普通历史任务提示
           rememberJob(j.id);
@@ -2929,11 +2943,13 @@ async function resolveSizeConfirm(id, action) {
     toast('处理失败: ' + e.message);
   }
 }
-function retrySizeConfirm(id, message) {
-  
+function showSizeConfirm(id, message) {
   showConfirm(message || '该任务解压体积超过上限，是否继续解压？',
-    () => resolveSizeConfirm(id, 'continued'),
-    () => resolveSizeConfirm(id, 'cancelled'));
+    () => resolveSizeConfirm(id, 'continued'), {
+      title: '体积超限提醒', action: '继续解压', cancel: '取消解压',
+      hint: '继续解压将绕过体积上限，但压缩比异常与不安全路径仍会被拦截。超大文件可能占满磁盘，请确认空间充足。',
+      onCancel: () => resolveSizeConfirm(id, 'cancelled')
+    });
 }
 
 function anyActiveJobs(jobs) {
@@ -3037,7 +3053,7 @@ async function loadRecoveries(notify = false) {
             showAlert('已恢复 ' + r.paths.length + ' 个旧文件',r.paths.slice(0,100).join('\n'));
           } catch (e) { showAlert('恢复未完成', e.message); }
           finally { loadRecoveries(); }
-        },null,'核对恢复清单','恢复旧文件');
+        }, { title: '核对恢复清单', action: '恢复旧文件' });
       list.appendChild(btn);
     }
     if (items.length && notify) toast('发现待恢复的旧文件，请在任务页核对');
@@ -3765,6 +3781,16 @@ async function openBrowser(target, startPath, multi, isDir) {
   renderPickedPaths();
   renderBrowseRoots();
   openModal('browse-modal', '#browse-path');
+  // 快捷根目录只在内置浏览器中使用。慢速 ACL 查询不阻塞首屏或当前目录。
+  if (cfg?.deferBrowseRoots) {
+    cfg.browseRoots = [];
+    const selection = browseSelection;
+    api('/api/browse-roots').then(result => {
+      if (selection !== browseSelection || !browseTarget) return;
+      cfg.browseRoots = result.browseRoots;
+      renderBrowseRoots();
+    }).catch(() => { /* 快捷入口不可用时仍可直接浏览有权访问的目录 */ });
+  }
   if (cfg?.canRequestAccess) {
     const seq = browseGuard.next();
     await loadAuthorizations();

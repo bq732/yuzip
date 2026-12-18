@@ -1,5 +1,7 @@
 """在 Linux 隔离目录中验证本次构建的未签名 x86 FPK。"""
+import gzip
 import hashlib
+import re
 import http.client
 import json
 import os
@@ -31,16 +33,66 @@ def smoke(package):
         def service(action):
             subprocess.run([root / "cmd/main", action], cwd=root, env=env, check=True, timeout=30)
 
-        def get(name):
+        def request(path, uid="1000", headers=""):
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
                 conn.settimeout(10)
                 conn.connect(sock)
-                conn.sendall(("GET /api/" + name + " HTTP/1.0\r\nHost: localhost\r\n"
-                              "X-Trim-Userid: 1000\r\n\r\n").encode())
+                conn.sendall((f"GET {path} HTTP/1.0\r\nHost: localhost\r\n"
+                              f"X-Trim-Userid: {uid}\r\n{headers}\r\n").encode())
                 res = http.client.HTTPResponse(conn)
                 res.begin()
-                assert res.status == 200
-                return json.loads(res.read())
+                return res.status, res.headers, res.read()
+
+        def page(uid="1000", tag=None):
+            hdr = f"If-None-Match: {tag}\r\n" if tag else ""
+            code, headers, data = request("/app/com-yu-yuzip/", uid, hdr + "Accept-Encoding: gzip\r\n")
+            assert code == 200 and headers["Cache-Control"] == "private, no-cache"
+            assert headers["Content-Encoding"] == "gzip"
+            html = gzip.decompress(data).decode()
+            cfg = json.loads(html.split('id="startup-config">')[1].split("</script>")[0])
+            assert cfg["themeScope"] == uid and cfg["deferBrowseRoots"] and "browseRoots" not in cfg
+            refs = dict(re.findall(r'(style\.css|app\.js|vendor/trimjs\.js)\?v=([a-f0-9]{64})', html))
+            assert len(refs) == 3
+            return headers["ETag"], refs, cfg
+
+        def check_startup():
+            tag, refs, cfg = page()
+            assert cfg["settings"] == get("config")["settings"]
+            assert get("browse-roots")["browseRoots"] == get("config")["browseRoots"]
+            assert request("/", headers=f"If-None-Match: {tag}\r\n")[0] == 304
+            assert page("1001", tag)[0] != tag
+            (root / "var/settings-1000.json").write_text('{"uiStyle":"glass"}')
+            new, same, cfg = page("1000", tag)
+            assert new != tag and refs == same and cfg["settings"]["uiStyle"] == "glass"
+            assert page("1001")[2]["settings"]["uiStyle"] == "flat"
+            for name, digest in refs.items():
+                url = "/" + name + "?v=" + digest
+                code, hdr, data = request(url, headers="Accept-Encoding: gzip\r\n")
+                assert code == 200 and "immutable" in hdr["Cache-Control"]
+                raw = gzip.decompress(data) if hdr.get("Content-Encoding") == "gzip" else data
+                assert hashlib.sha256(raw).hexdigest() == digest
+                if name == "app.js":
+                    assert ("./vendor/trimjs.js?v=" + refs["vendor/trimjs.js"]).encode() in raw
+                code, _, data = request(url, headers=f'If-None-Match: {hdr["ETag"]}\r\n')
+                assert code == 304 and not data
+                assert "immutable" not in request("/" + name)[1]["Cache-Control"]
+                assert request(url, headers="Accept-Encoding: gzip;q=0\r\n")[2] == raw
+            # SDK 内容变化但长度和 mtime 不变时，关联模块也需失效。
+            sdk = app / "www/vendor/trimjs.js"
+            old = sdk.stat()
+            sdk.write_bytes(b" " * old.st_size)
+            os.utime(sdk, ns=(old.st_atime_ns, old.st_mtime_ns))
+            _, changed, _ = page("1000", new)
+            assert refs["style.css"] == changed["style.css"]
+            for name in ("vendor/trimjs.js", "app.js"):
+                assert refs[name] != changed[name]
+                assert "immutable" not in request("/" + name + "?v=" + refs[name])[1]["Cache-Control"]
+            print("PASS account-specific entry, versioned assets, gzip, revalidation and SDK update")
+
+        def get(name):
+            code, headers, data = request("/api/" + name)
+            assert code == 200 and headers["Cache-Control"] == "no-store"
+            return json.loads(data)
 
         subprocess.run([app / "bin/fnos-cli", "--version"], check=True)
         subprocess.run([app / "bin/7zzs", "i"], check=True, stdout=subprocess.DEVNULL)
@@ -57,6 +109,7 @@ def smoke(package):
             assert get("config")["settings"]["foldedSettings"] == 24
             assert get("recoveries")["items"] == []
             assert get("jobs")["effectiveMax"] >= 1
+            check_startup()
         finally:
             service("stop")
         print("PASS packaged FPK server, configuration, recovery, queue and shutdown")

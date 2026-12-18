@@ -17,7 +17,7 @@ function showTab(name) {
     p.setAttribute('aria-hidden', on ? 'false' : 'true');
   }
   const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  if (changed) window.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
+  if (changed) document.body.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
   if (name === 'settings') { loadVault(); loadAuthorizations(); }
   else if (changed) maskVaultPasswords();
   if (name === 'tasks') { startMonitor(); loadRecoveries(); refreshDownloads(); }

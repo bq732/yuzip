@@ -163,11 +163,11 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
     if (connected && rule.enabled) add('补查历史', () => showConfirm(
       '检查下载器中「' + rule.source + '」' + (rule.recursive ? '及子目录' : '') +
       '的全部已完成记录，提交未处理的压缩包。此次补查保留原包，遇到重名自动另存。',
-      () => run('history'), null, '补查历史下载', '开始补查'));
+      () => run('history'), { title: '补查历史下载', action: '开始补查' }));
     if (connected) add('编辑', () => editDownload(rule));
     if (connected || rule.enabled) add(rule.enabled ? '暂停' : '启用', () => run(rule.enabled ? 'pause' : 'resume'));
     add('移除', () => showConfirm('移除对「' + rule.source + '」的监控？已提交的任务和文件不受影响。',
-      () => run('remove'), null, '移除监控', '移除'));
+      () => run('remove'), { title: '移除监控', action: '移除' }));
     row.append(title, paths, prefs, details, actions);
     list.append(row);
   }
@@ -273,4 +273,4 @@ $('download-connect').onclick = () => {
   refreshDownloads({action:'connect',code});
 };
 $('download-logout').onclick = () => showConfirm('断开后停止查询所有下载器，保留监控配置。可在飞牛授权管理中撤销设备授权。',
-  () => refreshDownloads({action:'disconnect'}), null, '断开下载联动', '断开');
+  () => refreshDownloads({action:'disconnect'}), { title: '断开下载联动', action: '断开' });

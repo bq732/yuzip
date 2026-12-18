@@ -17,10 +17,12 @@ const firstTheme = new Promise(resolve => { finishFirstTheme = resolve; });
 if (themeMode !== 'auto') finishFirstTheme();
 async function waitForFirstTheme() {
   // 桥接无响应时沿用本次窗口上一次有效底色，保留对晚到结果的监听。
-  const timer = setTimeout(() => finishFirstTheme('timeout'), 2000);
+  const {themeScope, theme} = document.documentElement.dataset;
+  const warm = themeScope && (theme === 'dark' || theme === 'light');
+  const timer = setTimeout(() => finishFirstTheme('timeout'), warm ? 150 : 2000);
   const result = await firstTheme;
   clearTimeout(timer);
-  if (result === 'timeout' && !hostTheme && document.documentElement.dataset.theme === 'dark') {
+  if ((result === 'timeout' || warm) && !hostTheme && document.documentElement.dataset.theme === 'dark') {
     hostTheme = 'dark';
   }
   drawTheme();
@@ -49,7 +51,10 @@ function acceptHostTheme(value) {
   ++themeSeq;
   finishFirstTheme();
   if (hostTheme !== mode) {
-    try { sessionStorage.setItem('com.yu.yuzip.hostTheme', mode); } catch {}
+    try {
+      const scope = document.documentElement.dataset.themeScope;
+      sessionStorage.setItem('com.yu.yuzip.hostTheme' + (scope ? '.' + scope : ''), mode);
+    } catch {}
     hostTheme = mode;
     drawTheme();
   }

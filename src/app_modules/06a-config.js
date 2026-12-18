@@ -39,7 +39,12 @@ const FALLBACK_CONFIG = {
 };
 async function loadConfig() {
   try {
-    cfg = await api('/api/config');
+    // 旧版入口或静态开发页未内嵌配置时，保留原有接口。
+    const raw = $('startup-config')?.textContent;
+    if (raw) {
+      try { cfg = JSON.parse(raw); } catch { /* 回退到接口 */ }
+    }
+    if (!cfg?.ok) cfg = await api('/api/config');
     setStatus(true);
   } catch (e) {
     // 拉取失败给降级默认值，避免下拉永久空白
@@ -132,14 +137,19 @@ $('alert-ok').onclick = () => {
 
 // 按到达顺序排队，避免后到者覆盖回调导致串任务
 const confirmQueue = createCallbackQueue((item) => {
-  $('size-confirm-title').textContent = item.title || '体积超限提醒';
-  $('size-confirm-ok').textContent = item.action || '继续解压';
-  $('size-confirm-cancel').textContent = item.title ? '取消' : '取消解压';
+  $('size-confirm-title').textContent = item.title;
+  $('size-confirm-ok').textContent = item.action;
+  $('size-confirm-cancel').textContent = item.cancel;
   $('size-confirm-message').textContent = item.message;
+  const hint = $('size-confirm-hint');
+  hint.textContent = item.hint;
+  hint.hidden = !item.hint;
   openModal('size-confirm-modal', '#size-confirm-ok');
 });
-function showConfirm(message, onOk, onCancel, title, action) {
-  confirmQueue.push({ title, action, message: message || '', onOk: onOk || null, onCancel: onCancel || null });
+function showConfirm(message, onOk, {
+  title = '确认操作', action = '确认', cancel = '取消', hint = '', onCancel = null
+} = {}) {
+  confirmQueue.push({ title, action, cancel, hint, message: message || '', onOk, onCancel });
 }
 
 function settleConfirm(which) {

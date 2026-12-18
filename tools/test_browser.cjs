@@ -10,10 +10,20 @@ const path = require('node:path');
     page.setDefaultTimeout(8000);
     const errors = [];
     let paged = false, recovered = false, taskRows = [];
-    let submitted, browsed = 0, rejectStyle = false;
     let connected = false, monitors = [], downloadSnapshot, checks = [];
     let loginURL = '/signin?scope=trim.user.all';
-    let configGate, failConfig = false;
+    let submitted, browsed = 0, rejectStyle = false, failConfirmOnce = false;
+    const checkConfirmation = async (title, action, sizeLimit = false) => {
+      await page.waitForSelector('#size-confirm-modal:visible');
+      assert.equal(await page.textContent('#size-confirm-title'),title);
+      assert.equal(await page.textContent('#size-confirm-ok'),action);
+      assert.equal(await page.textContent('#size-confirm-cancel'),sizeLimit ? '取消解压' : '取消');
+      assert.equal(await page.isVisible('#size-confirm-hint'),sizeLimit);
+      const text = await page.textContent('#size-confirm-modal');
+      if (sizeLimit) assert.match(text,/绕过体积上限.*占满磁盘/);
+      else assert.doesNotMatch(text,/绕过体积上限|占满磁盘|继续解压|取消解压/);
+    };
+    let configGate, failConfig = false, configReads = 0, rootReads = 0;
     const settings = {deleteOriginal:true,defaultFormat:'7z',protectResources:true,pairVolumes:true};
     const grants = new Set(), files = new Set(), shared = new Set(['/vol1/shared']), asked = [];
     let admin = false, denyDelete = false, deleteChecks = 0;
@@ -34,6 +44,8 @@ const path = require('node:path');
       if (url.host !== 'yuzip.test') return r.abort();
       if (name.startsWith('api/')) {
         const obj = {ok:true};
+        if (name === 'api/config') configReads++;
+        if (name === 'api/browse-roots') rootReads++;
         if (name === 'api/config' && failConfig) return r.abort();
         if (name === 'api/config' && configGate) await configGate;
         if (name === 'api/config') Object.assign(obj, {
@@ -87,6 +99,10 @@ const path = require('node:path');
               url.searchParams.get('downloads') !== downloadSnapshot.revision) obj.downloads = downloadSnapshot;
         }
         if (name === 'api/resolve-confirm') {
+          if (failConfirmOnce) {
+            failConfirmOnce = false;
+            return r.fulfill({status:503,json:{ok:false,error:'稍后重试'}});
+          }
           obj.id = 'continued';
           taskRows = [{id:obj.id,kind:'extract',done:true,ok:false,needPassword:true,state:'waiting'}];
         }
@@ -124,7 +140,15 @@ const path = require('node:path');
         return r.fulfill({json:obj});
       }
       if (name === 'host.html') return r.fulfill({contentType:'text/html',
-        body:'<iframe name="app" src="index.html?startup&slowHost&mobileHost=1"></iframe>'});
+        body:'<!doctype html><style>body{margin:0;background:#ff0044}iframe{display:block;border:0;width:100vw;height:100vh}</style>' +
+          '<iframe name="app" src="index.html?startup&slowHost&mobileHost=1"></iframe>'});
+      if (name === 'index.html' && url.searchParams.has('embedded')) {
+        const config = {ok:true,canRequestAccess:true,settings,themeScope:url.searchParams.get('embedded'),
+          deferBrowseRoots:true,codepages:[{label:'自动',value:''}],formats:['7z','zip'],extractOnly:[]};
+        const html = require('node:fs').readFileSync('src/index.html','utf8');
+        return r.fulfill({contentType:'text/html; charset=utf-8',
+          body:html.replace('id="startup-config">','id="startup-config">'+JSON.stringify(config))});
+      }
       if (name === 'vendor/trimjs.js') return r.fulfill({
         contentType:'application/javascript',
         body:`export class TrimApp {
@@ -214,6 +238,7 @@ const path = require('node:path');
     assert.equal(await page.evaluate(() => window.themeReads || 0),0);
     await page.evaluate(() => localStorage.removeItem('com.yu.yuzip.theme'));
     // 嵌入窗口的桥接超时也要显示界面；等到返回时仍以飞牛为准。
+    await page.setViewportSize({width:390,height:844});
     await page.goto('http://yuzip.test/host.html');
     const frame = page.frame({name:'app'});
     await frame.waitForFunction(() => window.reads?.length);
@@ -223,7 +248,39 @@ const path = require('node:path');
     assert.deepEqual(await frame.evaluate(() => window.firstFrame),['dark','glass','flat','flat']);
     await frame.evaluate(() => window.reads.forEach(resolve => resolve({theme:'light'})));
     await frame.waitForFunction(() => document.documentElement.dataset.theme === 'light');
+    // 真正采样 iframe 右侧像素，透明预留区会漏出宿主页的红色背景。
+    await page.setViewportSize({width:960,height:900});
+    await frame.click('#tab-tasks');
+    for (const ui of ['flat','glass']) {
+      await frame.evaluate(style => { document.documentElement.dataset.uiStyle = style; }, ui);
+      const shot = (await page.screenshot({clip:{x:957,y:400,width:3,height:64}})).toString('base64');
+      const leaks = await page.evaluate(async encoded => {
+        const img = new Image();
+        img.src = 'data:image/png;base64,' + encoded;
+        await img.decode();
+        const ctx = document.createElement('canvas').getContext('2d');
+        ctx.drawImage(img,0,0);
+        const data = ctx.getImageData(0,0,3,64).data;
+        return data.some((v,i) => i%4 === 0 && v > 230 && data[i+1] < 30 && data[i+2] < 100);
+      },shot);
+      assert.equal(leaks,false,'预留区域露出宿主背景 ' + ui);
+    }
     failConfig = true;
+    const readsBefore = [configReads,rootReads];
+    await page.goto('http://yuzip.test/index.html?startup&embedded=1000');
+    await initial(['dark','glass','flat','glass']);
+    await page.goto('http://yuzip.test/index.html?startup&embedded=1000&slowHost');
+    await page.waitForFunction(() => !!window.firstFrame, null, {timeout:1200});
+    await initial(['dark','glass','flat','glass']);
+    await page.evaluate(() => window.reads.forEach(resolve => resolve({theme:'light'})));
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
+    await page.evaluate(() => sessionStorage.setItem('com.yu.yuzip.hostTheme.1000','dark'));
+    settings.navStyle = 'flat';
+    settings.uiStyle = 'glass';
+    await page.goto('http://yuzip.test/index.html?startup&embedded=1001&noHost');
+    await initial(['light','flat','glass','flat']);
+    assert.deepEqual([configReads,rootReads],readsBefore,'内嵌首屏不应请求配置或目录 ACL');
+    console.log('PASS iframe gutter background, inline settings, cached theme and account change');
     await page.goto('http://yuzip.test/index.html?startup&noHost');
     await initial(['light','flat','flat','flat']);
     failConfig = false;
@@ -259,17 +316,24 @@ const path = require('node:path');
     // 保留 Chromium 的传统滚动条，比较短任务页和长设置页的布局。
     for (const width of [1366,960,641,390]) {
       await page.setViewportSize({width,height:940});
+      // WebKit 在 resize 后的首个布局中仍可能使用上次的 vw 值。仅在切页之前等视口更新。
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       const positions = await page.evaluate(() => ['tasks','settings','tasks'].map(tab => {
         document.getElementById('tab-' + tab).click();
         const geometry = ['.tabs','main','#theme-toggle'].flatMap(selector => {
           const rect = document.querySelector(selector).getBoundingClientRect();
           return [rect.left, rect.width];
         });
-        return {overflow:document.documentElement.scrollHeight > innerHeight,geometry};
+        return {overflow:document.body.scrollHeight > document.body.clientHeight,geometry};
       }));
       assert.deepEqual(positions.map(p => p.overflow),[false,true,false], '须覆盖长短两种页面');
       for (const p of positions.slice(1)) assert.deepEqual(p.geometry,positions[0].geometry,'切页布局偏移 ' + width);
     }
+    await page.click('#tab-settings');
+    await page.evaluate(() => { document.body.scrollTop = 420; });
+    assert(await page.evaluate(() => document.body.scrollTop > 0));
+    await page.evaluate(() => document.getElementById('tab-extract').click());
+    await page.waitForFunction(() => document.body.scrollTop === 0);
     console.log('PASS stable navigation and content across short and scrolling tabs');
     await page.click('#tab-settings');
     assert.equal(await page.locator('#panel-settings .fold').count(),6);
@@ -312,9 +376,9 @@ const path = require('node:path');
           const geom = await page.evaluate(() => {
             const bar = document.querySelector('.tabs').getBoundingClientRect();
             const toggle = document.querySelector('#theme-toggle').getBoundingClientRect();
-            return [document.documentElement.scrollWidth <= document.body.clientWidth,
+            return [document.body.scrollWidth <= document.body.clientWidth && document.documentElement.scrollWidth <= innerWidth,
               innerWidth <= 640 ? bar.top > toggle.bottom : bar.right <= toggle.left,
-              innerWidth > 640 || bar.width === document.body.clientWidth];
+              innerWidth > 640 || bar.width === innerWidth];
           });
           assert.deepEqual(geom,[true,true,width > 640 || nav === 'flat'],[width,theme,nav,ui].join(' '));
         }
@@ -344,7 +408,7 @@ const path = require('node:path');
     for (const width of [320,360,390,430,640,641,768,1024,1366]) {
       await page.setViewportSize({width,height:800});
       const geometry = await page.evaluate(() => ({
-        overflow:document.documentElement.scrollWidth-document.body.clientWidth,
+        overflow:document.body.scrollWidth-document.body.clientWidth,
         rows:new Set([...document.querySelectorAll('.tab')].map(t=>t.offsetTop)).size,
         hints:[...document.querySelectorAll('#panel-settings .card-head small')].filter(el=>el.offsetHeight).length
       }));
@@ -404,6 +468,7 @@ const path = require('node:path');
     assert.deepEqual(submitted.selection,{id:'page-ref',ids:[200,3100],exclude:true});
     await page.click('#tab-tasks');
     await page.click('#restore-list button');
+    await checkConfirmation('核对恢复清单','恢复旧文件');
     assert.equal(recovered,false);
     await page.click('#size-confirm-ok');
     await page.waitForSelector('#alert-modal:not([hidden])');
@@ -517,12 +582,14 @@ const path = require('node:path');
     await page.fill('#grant-path','/vol1/手动共享');
     await page.click('#grant-shared');
     await page.getByRole('button',{name:'撤销共享授权 /vol1/手动共享',exact:true}).click();
+    await checkConfirmation('撤销共享授权','撤销授权');
     await page.click('#size-confirm-ok');
     await page.waitForSelector('#grant-refresh:enabled');
     assert(!shared.has('/vol1/手动共享') && shared.has('/vol1/公共'));
-    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-document.body.clientWidth),0);
+    assert.equal(await page.evaluate(()=>document.body.scrollWidth-document.body.clientWidth),0);
     const revoke = page.getByRole('button',{name:'撤销授权 /vol1/u/abc',exact:true});
     await revoke.click();
+    await checkConfirmation('撤销个人授权','撤销授权');
     await page.click('#size-confirm-cancel');
     assert(grants.has('/vol1/u/abc'));
     await revoke.click();
@@ -588,6 +655,9 @@ const path = require('node:path');
     assert.match(await page.textContent('#download-alert'),/会话已保存[\s\S]*任务列表格式[\s\S]*403/);
     assert.equal(await page.isVisible('#download-new'),false);
     assert.equal(await page.isVisible('#download-logout'),true);
+    await page.click('#download-logout');
+    await checkConfirmation('断开下载联动','断开');
+    await page.click('#size-confirm-cancel');
     await page.click('#download-test-baidu');
     await page.waitForFunction(() => document.querySelector('#download-notice').textContent.includes('返回 7 条'));
     assert.match(await page.textContent('#download-notice'), /确认完成 5 条.*重复任务 2 条.*不会触发解压/);
@@ -651,9 +721,13 @@ const path = require('node:path');
     assert.equal(await page.inputValue('[data-dl=recursiveLimit]'),'36');
     assert(await page.isChecked('#download-delete'));
     await page.click('#download-cancel');
+    await page.locator('#download-list article').first().getByText('补查历史').click();
+    await checkConfirmation('补查历史下载','开始补查');
+    await page.click('#size-confirm-cancel');
     await page.locator('#download-list article').first().getByText('暂停').click();
     await page.waitForSelector('#download-list button:text("启用")');
     await page.locator('#download-list article').first().getByText('移除').click();
+    await checkConfirmation('移除监控','移除');
     await page.click('#size-confirm-ok');
     await page.waitForFunction(() => document.querySelectorAll('#download-list article').length === 1);
     await page.click('#download-new');
@@ -714,7 +788,21 @@ const path = require('node:path');
     await page.waitForFunction(()=>document.querySelector('[data-id=outer] .task-status')?.textContent==='完成');
     assert.match(await page.textContent('#toast'),/任务完成.*外包/);
     taskRows = [{...waiting,id:'size',needConfirm:true,error:'体积超限'}];
+    recovered = false;
+    failConfirmOnce = true;
     await page.reload({waitUntil:'networkidle'});
+    await checkConfirmation('体积超限提醒','继续解压',true);
+    // 在超限窗口尚未关闭时排入普通确认，消息、按钮和说明都要随队列切换。
+    await page.locator('#restore-list button').evaluate(btn => btn.click());
+    await checkConfirmation('体积超限提醒','继续解压',true);
+    await Promise.all([page.waitForResponse('**/api/resolve-confirm'),page.click('#size-confirm-ok')]);
+    await checkConfirmation('核对恢复清单','恢复旧文件');
+    await page.click('#size-confirm-cancel');
+    assert.equal(recovered,false);
+    await page.click('#tab-tasks');
+    await page.click('[data-id=size] .task-confirm');
+    await checkConfirmation('体积超限提醒','继续解压',true);
+    console.log('PASS size warning isolated from recovery and permission confirmations, queue and retry');
     await page.click('#size-confirm-ok');
     await page.waitForSelector('#pwd-modal:visible');
     await page.click('#pwd-cancel');
