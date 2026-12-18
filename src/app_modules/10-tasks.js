@@ -506,10 +506,8 @@ async function refreshTasks() {
     for (const j of jobs) {
       if (!j.done) handleActiveJobPrompt(j);
       if (j.done && j.state !== 'settling' && !seenJobs.has(j.id)) {
-        // jobParams 仅内存，本会话其中的任务非历史，避免首刷前完成被误吞提示
-        
-        if (firstTaskSync && !jobParams.has(j.id)) { rememberJob(j.id); continue; }
-        if (j.needPassword && !j.ok && jobParams.has(j.id)) {
+        // 服务端按任务 id 封存参数，待密码/待确认任务即使首刷也要弹框，不依赖本会话 jobParams
+        if (j.needPassword && !j.ok) {
           rememberJob(j.id);
           retryPasswordJob(j.id, j.kind);
         } else if (j.needConfirm && !j.ok) {
@@ -517,7 +515,8 @@ async function refreshTasks() {
           showConfirm(j.error,
             () => resolveSizeConfirm(j.id, 'continued'),
             () => resolveSizeConfirm(j.id, 'cancelled'));
-        } else if (j.needPassword && !j.ok) {
+        } else if (firstTaskSync && !jobParams.has(j.id)) {
+          // 仅跳过首刷时的普通历史任务提示
           rememberJob(j.id);
         } else {
           rememberJob(j.id);
@@ -580,7 +579,8 @@ async function resolveSizeConfirm(id, action) {
   rememberJob(id);   // 立即登记，避免请求返回前轮询重复弹窗
   try {
     const r = await api('/api/resolve-confirm', 'POST', { id, action });
-    if (action === 'continued' && r.id) { rememberJob(r.id); startMonitor(); }
+    // 继续后的新任务不登记 seenJobs，否则它首次需要密码时不会弹框
+    if (action === 'continued' && r.id) { startMonitor(); }
     refreshTasks();
     if (action === 'cancelled') toast('已取消解压');
   } catch (e) {

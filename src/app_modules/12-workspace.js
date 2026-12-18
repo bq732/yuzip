@@ -62,7 +62,7 @@ function packSummary() {
   const size = sources.reduce((s,p) => s + (sourceStats[p]?.size || 0),0);
   const known = !typed && sources.every(p => sourceStats[p] && !sourceStats[p].error);
   const dest = $('archive-out').value.trim() || defaultOut();
-  const encrypted = archivePwd && archiveCaps().password;
+  const encrypted = archivePwd && capabilities().password;
   $('pack-summary').textContent = (sources.length || typed ? (known ? humanSize(size) : '大小未知') +
     ' · ' + dest + (selectedVolumeValue() ? '.001 …' : '') : '请先选择来源') +
     (encrypted ? ($('archive-fmt').value === '7z' ? ' · 加密并隐藏文件名' : ' · 加密内容') : ' · 未加密');

@@ -47,6 +47,10 @@ const path = require('node:path');
             items:[...[...grants].map(path=>({path,personal:true})),...[...shared].map(path=>({path,personal:false}))]});
         }
         if (name === 'api/jobs') obj.jobs = taskRows;
+        if (name === 'api/resolve-confirm') {
+          obj.id = 'continued';
+          taskRows = [{id:obj.id,kind:'extract',done:true,ok:false,needPassword:true,state:'waiting'}];
+        }
         if (name === 'api/browse') browsed++;
         if (name === 'api/vault') obj.items = [{id:'ref',label:'常用'}];
         if (name === 'api/settings') {
@@ -476,6 +480,33 @@ const path = require('node:path');
       assert(await unpack.isEnabled());
     }
     console.log('PASS desktop and mobile file manager, extract folder, archive parent and host refusal');
+
+    // 首刷无 jobParams 也要提示待处理任务，等待批次收尾的外包不能提前记为完成。
+    const pending = {id:'outer',kind:'extract',title:'外包',done:true,ok:true,clearable:false,state:'settling'};
+    const waiting = {kind:'extract',done:true,ok:false,state:'waiting'};
+    taskRows = [pending,{...waiting,id:'password',needPassword:true}];
+    await page.goto('http://yuzip.test/index.html',{waitUntil:'networkidle'});
+    await page.waitForSelector('#pwd-modal:visible');
+    await page.click('#pwd-cancel');
+    const outer = page.locator('[data-id=outer] .task-status');
+    assert.equal(await outer.textContent(),'等待批次收尾');
+    taskRows = [{...pending,state:'success',clearable:true}];
+    await page.waitForFunction(()=>document.querySelector('[data-id=outer] .task-status')?.textContent==='完成');
+    assert.match(await page.textContent('#toast'),/任务完成.*外包/);
+    taskRows = [{...waiting,id:'size',needConfirm:true,error:'体积超限'}];
+    await page.reload({waitUntil:'networkidle'});
+    await page.click('#size-confirm-ok');
+    await page.waitForSelector('#pwd-modal:visible');
+    await page.click('#pwd-cancel');
+    await page.click('#tab-create');
+    await page.selectOption('#archive-fmt','zip');
+    await page.click('#btn-archive-pwd');
+    await page.fill('#pwd-input','test-only');
+    await page.click('#pwd-ok');
+    assert.match(await page.textContent('#pack-summary'),/加密内容/);
+    await page.selectOption('#archive-fmt','7z');
+    assert.match(await page.textContent('#pack-summary'),/加密并隐藏文件名/);
+    console.log('PASS first-sync prompts, batch settlement, password after confirmation and encrypted summary');
     assert.deepEqual(errors,[]);
     console.log('PASS four appearance combinations, reload, failed save, fnOS theme, cancel, vault, settings, 9 widths, keep original, 30k tree, paged search, selection, overwrite preview, recovery and mobile theme without event bus');
   } finally {
