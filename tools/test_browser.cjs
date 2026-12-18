@@ -141,13 +141,14 @@ const path = require('node:path');
         contentType:'application/javascript',
         body:`export class TrimApp {
           isWeb = !location.search.includes('mobileHost');
+          async ready(){ this.isStandaloneWeb = location.search.includes('standalone') }
           getPlatformConfig(){
             window.themeReads = (window.themeReads || 0)+1;
             if (location.search.includes('noHost')) throw Error('unavailable');
             if (location.search.includes('slowHost')) return new Promise(resolve => (window.reads ||= []).push(resolve));
             return {theme:window.mode||'dark'};
           }
-          $on(e,f){ if(!this.isWeb) throw Error('mobile'); if(e==='os/theme') window.change=f }
+          $on(e,f){ window.subscribed=true; if(!this.isWeb) throw Error('mobile'); if(e==='os/theme') window.change=f }
           async openFileManager(path){
             (window.openedFolders ||= []).push(path);
             if (window.refuseFolder) return {code:1,msg:'目录已移动'};
@@ -361,6 +362,9 @@ const path = require('node:path');
     await isolated.evaluate(() => window.reads.forEach(resolve => resolve({theme:'dark'})));
     await isolated.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
     console.log('PASS standalone mobile startup, slow SDK and cross-origin iframe');
+    await page.goto('http://yuzip.test/index.html?startup&standalone&noHost');
+    await page.waitForFunction(() => !!window.firstFrame);
+    assert.equal(await page.evaluate(() => !!window.subscribed),false,'独立网页不能订阅宿主事件');
     // 外层为红色，只用于首帧；飞牛返回浅色时以飞牛为准。
     await page.goto('http://yuzip.test/host.html');
     const frame = page.frame({name:'app'});
@@ -611,6 +615,7 @@ const path = require('node:path');
     await page.emulateMedia({colorScheme:'light'});
     await page.goto('http://yuzip.test/index.html?mobileHost=1',{waitUntil:'networkidle'});
     assert.equal(await mode(),'dark');
+    assert.equal(await page.evaluate(() => !!window.subscribed),false,'App 内嵌页不能订阅宿主事件');
     const beforeSwitch = await page.evaluate(() => { window.mode='light'; return window.themeReads; });
     await page.emulateMedia({colorScheme:'dark'});
     await page.waitForFunction(before => window.themeReads > before &&

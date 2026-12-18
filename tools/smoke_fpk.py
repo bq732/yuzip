@@ -24,6 +24,9 @@ def smoke(package):
         with tarfile.open(root / "app.tgz") as inner:
             inner.extractall(app, filter="data")
         assert (app / "www/app.js").read_bytes() == Path("src/app.js").read_bytes()
+        entries = json.loads((app / "ui/config").read_text(encoding="utf-8"))[".url"]
+        for name in ("com.yu.yuzip.Application", "com.yu.yuzip.Open"):
+            assert entries[name]["feature"]["app"]["backgroundColor"] == "auto"
         sock = str(root / "service.sock")
         env = dict(os.environ, TRIM_APPDEST=str(app), TRIM_PKGVAR=str(root / "var"),
                    SOCKET_PATH=sock, YUZIP_DEV_NO_ACL="1", TRIM_API_TOKEN="")

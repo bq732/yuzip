@@ -9,6 +9,8 @@ const themeKey = 'com.yu.yuzip.theme';
 const hostThemeKey = 'com.yu.yuzip.hostTheme';
 const hostFrame = window.startupFrame;
 delete window.startupFrame;
+let startupTheme = window.mobileStartup?.theme;
+delete window.mobileStartup;
 let themeMode = 'auto', hostTheme = null, themeSeq = 0;
 try {
   const saved = localStorage.getItem(themeKey);
@@ -94,9 +96,11 @@ function acceptHostTheme(value) {
 }
 async function refreshHostTheme() {
   const seq = ++themeSeq;
+  const pending = startupTheme;
+  startupTheme = null;
   if (themeMode !== 'auto' || document.hidden) return;
   try {
-    const config = await app.getPlatformConfig();
+    const config = await (pending || app.getPlatformConfig());
     if (seq === themeSeq && !document.hidden) acceptHostTheme(config);
   } catch { /* 桥接不可用时保留当前显示的主题。 */ }
 }
@@ -117,8 +121,10 @@ drawTheme();
 refreshHostTheme();
 (async () => {
   try {
+    await app.ready();
+    if (app.isWeb !== true || app.isStandaloneWeb !== false) return;
     await app.$on('os/theme', acceptHostTheme);
-  } catch { /* 移动端没有事件总线，通过外观变化与页面生命周期事件同步。 */ }
+  } catch { /* 宿主初始化失败时仍可通过页面生命周期事件重试读取。 */ }
 })();
 if (deviceScheme?.addEventListener) deviceScheme.addEventListener('change', refreshHostTheme);
 else deviceScheme?.addListener?.(refreshHostTheme);

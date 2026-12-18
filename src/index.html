@@ -7,11 +7,12 @@
   /* 放在外部样式之前。内外配色不一致时浏览器会给透明 iframe 补白底或黑底。 */
   html[data-starting] body { display:none }
   html:root[data-starting="frame"] { background:transparent; color-scheme:var(--frame-scheme,light dark) }
+  html:root[data-starting="mobile"] { background:transparent }
   html[data-starting="window"]:not([data-theme]) { background:Canvas; color:CanvasText; color-scheme:light dark }
   html[data-starting="window"][data-theme="dark"] { color-scheme:dark }
   html[data-starting="window"][data-theme="light"] { color-scheme:light }
 </style>
-<link rel="modulepreload" href="vendor/trimjs.js">
+<link rel="modulepreload" id="trimjs-preload" href="vendor/trimjs.js">
 <link rel="modulepreload" href="app.js">
 <script>
   (() => {
@@ -31,19 +32,41 @@
         }
       } catch { /* 外层不可读也要继续初始化。 */ }
     }
+    let fixed = false;
     try {
       for (const key of ['navStyle', 'uiStyle']) {
         const style = localStorage.getItem('com.yu.yuzip.' + key);
         if (style === 'flat' || style === 'glass') root.dataset[key] = style;
       }
       const mode = localStorage.getItem('com.yu.yuzip.theme');
-      if (mode === 'dark' || mode === 'light') root.dataset.theme = mode;
+      fixed = mode === 'dark' || mode === 'light';
+      if (fixed) root.dataset.theme = mode;
       else if (root.dataset.starting === 'window') {
-        // 独立 WebView 没有外层底板。模块加载期间先沿用飞牛确认过的主题。
+        // 旧版 App 和独立浏览器在加载期间沿用上次确认的主题。
         const cached = localStorage.getItem('com.yu.yuzip.hostTheme');
         if (cached === 'dark' || cached === 'light') root.dataset.theme = cached;
       }
     } catch {}
+
+    // 与 TrimJS 0.7 使用相同的 App 版本标记，不按屏幕宽度或设备型号猜测宿主。
+    const mobile = root.dataset.starting === 'window' && /FNAppVer\/(\d+)\.(\d+)/.exec(navigator.userAgent);
+    if (mobile) {
+      const major = Number(mobile[1]), minor = Number(mobile[2]);
+      if (!fixed && (major > 1 || (major === 1 && minor >= 36))) {
+        // 1.36 起原生容器的 auto 背景跟随飞牛。只在内容尚未显示时透出它。
+        root.dataset.starting = 'mobile';
+        delete root.dataset.theme;
+      }
+      // 与 app.js 共用带版本号的 SDK 地址。若主模块先运行，由它接管初始化。
+      const startup = window.mobileStartup = {};
+      import(document.getElementById('trimjs-preload').href).then(({TrimApp}) => {
+        if (window.mobileStartup !== startup) return;
+        startup.app = new TrimApp();
+        if (!fixed && !document.hidden) {
+          startup.theme = startup.app.getPlatformConfig().catch(() => null);
+        }
+      }).catch(() => { /* 主模块仍会处理资源加载失败。 */ });
+    }
 
     // 与模块并行。即使旧模板加载新模块失败，也能独立发现升级并保留文件关联参数。
     const version = root.dataset.uiVersion;

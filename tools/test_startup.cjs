@@ -146,6 +146,7 @@ const server = http.createServer(async (req, res) => {
     assert.equal(count('api/browse-roots'),0);
     assert.deepEqual(errors,[]);
     console.log('PASS cached iframe, upgrade, exact path, account settings, delayed grants, safe retry and cancellation');
+    await require('./test_mobile_startup.cjs')(browser);
   } finally {
     await browser.close();
   }
