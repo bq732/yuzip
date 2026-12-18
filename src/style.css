@@ -133,8 +133,23 @@
 :root:not([data-theme-mode="auto"]) .half-disc{display:none}
 @media(max-width:640px){.topbar:has(#theme-toggle){position:static}}
 
+/* 模块和样式表下载期间只绘制底色，避免默认控件先出现并触发颜色过渡。 */
+html[data-starting] body { display:none }
+html[data-starting="window"] { background:var(--bg); color:var(--muted) }
+html[data-starting="window"]:not([data-theme]) { background:Canvas; color:CanvasText; color-scheme:light dark }
+html[data-starting="frame"] { background:transparent; color-scheme:light dark }
+html[data-starting]::before {
+  content:"正在加载雨压缩…"; position:fixed; inset:0; display:grid; place-items:center;
+  font:14px system-ui,sans-serif; visibility:hidden; animation:startup-wait 0s .6s forwards;
+}
+@keyframes startup-wait { to { visibility:visible } }
+
 *{box-sizing:border-box}
-html{-webkit-text-size-adjust:100%}
+/* 传统滚动条始终预留同一宽度，覆盖式滚动条不额外占位。 */
+html{-webkit-text-size-adjust:100%;scrollbar-gutter:stable}
+@supports not (scrollbar-gutter:stable){
+  body{overflow-y:scroll}
+}
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 body{
   margin:0;

@@ -4,13 +4,14 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 
 (async () => {
-  const browser = process.env.YUZIP_WEBKIT ? await webkit.launch() : await chromium.launch({channel:process.env.YUZIP_CHANNEL || undefined});
+  const browser = process.env.YUZIP_WEBKIT ? await webkit.launch() : await chromium.launch({channel:process.env.YUZIP_CHANNEL || undefined,ignoreDefaultArgs:['--hide-scrollbars']});
   try {
     const page = await browser.newPage({viewport:{width:390,height:844},colorScheme:'light'});
     page.setDefaultTimeout(8000);
     const errors = [];
     let paged = false, recovered = false, taskRows = [];
     let submitted, browsed = 0, rejectStyle = false;
+    let configGate, failConfig = false;
     const settings = {deleteOriginal:true,defaultFormat:'7z',protectResources:true,pairVolumes:true};
     const grants = new Set(), files = new Set(), shared = new Set(['/vol1/shared']), asked = [];
     let admin = false, denyDelete = false, deleteChecks = 0;
@@ -25,12 +26,14 @@ const path = require('node:path');
       return true;
     });
     page.on('pageerror', e => errors.push(e.message));
-    await page.route('**/*', r => {
+    await page.route('**/*', async r => {
       const url = new URL(r.request().url());
       const name = url.pathname.slice(1);
       if (url.host !== 'yuzip.test') return r.abort();
       if (name.startsWith('api/')) {
         const obj = {ok:true};
+        if (name === 'api/config' && failConfig) return r.abort();
+        if (name === 'api/config' && configGate) await configGate;
         if (name === 'api/config') Object.assign(obj, {
           canRequestAccess:true,settings,codepages:[{label:'自动',value:''}],formats:['7z','zip'],extractOnly:[]
         });
@@ -84,11 +87,18 @@ const path = require('node:path');
         }
         return r.fulfill({json:obj});
       }
+      if (name === 'host.html') return r.fulfill({contentType:'text/html',
+        body:'<iframe name="app" src="index.html?startup&slowHost&mobileHost=1"></iframe>'});
       if (name === 'vendor/trimjs.js') return r.fulfill({
         contentType:'application/javascript',
         body:`export class TrimApp {
           isWeb = !location.search.includes('mobileHost');
-          getPlatformConfig(){ window.themeReads = (window.themeReads || 0)+1; return {theme:window.mode||'dark'} }
+          getPlatformConfig(){
+            window.themeReads = (window.themeReads || 0)+1;
+            if (location.search.includes('noHost')) throw Error('unavailable');
+            if (location.search.includes('slowHost')) return new Promise(resolve => (window.reads ||= []).push(resolve));
+            return {theme:window.mode||'dark'};
+          }
           $on(e,f){ if(!this.isWeb) throw Error('mobile'); if(e==='os/theme') window.change=f }
           async openFileManager(path){
             (window.openedFolders ||= []).push(path);
@@ -127,6 +137,63 @@ const path = require('node:path');
       if (['index.html','app.js','style.css'].includes(name)) return r.fulfill({path:path.resolve('src',name)});
       return r.abort();
     });
+    // 在首个有可见控件的动画帧取样，避免只检查最终状态而漏掉闪屏。
+    await page.addInitScript(() => {
+      if (!location.search.includes('startup')) return;
+      requestAnimationFrame(function sample() {
+        const btn = document.getElementById('theme-toggle');
+        if (!btn?.getClientRects().length) return requestAnimationFrame(sample);
+        const {theme, navStyle, uiStyle} = document.documentElement.dataset;
+        window.firstFrame = [theme, navStyle, uiStyle, btn.dataset.style];
+      });
+    });
+    const initial = async expected => {
+      await page.waitForFunction(() => !!window.firstFrame);
+      assert.deepEqual(await page.evaluate(() => window.firstFrame),expected);
+    };
+    settings.uiStyle = 'glass';
+    let releaseConfig;
+    configGate = new Promise(resolve => { releaseConfig = resolve; });
+    await page.goto('http://yuzip.test/index.html?startup&mobileHost=1');
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
+    assert(await page.isHidden('#tab-extract'));
+    releaseConfig();
+    configGate = null;
+    await initial(['dark','flat','glass','glass']);
+    await page.setViewportSize({width:1280,height:800});
+    await page.goto('http://yuzip.test/index.html?startup&slowHost');
+    await page.waitForFunction(() => window.reads?.length && document.documentElement.dataset.uiStyle === 'glass');
+    assert(await page.isHidden('#tab-extract'));
+    await page.evaluate(() => {
+      window.change('dark');
+      window.reads.forEach(resolve => resolve({theme:'light'}));
+    });
+    await initial(['dark','flat','glass','flat']);
+    await page.evaluate(() => localStorage.setItem('com.yu.yuzip.theme','dark'));
+    settings.navStyle = 'glass';
+    settings.uiStyle = 'flat';
+    await page.goto('http://yuzip.test/index.html?startup&slowHost');
+    await initial(['dark','glass','flat','glass']);
+    assert.equal(await page.evaluate(() => window.themeReads || 0),0);
+    await page.evaluate(() => localStorage.removeItem('com.yu.yuzip.theme'));
+    // 嵌入窗口的桥接超时也要显示界面；等到返回时仍以飞牛为准。
+    await page.goto('http://yuzip.test/host.html');
+    const frame = page.frame({name:'app'});
+    await frame.waitForFunction(() => window.reads?.length);
+    assert.equal(await frame.getAttribute('html','data-starting'),'frame');
+    assert(await frame.isHidden('#theme-toggle'));
+    await frame.waitForFunction(() => !!window.firstFrame);
+    assert.deepEqual(await frame.evaluate(() => window.firstFrame),['dark','glass','flat','flat']);
+    await frame.evaluate(() => window.reads.forEach(resolve => resolve({theme:'light'})));
+    await frame.waitForFunction(() => document.documentElement.dataset.theme === 'light');
+    failConfig = true;
+    await page.goto('http://yuzip.test/index.html?startup&noHost');
+    await initial(['light','flat','flat','flat']);
+    failConfig = false;
+    delete settings.navStyle;
+    delete settings.uiStyle;
+    await page.setViewportSize({width:390,height:844});
+    console.log('PASS first visible frame with slow config, stale host reply, fixed mode and failed APIs');
     await page.goto('http://yuzip.test/index.html',{waitUntil:'networkidle'});
     const mode = () => page.locator('html').getAttribute('data-theme');
     assert.equal(await mode(),'dark');
@@ -152,6 +219,21 @@ const path = require('node:path');
     await page.click('#pwd-clear');
     assert.equal(await page.inputValue('#pwd-saved'),'');
     await page.click('#pwd-ok');
+    // 保留 Chromium 的传统滚动条，比较短任务页和长设置页的布局。
+    for (const width of [1366,960,641,390]) {
+      await page.setViewportSize({width,height:800});
+      const positions = await page.evaluate(() => ['tasks','settings','tasks'].map(tab => {
+        document.getElementById('tab-' + tab).click();
+        const geometry = ['.tabs','main','#theme-toggle'].flatMap(selector => {
+          const rect = document.querySelector(selector).getBoundingClientRect();
+          return [rect.left, rect.width];
+        });
+        return {overflow:document.documentElement.scrollHeight > innerHeight,geometry};
+      }));
+      assert.deepEqual(positions.map(p => p.overflow),[false,true,false], '须覆盖长短两种页面');
+      for (const p of positions.slice(1)) assert.deepEqual(p.geometry,positions[0].geometry,'切页布局偏移 ' + width);
+    }
+    console.log('PASS stable navigation and content across short and scrolling tabs');
     await page.click('#tab-settings');
     assert.equal(await page.locator('#panel-settings .fold').count(),6);
     assert.equal(await page.locator('.card.folded').count(),2);
@@ -193,9 +275,9 @@ const path = require('node:path');
           const geom = await page.evaluate(() => {
             const bar = document.querySelector('.tabs').getBoundingClientRect();
             const toggle = document.querySelector('#theme-toggle').getBoundingClientRect();
-            return [document.documentElement.scrollWidth <= innerWidth,
+            return [document.documentElement.scrollWidth <= document.body.clientWidth,
               innerWidth <= 640 ? bar.top > toggle.bottom : bar.right <= toggle.left,
-              innerWidth > 640 || bar.width === innerWidth];
+              innerWidth > 640 || bar.width === document.body.clientWidth];
           });
           assert.deepEqual(geom,[true,true,width > 640 || nav === 'flat'],[width,theme,nav,ui].join(' '));
         }
@@ -225,7 +307,7 @@ const path = require('node:path');
     for (const width of [320,360,390,430,640,641,768,1024,1366]) {
       await page.setViewportSize({width,height:800});
       const geometry = await page.evaluate(() => ({
-        overflow:document.documentElement.scrollWidth-innerWidth,
+        overflow:document.documentElement.scrollWidth-document.body.clientWidth,
         rows:new Set([...document.querySelectorAll('.tab')].map(t=>t.offsetTop)).size,
         hints:[...document.querySelectorAll('#panel-settings .card-head small')].filter(el=>el.offsetHeight).length
       }));
@@ -401,7 +483,7 @@ const path = require('node:path');
     await page.click('#size-confirm-ok');
     await page.waitForSelector('#grant-refresh:enabled');
     assert(!shared.has('/vol1/手动共享') && shared.has('/vol1/公共'));
-    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-document.body.clientWidth),0);
     const revoke = page.getByRole('button',{name:'撤销授权 /vol1/u/abc',exact:true});
     await revoke.click();
     await page.click('#size-confirm-cancel');
