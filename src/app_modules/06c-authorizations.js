@@ -2,9 +2,18 @@
 let grantRoots = [];
 let grantAvailable = false;
 let grantBusy = false;
+let grantRefresh = null;
 let sharedAvailable = false;
 const coversDirectory = (root, path) => path === root || path.startsWith(root + '/');
 const grantHelp = '请在飞牛中打开雨压缩，或在应用中心管理目录权限。';
+
+function updateGrantControls() {
+  $('grant-add').disabled = grantBusy || !grantAvailable;
+  $('grant-shared').disabled = grantBusy || !sharedAvailable;
+  $('grant-path').disabled = grantBusy || !(grantAvailable || sharedAvailable);
+  $('grant-refresh').disabled = grantBusy;
+  for (const b of $('grant-list').querySelectorAll('button')) b.disabled = grantBusy;
+}
 
 function renderAuthorizations(result) {
   const items = result.items || [];
@@ -35,18 +44,38 @@ function renderAuthorizations(result) {
       button.onclick = () => showConfirm(
         (personal ? '撤销这项个人授权？若上级目录或应用仍有授权，此目录仍可访问。' :
           '撤销这项共享授权将影响所有使用雨压缩的账号。') + '不会删除文件。\n' + path,
-        () => loadAuthorizations(path, !personal),
+        () => withGrantControls(() => readAuthorizations(path, !personal)),
         { title: personal ? '撤销个人授权' : '撤销共享授权', action: '撤销授权' });
       row.append(button);
     }
     list.append(row);
   }
+  updateGrantControls();
   updateFoldSummaries();
 }
 
-async function readAuthorizations(revoke, shared = false) {
+function fetchAuthorizations(revoke, shared = false) {
   const body = revoke ? {action:shared ? 'revoke-shared' : 'revoke', path:revoke} : {action:'list'};
-  const result = await api('/api/authorizations', 'POST', body);
+  return api('/api/authorizations', 'POST', body);
+}
+
+// 切页、刷新和内置浏览器可以共用一次只读查询。等待时保留本页已确认的权限和输入焦点。
+function loadAuthorizations() {
+  if (grantBusy || grantRefresh) return grantRefresh;
+  const refresh = fetchAuthorizations().then(result => {
+    if (grantRefresh === refresh) renderAuthorizations(result);
+  }).catch(e => {
+    if (grantRefresh === refresh) showGrantError(e);
+  }).finally(() => {
+    if (grantRefresh === refresh) grantRefresh = null;
+  });
+  grantRefresh = refresh;
+  return refresh;
+}
+
+// 实际授权、撤销和文件操作必须重新向网关核实，不能复用切页时的快照。
+async function readAuthorizations(revoke, shared) {
+  const result = await fetchAuthorizations(revoke, shared);
   renderAuthorizations(result);
   if (revoke) {
     for (let i = browseRecent.length - 1; i >= 0; i--) {
@@ -58,39 +87,30 @@ async function readAuthorizations(revoke, shared = false) {
   return result;
 }
 
-// 避免刷新回包盖掉撤销结果，或同时打开多个飞牛授权框。
+function showGrantError(e) {
+  if (!authorizationCancelled(e) && pickerCancelled(e)) return;
+  const message = grantUnavailable(e) ? grantHelp :
+    authorizationCancelled(e) ? authorizationFailure(e).message :
+      e.msg || e.message || '未能完成授权，请刷新列表后重试';
+  $('grant-status').textContent = message;
+  if (/本次保留原包/.test(message)) showAlert('无法删除原始压缩包', message);
+  else toast(message);
+}
+
 async function withGrantControls(work) {
   if (grantBusy) { toast('正在处理目录授权，请稍后重试'); return false; }
+  grantRefresh = null; // 作废在途的只读查询，迟到的结果或错误不能覆盖本次操作。
   grantBusy = true;
-  const controls = busy => {
-    $('grant-add').disabled = busy || !grantAvailable;
-    $('grant-shared').disabled = busy || !sharedAvailable;
-    $('grant-path').disabled = busy || !(grantAvailable || sharedAvailable);
-    $('grant-refresh').disabled = busy;
-    for (const b of $('grant-list').querySelectorAll('button')) b.disabled = busy;
-  };
-  controls(true);
+  updateGrantControls();
   try {
     return await work();
   } catch (e) {
-    if (authorizationCancelled(e) || !pickerCancelled(e)) {
-      const message = grantUnavailable(e) ? grantHelp :
-        authorizationCancelled(e) ? authorizationFailure(e).message :
-          e.msg || e.message || '未能完成授权，请刷新列表后重试';
-      $('grant-status').textContent = message;
-      if (/本次保留原包/.test(message)) showAlert('无法删除原始压缩包', message);
-      else toast(message);
-    }
+    showGrantError(e);
     return false;
   } finally {
     grantBusy = false;
-    controls(false);
+    updateGrantControls();
   }
-}
-
-function loadAuthorizations(revoke, shared) {
-  if (grantBusy && !revoke) return;
-  return withGrantControls(() => readAuthorizations(revoke, shared));
 }
 
 function grantPath(path) {

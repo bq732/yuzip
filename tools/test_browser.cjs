@@ -38,7 +38,7 @@ const path = require('node:path');
     let configGate, moduleGate, heldVersion = 0, failConfig = false, configReads = 0, rootReads = 0;
     const settings = {deleteOriginal:true,defaultFormat:'7z',protectResources:true,pairVolumes:true};
     const grants = new Set(), files = new Set(), shared = new Set(['/vol1/shared']), asked = [];
-    let admin = false, denyDelete = false, deleteChecks = 0;
+    let admin = false, denyDelete = false, deleteChecks = 0, grantLists = 0;
     await page.exposeFunction('authorize', (p, explicit, kind) => {
       if (!explicit) asked.push(p);
       if (p.includes('/拒绝')) return false;
@@ -68,6 +68,7 @@ const path = require('node:path');
         });
         if (name === 'api/authorizations') {
           const body = r.request().postDataJSON();
+          if (body.action === 'list') grantLists++;
           if (body.action === 'revoke') grants.delete(body.path);
           if (body.action === 'revoke-shared' && admin) shared.delete(body.path);
           if (body.action === 'verify' || body.action === 'check-files') obj.files = body.paths.filter(p => files.has(p));
@@ -703,12 +704,45 @@ const path = require('node:path');
         !!(nodes[i-1].compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING));
     }));
     await page.click('.authorizations.folded .fold');
+    await page.waitForSelector('#grant-add:enabled');
+    // 切回设置时故意卡住列表。已确认的操作仍应可用，迟到的旧快照不能覆盖新增授权。
+    await page.click('#tab-tasks');
+    const beforeRefresh = grantLists;
+    let release;
+    const delayed = new Promise(resolve => { release = resolve; });
+    await page.route('**/api/authorizations', async route => {
+      await delayed;
+      await route.fulfill({json:{ok:true,available:false,items:[]}});
+    }, {times:1});
+    const refreshRequest = page.waitForRequest('**/api/authorizations');
+    await page.click('#tab-settings');
+    const old = await refreshRequest;
+    assert.equal(old.postDataJSON().action,'list');
+    assert(await page.isEnabled('#grant-add'),'切回设置不应临时禁用添加个人目录');
+    assert(await page.isEnabled('#grant-path'));
+    assert(await page.locator('#grant-list button').first().isEnabled());
+    await page.click('#tab-create');
+    await page.click('#tab-settings');
     const longPath = '/vol1/u/<a>'+'长目录'.repeat(40);
     await pick('#grant-add',[longPath]);
+    assert.equal(grantLists,beforeRefresh+1,'连续切回只复用在途请求，添加后必须重新核对');
+    const done = page.waitForResponse(response => response.request() === old);
+    release();
+    await (await done).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert(await page.isEnabled('#grant-add'));
     assert((await page.textContent('#grant-list')).includes(longPath));
     assert.equal(await page.locator('#grant-list a').count(),0);
     assert.equal(await page.locator('#grant-list button').count(),grants.size);
     assert(await page.isHidden('#grant-shared'));
+    // 最新列表明确不可用时必须收回操作能力，手动刷新后可恢复。
+    await page.route('**/api/authorizations', route =>
+      route.fulfill({json:{ok:true,available:false,items:[]}}), {times:1});
+    await page.click('#tab-extract');
+    await page.click('#tab-settings');
+    await page.waitForSelector('#grant-add:disabled');
+    assert(await page.isDisabled('#grant-path'));
+    console.log('PASS tab refresh preserves grants, coalesces reads, rejects stale snapshots and applies permission changes');
     admin = true;
     await page.click('#grant-refresh');
     await page.waitForSelector('#grant-shared:visible');
