@@ -50,6 +50,8 @@ function frameTheme(frame) {
     if (brightness + 255 * remaining < 128) return 'dark';
     if (el === shell || style.backgroundImage !== 'none') break;
   }
+  // 飞牛浅色桌面会移除 theme-mode。只有当前桌面窗口的底色无法判定时才用这个信号。
+  if (shell && mode === null) return 'light';
   return scheme;
 }
 function initialTheme() {

@@ -288,6 +288,8 @@ const path = require('node:path');
     await page.route('http://yuzip.test/fnos.html', r => r.fulfill({contentType:'text/html',body:desktop}));
     for (const [width, mode, plate, expected] of [
       [1280,'dark','#fff','dark'], [390,'light','#0c0c0d','light'],
+      // 浅色桌面移除 theme-mode。底板样式未生效或节点尚未挂载时，旧的深色缓存也不能盖过它。
+      [1280,'','transparent','light'], [390,'',null,'light'], [1280,'dark','transparent','dark'],
       [1280,'','#0c0c0d','dark'], [390,'auto','#fff','light'],
       [390,'','color(srgb 0 0 0)','dark'], [1280,'','oklch(1 0 0)','light']
     ]) {
@@ -306,7 +308,7 @@ const path = require('node:path');
           <div class="trim-ui__app-layout--background" style="background:${wrong}"></div>
         </div>
         <div class="trim-ui__app-layout--window">
-          <div class="trim-ui__app-layout--background" style="background:${plate}"></div>
+          ${plate === null ? '' : `<div class="trim-ui__app-layout--background" style="background:${plate}"></div>`}
           <div class="trim-ui__app-layout--body-active"><div>
             <iframe name="app" src="index.html?startup&slowHost${width < 640 ? '&mobileHost=1' : ''}"></iframe>
           </div></div>
@@ -321,6 +323,17 @@ const path = require('node:path');
     }
     console.log('PASS fnOS body theme, window-specific sibling backdrop, modern CSS colors and SDK correction');
     await page.setViewportSize({width:390,height:844});
+    // 普通手机嵌入页没有桌面窗口。桌面有未知主题值时也不能把它当成移除了属性。
+    await page.evaluate(() => localStorage.setItem('com.yu.yuzip.hostTheme','dark'));
+    for (const [body, wrapper] of [['',''], ['theme-mode="auto"','trim-ui__app-layout--window']]) {
+      desktop = `<!doctype html><body ${body}><div class="${wrapper}">
+        <iframe name="app" src="index.html?startup&mobileHost=1&slowHost"></iframe></div></body>`;
+      await page.goto('http://yuzip.test/fnos.html');
+      const app = page.frame({name:'app'});
+      await app.waitForFunction(() => !!window.firstFrame && window.reads?.length);
+      assert.equal(await app.evaluate(() => window.firstFrame[0]),'dark','应保留已确认的深色主题');
+    }
+    console.log('PASS fnOS light fallback with missing styles, mobile cache and unknown theme values');
     // 独立 WebView 没有 frameElement。分别暂停脚本和 SDK，检查加载中、第一帧和最终确认的主题。
     for (const cached of ['dark','light']) {
       const actual = cached === 'dark' ? 'light' : 'dark';
