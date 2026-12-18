@@ -180,7 +180,7 @@ async function resumeBackgroundJobs() {
     if (!active.length) return;
     startMonitor(true);
     const openedPath = currentExtractPath();
-    if (!openedPath) showTab('tasks');
+    if (!startupPath && !openedPath && activeTab === 'extract') showTab('tasks');
     toast('已连接后台任务：' + active.length + ' 个运行中');
   } catch (e) { /* 连接不上时由任务页现有提示处理 */ }
 }

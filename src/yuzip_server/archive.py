@@ -312,7 +312,9 @@ def _do_archive_impl(job, params):
         if pwd_stdin is None and fmt.lower() != "zip":
             raise ValueError("密码不支持包含换行符或回车，请修改密码后重试")
         common.append("-p")
-        if fmt == "7z":
+        # 格式白名单允许大写（如 "7Z"），必须用 lower 后的 base 比较，
+        # 否则大写 7Z 会漏掉 -mhe=on，密码只加密数据不加密文件名。
+        if fmt.lower() == "7z":
             common.append("-mhe=on")
     # Linux CLI 总以 UTF-8 存归档名且无 -mcu 开关。
     vol_args = ["-v%s" % volume] if volume and volume not in ("0", "0b", "0k", "0m", "0g") else []
@@ -476,7 +478,12 @@ def _do_archive_impl(job, params):
             _yz_core._job_update(job, procs=[p for p in (p1,) if p is not None])
             try:
                 with open(out, "wb") as dst:
-                    total = os.path.getsize(srcs[0]) if not multi else 0
+                    # 多源 tar.zst 经 7zz tar 流转出，用所有源文件大小之和估算总输入量，
+                    # 让进度条随 libzstd 已读字节推进；stat 失败则回退为不更新（与原行为一致）。
+                    try:
+                        total = sum(os.path.getsize(p) for p in srcs)
+                    except OSError:
+                        total = 0
 
                     def _progress(n):
                         # 进程内压缩逐块轮询取消，点停止立即中断。

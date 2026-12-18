@@ -78,51 +78,60 @@ function syncThemeButtonStyle() {
 if (mobileNavigation?.addEventListener) mobileNavigation.addEventListener('change', syncThemeButtonStyle);
 else mobileNavigation?.addListener?.(syncThemeButtonStyle);
 
-// 两项风格独立保存。连选时立即预览，过期的响应不能回滚后一次选择。
+// 只迁移从未设置过的风格。慢响应不能覆盖用户在等待期间的选择。
+const appearanceKeys = ['navStyle', 'uiStyle'];
+const missingStyles = new Set();
+function applyStyle(key, value) {
+  const control = $('pref-' + key);
+  control.value = value === 'glass' ? 'glass' : 'flat';
+  document.documentElement.dataset[key] = control.value;
+  syncThemeButtonStyle();
+  updateFoldSummaries();
+}
 function loadAppearance() {
   const state = $('appearance-state');
-  let pending = 0;
-  const failed = new Set();
-  for (const key of ['navStyle', 'uiStyle']) {
+  for (const key of appearanceKeys) {
     const control = $('pref-' + key);
-    const apply = value => {
-      control.value = value === 'glass' ? 'glass' : 'flat';
-      document.documentElement.dataset[key] = control.value;
-      syncThemeButtonStyle();
-    };
-    apply(currentSettings()[key]);
+    const value = document.documentElement.dataset[key];
+    if (!value) missingStyles.add(key);
+    applyStyle(key, value);
     control.disabled = false;
-    let version = 0;
     control.onchange = () => {
-      const change = ++version;
-      const value = control.value;
-      apply(value);
-      pending++;
-      state.textContent = '正在保存…';
-      settingsSaveChain = settingsSaveChain.then(async () => {
-        try {
-          const result = await api('/api/settings', 'POST', {[key]: value});
-          if (result.settings?.[key] !== value) throw new Error('服务器未保存外观设置');
-          cfg.settings = result.settings;
-          failed.delete(key);
-          saveRetry(key);
-        } catch (e) {
-          if (change === version) {
-            failed.add(key);
-            retryPreference(key,control,value);
-            apply(currentSettings()[key]);
-            toast('外观保存失败，已恢复原设置。' + e.message);
-          }
-        } finally {
-          if (!--pending) state.textContent = failed.size ? '保存失败，请重新选择' : '已保存';
-          updateFoldSummaries();
-        }
-      });
+      missingStyles.delete(key);
+      applyStyle(key, control.value);
+      try {
+        localStorage.setItem('com.yu.yuzip.' + key, control.value);
+        saveRetry(key);
+        state.textContent = '已保存在此浏览器';
+      } catch {
+        state.textContent = '保存失败，仅本次窗口生效';
+        retryPreference(key, control, control.value);
+      }
     };
   }
+  window.addEventListener('storage', event => {
+    for (const key of appearanceKeys) {
+      if (event.key !== null && event.key !== 'com.yu.yuzip.' + key) continue;
+      missingStyles.delete(key);
+      saveRetry(key);
+      applyStyle(key, event.newValue);
+    }
+  });
+}
+function migrateAppearance(settings) {
+  for (const key of missingStyles) {
+    const storageKey = 'com.yu.yuzip.' + key;
+    let value = settings[key] === 'glass' ? 'glass' : 'flat';
+    try {
+      const saved = localStorage.getItem(storageKey);
+      if (saved === 'flat' || saved === 'glass') value = saved;
+      else localStorage.setItem(storageKey, value);
+    } catch { /* 禁用本地存储时继续使用本次窗口的外观。 */ }
+    applyStyle(key, value);
+  }
+  missingStyles.clear();
 }
 function loadDefaults() {
-  loadAppearance();
   const s = currentSettings();
   for (const [key, field] of [['defaultFormat','archive-fmt'],['defaultLevel','level'],['defaultPolicy','policy'],['defaultThreads','ex-threads']]) {
     const original = $(field);
@@ -157,6 +166,7 @@ function loadDefaults() {
 }
 // 折叠摘要与保存状态分开，避免后台返回时覆盖摘要或展开后恢复旧状态。
 const foldControls = [];
+let appearanceToggled = false;
 // 现有五栏的折叠位已持久化，新增栏使用第 6 位，不随显示顺序变化。
 const settingCards = [...document.querySelectorAll('#panel-settings .card:not(.authorizations)'),
   document.querySelector('#panel-settings .authorizations')];
@@ -204,7 +214,8 @@ for (const card of settingCards) {
   };
   toggle.onclick = () => {
     setExpanded(card.classList.contains('folded'));
-    persistFolds();
+    if (cfg) persistFolds();
+    else if (card.classList.contains('appearance')) appearanceToggled = true;
     if (card.classList.contains('folded')) {
       if (card.querySelector('#vault-list')) maskVaultPasswords();
       updateFoldSummaries();
@@ -256,7 +267,10 @@ function retryPreference(key,control,value) {
 }
 function restoreFolds() {
   const mask = cfg?.settings?.foldedSettings ?? 24;
-  foldControls.forEach((apply,i) => apply(!(mask & (1 << i))));
+  foldControls.forEach((apply,i) => {
+    if (!appearanceToggled || !settingCards[i].classList.contains('appearance')) apply(!(mask & (1 << i)));
+  });
+  if (cfg && appearanceToggled) persistFolds();
   updateFoldSummaries();
 }
 let foldVersion = 0;

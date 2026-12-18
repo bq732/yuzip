@@ -2,8 +2,11 @@
 """裁剪运行时为最小标准库集；删除本服务不用的大块标准库与测试数据，保留 CPython 运行必需项。
 
 用法: python3 trim_python.py <src> <dst>。
+
+python3.<minor> 相关文件名从解压目录自动探测，不随 Python 版本写死。
 """
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -70,30 +73,76 @@ def copy_tree_without_symlinks(src, dst):
             shutil.copy2(target, d)
 
 
+_PY_BIN_RE = re.compile(r"python3\.\d+")
+_LIBPY_RE = re.compile(r"libpython3\.\d+\.so[.0-9]*")
+
+
+def _find_one(directory, regex, description, want_dir=False):
+    """返回目录里唯一一个匹配 regex 的实体项；找不到或多个都明确报错。"""
+    if not os.path.isdir(directory):
+        raise SystemExit("directory not found: %s" % directory)
+    found = []
+    for name in sorted(os.listdir(directory)):
+        path = os.path.join(directory, name)
+        # 软链（python3 -> python3.12、libpython3.12.so -> ...so.1.0）不是独立候选。
+        if os.path.islink(path) or not regex.fullmatch(name):
+            continue
+        if (os.path.isdir(path) if want_dir else os.path.isfile(path)):
+            found.append(name)
+    if len(found) != 1:
+        raise SystemExit(
+            "expected exactly one %s in %s, found %d: %s"
+            % (description, directory, len(found), ", ".join(found) or "<none>")
+        )
+    return found[0]
+
+
+def detect_python(src):
+    """探测解压目录里的 Python 版本，返回 (主程序, 动态库, 标准库目录) 文件名。"""
+    bin_src = os.path.join(src, "bin")
+    lib_src = os.path.join(src, "lib")
+    py_name = _find_one(bin_src, _PY_BIN_RE, "python3.<minor> executable")
+    libpy_name = _find_one(lib_src, _LIBPY_RE, "libpython3.<minor>.so*")
+    stdlib_name = _find_one(lib_src, _PY_BIN_RE, "python3.<minor> stdlib dir", want_dir=True)
+
+    # 三处必须属于同一版本，防止混用不同 Python 运行时。
+    def minor_of(name, prefix):
+        return name[len(prefix):].split(".so", 1)[0]
+
+    versions = {
+        minor_of(py_name, "python3."),
+        minor_of(libpy_name, "libpython3."),
+        minor_of(stdlib_name, "python3."),
+    }
+    if len(versions) != 1:
+        raise SystemExit("inconsistent Python versions: %s / %s / %s"
+                         % (py_name, libpy_name, stdlib_name))
+    return py_name, libpy_name, stdlib_name
+
+
 def trim(src, dst):
     if os.path.exists(dst):
         shutil.rmtree(dst)
     os.makedirs(dst)
 
+    # 版本从 src 探测，避免把 3.12 写死。
+    py_name, libpy_name, stdlib_name = detect_python(src)
+
     # 1) python 主程序（真实文件名，非软链）。
     bin_src = os.path.join(src, "bin")
-    py = os.path.join(bin_src, "python3.12")
-    if not os.path.isfile(py):
-        raise SystemExit("python3.12 not found in %s" % bin_src)
+    py = os.path.join(bin_src, py_name)
     os.makedirs(os.path.join(dst, "bin"))
-    shutil.copy2(py, os.path.join(dst, "bin", "python3.12"))
+    shutil.copy2(py, os.path.join(dst, "bin", py_name))
 
     # 2) libpython 动态库（真实文件名）。
     lib_src = os.path.join(src, "lib")
-    libpy = os.path.join(lib_src, "libpython3.12.so.1.0")
-    if not os.path.isfile(libpy):
-        raise SystemExit("libpython3.12.so.1.0 not found in %s" % lib_src)
+    libpy = os.path.join(lib_src, libpy_name)
     os.makedirs(os.path.join(dst, "lib"))
-    shutil.copy2(libpy, os.path.join(dst, "lib", "libpython3.12.so.1.0"))
+    shutil.copy2(libpy, os.path.join(dst, "lib", libpy_name))
 
     # 3) 标准库解引用后剔除无关内容。
-    stdlib_src = os.path.join(lib_src, "python3.12")
-    stdlib_dst = os.path.join(dst, "lib", "python3.12")
+    stdlib_src = os.path.join(lib_src, stdlib_name)
+    stdlib_dst = os.path.join(dst, "lib", stdlib_name)
     copy_tree_without_symlinks(stdlib_src, stdlib_dst)
 
     # 4) 清 macOS 扩展属性。

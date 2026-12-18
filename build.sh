@@ -17,6 +17,8 @@ ROOT=$PWD
 VERSION=$(grep -E '^version' src/manifest | head -1 | cut -d= -f2 | tr -d ' ')
 # 第三方依赖版本/校验和统一来自 deps.lock.sh（与 CI 同一份），避免双份漂移。
 source "$ROOT/deps.lock.sh"
+# 运行时文件名用的 Python 次版本（如 3.12），从单一来源 PYSTANDALONE_VER 派生；升级 Python 只需改 deps.lock.sh。
+PY_MINOR="${PYSTANDALONE_VER%.*}"
 SEVENZ_VER="${YUZIP_7Z_VER:-$SEVENZ_VER}"
 
 file_sha() {
@@ -120,7 +122,7 @@ fetch_python() {
   # 缓存需随版本/裁剪脚本/校验和失效；否则升级 Python 或改 trim_python.py 后仍静默用旧运行时。
   local stamp=$trimmed/.trim-stamp
   local want="$PYSTANDALONE_VER|$PYSTANDALONE_TAG|$sha|$(file_sha tools/trim_python.py)"
-  if [ ! -s "$trimmed/bin/python3.12" ] || [ "$(cat "$stamp" 2>/dev/null || true)" != "$want" ]; then
+  if [ ! -s "$trimmed/bin/python${PY_MINOR}" ] || [ "$(cat "$stamp" 2>/dev/null || true)" != "$want" ]; then
     rm -rf "$trimmed"
     mkdir -p "$raw"
     tar -xzf "$tarball" -C "$raw" --strip-components=1
@@ -183,7 +185,7 @@ make_stage() {
   mkdir -p "$st/app/runtime"
   cp -R "$pyruntime"/bin "$pyruntime"/lib "$st/app/runtime/"
   find "$st/app/runtime" -type f -exec chmod 644 {} +
-  chmod 755 "$st/app/runtime/bin/python3.12"
+  chmod 755 "$st/app/runtime/bin/python${PY_MINOR}"
 
   sed "s/^platform *=.*/platform              = $platform/" src/manifest > "$st/manifest"
   chmod 644 "$st/manifest"
@@ -200,8 +202,15 @@ case " $ARCHS " in *" x86 "*) make_stage x86 x86 "$SEVENZ_X64" "$PY_X64" ;; esac
 case " $ARCHS " in *" arm "*) make_stage arm arm "$SEVENZ_ARM64" "$PY_ARM64" ;; esac
 
 # fnpack 用已导入证书签名；无证书退回 --nosign，YUZIP_NOSIGN=1 强制未签名。
-CERT_STATUS=$("$FNPACK" cert status 2>&1 || true)
-if [ -n "${YUZIP_NOSIGN:-}" ] || printf '%s' "$CERT_STATUS" | grep -q "not configured"; then
+# 判断依据：cert status 退出码非 0 表示证书不可用；但 fnpack 各版本的输出文案可能变化，
+# 故保留原有字符串匹配并扩展关键词作为兜底。两者任一命中即按未签名处理（保守，签名路径行为不变）。
+if CERT_STATUS=$("$FNPACK" cert status 2>&1); then
+  CERT_RC=0
+else
+  CERT_RC=$?
+fi
+if [ -n "${YUZIP_NOSIGN:-}" ] || [ "$CERT_RC" -ne 0 ] \
+   || printf '%s' "$CERT_STATUS" | grep -Eiq "not configured|no certificate|unsigned"; then
   SIGN_OPT="--nosign"
   log "building UNSIGNED packages (no developer certificate / YUZIP_NOSIGN set)"
 else

@@ -1,16 +1,30 @@
 // 从仓库根目录运行。依赖 Playwright 与 Chromium，可用 YUZIP_CHANNEL=chrome 选择已安装的浏览器。
-const {chromium, webkit} = require('playwright');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 
 (async () => {
-  const browser = process.env.YUZIP_WEBKIT ? await webkit.launch() : await chromium.launch({channel:process.env.YUZIP_CHANNEL || undefined,ignoreDefaultArgs:['--hide-scrollbars']});
+  // 缺少 Playwright 或未安装浏览器时优雅跳过，不阻塞 CI。
+  const skip = msg => console.log('SKIP ' + msg);
+  let chromium, webkit;
+  try {
+    ({chromium, webkit} = require('playwright'));
+  } catch {
+    skip('未安装 Playwright，跳过浏览器测试');
+    return;
+  }
+  let browser;
+  try {
+    browser = process.env.YUZIP_WEBKIT ? await webkit.launch() : await chromium.launch({channel:process.env.YUZIP_CHANNEL || undefined,ignoreDefaultArgs:['--hide-scrollbars']});
+  } catch (e) {
+    skip('浏览器不可用，跳过浏览器测试：' + String(e.message).split('\n')[0]);
+    return;
+  }
   try {
     const page = await browser.newPage({viewport:{width:390,height:844},colorScheme:'light'});
     page.setDefaultTimeout(8000);
     const errors = [];
     let paged = false, recovered = false, taskRows = [];
-    let submitted, browsed = 0, rejectStyle = false, failConfirmOnce = false;
+    let submitted, browsed = 0, failConfirmOnce = false;
     const checkConfirmation = async (title, action, sizeLimit = false) => {
       await page.waitForSelector('#size-confirm-modal:visible');
       assert.equal(await page.textContent('#size-confirm-title'),title);
@@ -21,7 +35,7 @@ const path = require('node:path');
       if (sizeLimit) assert.match(text,/绕过体积上限.*占满磁盘/);
       else assert.doesNotMatch(text,/绕过体积上限|占满磁盘|继续解压|取消解压/);
     };
-    let configGate, failConfig = false, configReads = 0, rootReads = 0;
+    let configGate, moduleGate, heldVersion = 0, failConfig = false, configReads = 0, rootReads = 0;
     const settings = {deleteOriginal:true,defaultFormat:'7z',protectResources:true,pairVolumes:true};
     const grants = new Set(), files = new Set(), shared = new Set(['/vol1/shared']), asked = [];
     let admin = false, denyDelete = false, deleteChecks = 0;
@@ -42,12 +56,15 @@ const path = require('node:path');
       if (url.host !== 'yuzip.test') return r.abort();
       if (name.startsWith('api/')) {
         const obj = {ok:true};
-        if (name === 'api/config') configReads++;
+        if (name === 'api/config') {
+          assert.equal(url.searchParams.get('startup'),'1');
+          configReads++;
+        }
         if (name === 'api/browse-roots') rootReads++;
         if (name === 'api/config' && failConfig) return r.abort();
         if (name === 'api/config' && configGate) await configGate;
         if (name === 'api/config') Object.assign(obj, {
-          canRequestAccess:true,settings,codepages:[{label:'自动',value:''}],formats:['7z','zip'],extractOnly:[]
+          canRequestAccess:true,deferBrowseRoots:true,settings,codepages:[{label:'自动',value:''}],formats:['7z','zip'],extractOnly:[]
         });
         if (name === 'api/authorizations') {
           const body = r.request().postDataJSON();
@@ -73,7 +90,7 @@ const path = require('node:path');
         if (name === 'api/browse') browsed++;
         if (name === 'api/vault') obj.items = [{id:'ref',label:'常用'}];
         if (name === 'api/settings') {
-          if (rejectStyle) return r.fulfill({status:400,json:{ok:false,error:'拒绝修改'}});
+          for (const key of ['navStyle','uiStyle']) assert(!(key in r.request().postDataJSON()));
           Object.assign(settings,r.request().postDataJSON());
           obj.settings = settings;
         }
@@ -103,27 +120,35 @@ const path = require('node:path');
         }
         return r.fulfill({json:obj});
       }
-      if (name === 'host.html') return r.fulfill({contentType:'text/html',
-        body:'<!doctype html><style>body{margin:0;background:#ff0044}iframe{display:block;border:0;width:100vw;height:100vh}</style>' +
-          '<iframe name="app" src="index.html?startup&slowHost&mobileHost=1"></iframe>'});
-      if (name === 'index.html' && url.searchParams.has('embedded')) {
-        const config = {ok:true,canRequestAccess:true,settings,themeScope:url.searchParams.get('embedded'),
-          deferBrowseRoots:true,codepages:[{label:'自动',value:''}],formats:['7z','zip'],extractOnly:[]};
+      if (name === 'index.html' && moduleGate) {
+        // 使用独立模块地址，防止 WebKit 直接使用上一页已解析的模块。
         const html = require('node:fs').readFileSync('src/index.html','utf8');
-        return r.fulfill({contentType:'text/html; charset=utf-8',
-          body:html.replace('id="startup-config">','id="startup-config">'+JSON.stringify(config))});
+        return r.fulfill({contentType:'text/html', body:html.replaceAll('"app.js"',`"app.js?held=${++heldVersion}"`)});
+      }
+      if (name === 'app.js' && url.searchParams.has('held')) await moduleGate;
+      if (name === 'host.html') {
+        const background = url.searchParams.has('dark') ? '#101827' :
+          url.searchParams.has('light') ? '#f2f5fb' : url.searchParams.has('clear') ? 'transparent' : '#ff0044';
+        const overlay = url.searchParams.has('overlay') ? 'rgba(255,255,255,.65)' : 'transparent';
+        const scheme = url.searchParams.has('darkScheme') ? 'dark' : 'light';
+        return r.fulfill({contentType:'text/html',
+          body:'<!doctype html><style>body{margin:0;background:' + background + '}main{background:' + overlay +
+            '}iframe{display:block;border:0;width:100vw;height:100vh;color-scheme:' + scheme + '}</style>' +
+            '<main><div><iframe name="app" ' + (moduleGate ? 'data-src' : 'src') +
+            '="index.html?startup&slowHost&mobileHost=1"></iframe></div></main>'});
       }
       if (name === 'vendor/trimjs.js') return r.fulfill({
         contentType:'application/javascript',
         body:`export class TrimApp {
           isWeb = !location.search.includes('mobileHost');
+          async ready(){ this.isStandaloneWeb = location.search.includes('standalone') }
           getPlatformConfig(){
             window.themeReads = (window.themeReads || 0)+1;
             if (location.search.includes('noHost')) throw Error('unavailable');
             if (location.search.includes('slowHost')) return new Promise(resolve => (window.reads ||= []).push(resolve));
             return {theme:window.mode||'dark'};
           }
-          $on(e,f){ if(!this.isWeb) throw Error('mobile'); if(e==='os/theme') window.change=f }
+          $on(e,f){ window.subscribed=true; if(!this.isWeb) throw Error('mobile'); if(e==='os/theme') window.change=f }
           async openFileManager(path){
             (window.openedFolders ||= []).push(path);
             if (window.refuseFolder) return {code:1,msg:'目录已移动'};
@@ -180,35 +205,172 @@ const path = require('node:path');
     configGate = new Promise(resolve => { releaseConfig = resolve; });
     await page.goto('http://yuzip.test/index.html?startup&mobileHost=1');
     await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
-    assert(await page.isHidden('#tab-extract'));
+    await initial(['dark','flat','flat','flat']);
+    assert(await page.locator('#panel-extract[inert]').count());
+    await page.click('#tab-settings');
+    await page.click('.appearance .fold');
+    assert.match(await page.innerText('#appearance-note'),/当前浏览器.*其他浏览器或设备/);
+    await page.selectOption('#pref-navStyle','glass');
     releaseConfig();
     configGate = null;
-    await initial(['dark','flat','glass','glass']);
+    await page.waitForSelector('#config-status',{state:'hidden'});
+    assert.equal(await page.getAttribute('html','data-nav-style'),'glass');
+    assert.equal(await page.getAttribute('html','data-ui-style'),'glass');
+    assert(await page.isVisible('#pref-uiStyle'));
+    await page.selectOption('#pref-navStyle','flat');
+    await page.click('.appearance .fold');
     await page.setViewportSize({width:1280,height:800});
     await page.goto('http://yuzip.test/index.html?startup&slowHost');
     await page.waitForFunction(() => window.reads?.length && document.documentElement.dataset.uiStyle === 'glass');
-    assert(await page.isHidden('#tab-extract'));
+    await initial(['dark','flat','glass','flat']);
     await page.evaluate(() => {
       window.change('dark');
       window.reads.forEach(resolve => resolve({theme:'light'}));
     });
-    await initial(['dark','flat','glass','flat']);
+    assert.equal(await page.getAttribute('html','data-theme'),'dark');
     await page.evaluate(() => localStorage.setItem('com.yu.yuzip.theme','dark'));
     settings.navStyle = 'glass';
     settings.uiStyle = 'flat';
     await page.goto('http://yuzip.test/index.html?startup&slowHost');
-    await initial(['dark','glass','flat','glass']);
+    await initial(['dark','flat','glass','flat']);
     assert.equal(await page.evaluate(() => window.themeReads || 0),0);
     await page.evaluate(() => localStorage.removeItem('com.yu.yuzip.theme'));
-    // 嵌入窗口的桥接超时也要显示界面；等到返回时仍以飞牛为准。
+    // 模块下载期间采样真正的 iframe 画布。透明 CSS 在内外 color-scheme 不同时仍可能被补成黑白底。
+    const hostBackgroundVisible = async () => {
+      const shot = (await page.screenshot({clip:{x:7,y:7,width:3,height:3}})).toString('base64');
+      return page.evaluate(async encoded => {
+        const img = new Image();
+        img.src = 'data:image/png;base64,' + encoded;
+        await img.decode();
+        const ctx = document.createElement('canvas').getContext('2d');
+        ctx.drawImage(img,0,0);
+        const [r,g,b] = ctx.getImageData(1,1,1,1).data;
+        return r > 230 && g < 30 && b < 100;
+      }, shot);
+    };
     await page.setViewportSize({width:390,height:844});
+    let releaseModule;
+    moduleGate = new Promise(resolve => { releaseModule = resolve; });
+    await page.emulateMedia({colorScheme:'dark'});
+    // 先等宿主页加载完再启动 iframe，避免 WebKit 截图等待被暂停的子页面加载。
+    await page.goto('http://yuzip.test/host.html');
+    await page.locator('iframe').evaluate(el => { el.src = el.dataset.src; });
+    await page.waitForFunction(() => {
+      const doc = document.querySelector('iframe')?.contentDocument;
+      return doc?.documentElement?.dataset.starting === 'frame' && !!doc.querySelector('link[rel=stylesheet]')?.sheet;
+    });
+    assert(await hostBackgroundVisible(), '启动画布遮挡了飞牛背景');
+    releaseModule();
+    moduleGate = null;
+    await page.frame({name:'app'}).waitForFunction(() => !!window.firstFrame);
+    for (const theme of ['light','light','dark','dark']) {
+      // 设备、iframe 配色声明故意与底色相反。飞牛未响应时就应显示正确的第一帧。
+      await page.emulateMedia({colorScheme:theme === 'dark' ? 'light' : 'dark'});
+      const previous = await page.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme'));
+      await page.goto('http://yuzip.test/host.html?' + (theme === 'dark' ? 'dark' : 'light&darkScheme'));
+      const app = page.frame({name:'app'});
+      await app.waitForFunction(() => window.reads?.length);
+      assert(await app.isVisible('#theme-toggle'), '等待飞牛主题时应能操作界面');
+      await app.waitForFunction(() => !!window.firstFrame);
+      assert.deepEqual(await app.evaluate(() => window.firstFrame),[theme,'flat','glass','glass']);
+      assert.equal(await app.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme')),previous);
+      await app.evaluate(theme => window.reads.forEach(resolve => resolve({theme})),theme);
+      assert.equal(await app.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme')),theme);
+    }
+    for (const [query,expected] of [['dark&overlay&darkScheme','light'],['clear','light'],['clear&darkScheme','dark']]) {
+      await page.goto('http://yuzip.test/host.html?' + query);
+      const app = page.frame({name:'app'});
+      await app.waitForFunction(() => !!window.firstFrame);
+      assert.equal(await app.evaluate(() => window.firstFrame[0]),expected,query);
+    }
+    console.log('PASS nonblocking first frame, outer backgrounds, translucent layers, scheme fallback and repeated opens');
+    // 飞牛桌面的底板和内容区是兄弟节点。根节点的 class、其他窗口、设备和缓存都可能不匹配。
+    let desktop;
+    await page.route('http://yuzip.test/fnos.html', r => r.fulfill({contentType:'text/html',body:desktop}));
+    for (const [width, mode, plate, expected] of [
+      [1280,'dark','#fff','dark'], [390,'light','#0c0c0d','light'],
+      // 浅色桌面移除 theme-mode。底板样式未生效或节点尚未挂载时，旧的深色缓存也不能盖过它。
+      [1280,'','transparent','light'], [390,'',null,'light'], [1280,'dark','transparent','dark'],
+      [1280,'','#0c0c0d','dark'], [390,'auto','#fff','light'],
+      [390,'','color(srgb 0 0 0)','dark'], [1280,'','oklch(1 0 0)','light']
+    ]) {
+      const other = expected === 'dark' ? 'light' : 'dark';
+      const wrong = other === 'dark' ? '#000' : '#fff';
+      await page.setViewportSize({width,height:800});
+      await page.emulateMedia({colorScheme:other});
+      await page.evaluate(value => localStorage.setItem('com.yu.yuzip.hostTheme',value),other);
+      desktop = `<!doctype html><html class="${other}"><style>
+        body{margin:0;background:${wrong}}
+        .trim-ui__app-layout--window{position:relative;isolation:isolate}
+        .trim-ui__app-layout--background{position:absolute;inset:0;z-index:-1}
+        iframe{display:block;width:100vw;height:100vh;border:0}
+        </style><body ${mode ? 'theme-mode="'+mode+'"' : ''}>
+        <div class="trim-ui__app-layout--window">
+          <div class="trim-ui__app-layout--background" style="background:${wrong}"></div>
+        </div>
+        <div class="trim-ui__app-layout--window">
+          ${plate === null ? '' : `<div class="trim-ui__app-layout--background" style="background:${plate}"></div>`}
+          <div class="trim-ui__app-layout--body-active"><div>
+            <iframe name="app" src="index.html?startup&slowHost${width < 640 ? '&mobileHost=1' : ''}"></iframe>
+          </div></div>
+        </div>`;
+      await page.goto('http://yuzip.test/fnos.html');
+      const app = page.frame({name:'app'});
+      await app.waitForFunction(() => !!window.firstFrame && window.reads?.length);
+      assert.equal(await app.evaluate(() => window.firstFrame[0]),expected,[width,mode,plate].join(' '));
+      assert.equal(await app.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme')),other);
+      await app.evaluate(theme => window.reads.forEach(resolve => resolve({theme})),other);
+      await app.waitForFunction(theme => document.documentElement.dataset.theme === theme,other);
+    }
+    console.log('PASS fnOS body theme, window-specific sibling backdrop, modern CSS colors and SDK correction');
+    await page.setViewportSize({width:390,height:844});
+    // 普通手机嵌入页没有桌面窗口。桌面有未知主题值时也不能把它当成移除了属性。
+    await page.evaluate(() => localStorage.setItem('com.yu.yuzip.hostTheme','dark'));
+    for (const [body, wrapper] of [['',''], ['theme-mode="auto"','trim-ui__app-layout--window']]) {
+      desktop = `<!doctype html><body ${body}><div class="${wrapper}">
+        <iframe name="app" src="index.html?startup&mobileHost=1&slowHost"></iframe></div></body>`;
+      await page.goto('http://yuzip.test/fnos.html');
+      const app = page.frame({name:'app'});
+      await app.waitForFunction(() => !!window.firstFrame && window.reads?.length);
+      assert.equal(await app.evaluate(() => window.firstFrame[0]),'dark','应保留已确认的深色主题');
+    }
+    console.log('PASS fnOS light fallback with missing styles, mobile cache and unknown theme values');
+    // 独立 WebView 没有 frameElement。分别暂停脚本和 SDK，检查加载中、第一帧和最终确认的主题。
+    for (const cached of ['dark','light']) {
+      const actual = cached === 'dark' ? 'light' : 'dark';
+      await page.emulateMedia({colorScheme:actual});
+      await page.evaluate(value => localStorage.setItem('com.yu.yuzip.hostTheme',value),cached);
+      moduleGate = new Promise(resolve => { releaseModule = resolve; });
+      await page.goto('http://yuzip.test/index.html?startup&mobileHost=1&slowHost',{waitUntil:'commit'});
+      await page.waitForFunction(() => document.querySelector('link[rel=stylesheet]')?.sheet &&
+        document.documentElement.dataset.starting === 'window');
+      assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme),cached);
+      releaseModule();
+      moduleGate = null;
+      await initial([cached,'flat','glass','glass']);
+      await page.evaluate(theme => window.reads.forEach(resolve => resolve({theme})),actual);
+      await page.waitForFunction(theme => document.documentElement.dataset.theme === theme,actual);
+      assert.equal(await page.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme')),actual);
+    }
+    await page.route('http://other.test/mobile.html', r => r.fulfill({contentType:'text/html',
+      body:'<body theme-mode="dark"><iframe name="app" src="http://yuzip.test/index.html?startup&mobileHost=1&slowHost"></iframe>'}));
+    await page.goto('http://other.test/mobile.html');
+    const isolated = page.frame({name:'app'});
+    await isolated.waitForFunction(() => !!window.firstFrame && window.reads?.length);
+    assert(await isolated.evaluate(() => window.parent !== window &&
+      !document.documentElement.style.getPropertyValue('--frame-scheme')));
+    await isolated.evaluate(() => window.reads.forEach(resolve => resolve({theme:'dark'})));
+    await isolated.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
+    console.log('PASS standalone mobile startup, slow SDK and cross-origin iframe');
+    await page.goto('http://yuzip.test/index.html?startup&standalone&noHost');
+    await page.waitForFunction(() => !!window.firstFrame);
+    assert.equal(await page.evaluate(() => !!window.subscribed),false,'独立网页不能订阅宿主事件');
+    // 外层为红色，只用于首帧；飞牛返回浅色时以飞牛为准。
     await page.goto('http://yuzip.test/host.html');
     const frame = page.frame({name:'app'});
     await frame.waitForFunction(() => window.reads?.length);
-    assert.equal(await frame.getAttribute('html','data-starting'),'frame');
-    assert(await frame.isHidden('#theme-toggle'));
     await frame.waitForFunction(() => !!window.firstFrame);
-    assert.deepEqual(await frame.evaluate(() => window.firstFrame),['dark','glass','flat','flat']);
+    assert.deepEqual(await frame.evaluate(() => window.firstFrame),['dark','flat','glass','glass']);
     await frame.evaluate(() => window.reads.forEach(resolve => resolve({theme:'light'})));
     await frame.waitForFunction(() => document.documentElement.dataset.theme === 'light');
     // 真正采样 iframe 右侧像素，透明预留区会漏出宿主页的红色背景。
@@ -230,27 +392,24 @@ const path = require('node:path');
     }
     failConfig = true;
     const readsBefore = [configReads,rootReads];
-    await page.goto('http://yuzip.test/index.html?startup&embedded=1000');
-    await initial(['dark','glass','flat','glass']);
-    await page.goto('http://yuzip.test/index.html?startup&embedded=1000&slowHost');
-    await page.waitForFunction(() => !!window.firstFrame, null, {timeout:1200});
-    await initial(['dark','glass','flat','glass']);
-    await page.evaluate(() => window.reads.forEach(resolve => resolve({theme:'light'})));
-    await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
-    await page.evaluate(() => sessionStorage.setItem('com.yu.yuzip.hostTheme.1000','dark'));
-    settings.navStyle = 'flat';
-    settings.uiStyle = 'glass';
-    await page.goto('http://yuzip.test/index.html?startup&embedded=1001&noHost');
-    await initial(['light','flat','glass','flat']);
-    assert.deepEqual([configReads,rootReads],readsBefore,'内嵌首屏不应请求配置或目录 ACL');
-    console.log('PASS iframe gutter background, inline settings, cached theme and account change');
     await page.goto('http://yuzip.test/index.html?startup&noHost');
-    await initial(['light','flat','flat','flat']);
+    await initial(['light','flat','glass','flat']);
+    await page.waitForSelector('#config-retry:visible');
+    assert(await page.locator('#panel-extract[inert]').count());
     failConfig = false;
+    settings.navStyle = 'glass';
+    settings.uiStyle = 'flat';
+    settings.foldedSettings = 24;
+    await page.click('#config-retry');
+    await page.waitForSelector('#panel-extract:not([inert])');
+    assert.deepEqual([configReads,rootReads],[readsBefore[0]+2,readsBefore[1]]);
+    assert.equal(await page.getAttribute('html','data-ui-style'),'glass');
+    assert.equal(await page.getAttribute('html','data-nav-style'),'flat');
+    await page.evaluate(() => localStorage.clear());
     delete settings.navStyle;
     delete settings.uiStyle;
     await page.setViewportSize({width:390,height:844});
-    console.log('PASS first visible frame with slow config, stale host reply, fixed mode and failed APIs');
+    console.log('PASS static first frame, slow/failed config, retry, migration, browser styles, theme and iframe gutter');
     await page.goto('http://yuzip.test/index.html',{waitUntil:'networkidle'});
     const mode = () => page.locator('html').getAttribute('data-theme');
     assert.equal(await mode(),'dark');
@@ -279,8 +438,11 @@ const path = require('node:path');
     // 保留 Chromium 的传统滚动条，比较短任务页和长设置页的布局。
     for (const width of [1366,960,641,390]) {
       await page.setViewportSize({width,height:800});
-      // WebKit 在 resize 后的首个布局中仍可能使用上次的 vw 值。仅在切页之前等视口更新。
-      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      // WebKit 改窗口后可能在两个动画帧之后仍沿用旧的 vw。等扁平导航适配新视口，
+      // 然后在同一次 evaluate 内连续切页，仍逐项精确比较每次切页后的几何位置。
+      await page.waitForFunction(w => innerWidth === w &&
+        Math.abs(document.querySelector('.tabs').getBoundingClientRect().width -
+          (w > 640 ? Math.min(360, w / 2) : w)) < 1, width);
       const positions = await page.evaluate(() => ['tasks','settings','tasks'].map(tab => {
         document.getElementById('tab-' + tab).click();
         const geometry = ['.tabs','main','#theme-toggle'].flatMap(selector => {
@@ -313,7 +475,7 @@ const path = require('node:path');
     for (const [nav,ui] of [['glass','flat'],['glass','glass'],['flat','glass'],['flat','flat']]) {
       await page.selectOption('#pref-navStyle',nav);
       await page.selectOption('#pref-uiStyle',ui);
-      await page.waitForFunction(() => document.querySelector('#appearance-state').textContent === '已保存');
+      await page.waitForFunction(() => document.querySelector('#appearance-state').textContent.includes('已保存在此浏览器'));
       for (const theme of ['light','dark']) {
         await page.mouse.move(1,1);
         await page.evaluate(theme => window.change(theme),theme);
@@ -348,20 +510,26 @@ const path = require('node:path');
       }
     }
     await page.selectOption('#pref-navStyle','glass');
-    await page.waitForFunction(() => document.querySelector('#appearance-state').textContent === '已保存');
+    await page.waitForFunction(() => document.querySelector('#appearance-state').textContent.includes('已保存在此浏览器'));
     await page.reload({waitUntil:'networkidle'});
     assert.deepEqual(await appearance(),[true,false]);
     await page.click('#tab-settings');
-    rejectStyle = true;
+    await page.evaluate(() => {
+      window.saveItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function(key,value) {
+        if (key === 'com.yu.yuzip.uiStyle') throw Error('storage unavailable');
+        return window.saveItem.call(this,key,value);
+      };
+    });
     await page.selectOption('#pref-uiStyle','glass');
     await page.waitForFunction(() => document.querySelector('#appearance-state').textContent.includes('失败'));
-    assert.deepEqual(await appearance(),[true,false]);
-    rejectStyle = false;
+    assert.deepEqual(await appearance(),[true,true]);
+    await page.evaluate(() => { Storage.prototype.setItem = window.saveItem; });
     await page.click('.appearance .fold');
     assert(await page.isVisible('#retry-uiStyle'));
     await page.click('#retry-uiStyle');
     await page.click('.appearance .fold');
-    await page.waitForFunction(() => document.querySelector('#appearance-state').textContent === '已保存');
+    await page.waitForFunction(() => document.querySelector('#appearance-state').textContent.includes('已保存在此浏览器'));
     await page.selectOption('#pref-defaultFormat','zip');
     await page.waitForFunction(() => document.querySelector('#defaults-state').textContent.includes('已保存'));
     await page.locator('#panel-settings .fold').evaluateAll(buttons => buttons.forEach(b=>b.click()));
@@ -443,11 +611,15 @@ const path = require('node:path');
     await page.addInitScript(() => {
       Object.defineProperty(navigator,'userAgent',{value:'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148'});
     });
+    // 明确从浅色切换到深色，独立于前面的首屏用例最终使用的设备外观。
+    await page.emulateMedia({colorScheme:'light'});
     await page.goto('http://yuzip.test/index.html?mobileHost=1',{waitUntil:'networkidle'});
     assert.equal(await mode(),'dark');
-    await page.evaluate(() => { window.mode='light'; });
+    assert.equal(await page.evaluate(() => !!window.subscribed),false,'App 内嵌页不能订阅宿主事件');
+    const beforeSwitch = await page.evaluate(() => { window.mode='light'; return window.themeReads; });
     await page.emulateMedia({colorScheme:'dark'});
-    await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
+    await page.waitForFunction(before => window.themeReads > before &&
+      document.documentElement.dataset.theme === 'light',beforeSwitch);
     await page.emulateMedia({colorScheme:'light'});
     await page.emulateMedia({colorScheme:'dark'});
     await page.waitForTimeout(450);
@@ -602,6 +774,22 @@ const path = require('node:path');
     assert.equal(submitted.options.recursiveExtract,true);
     assert.equal(submitted.options.protectResources,false);
     assert.equal(submitted.options.pairVolumes,false);
+    // 压缩摘要回归：设压缩密码后 packSummary 必须走 capabilities()，不能抛 archiveCaps ReferenceError。
+    await page.click('#tab-create');
+    await page.selectOption('#archive-fmt','7z');
+    await page.fill('#src-path','/vol1/u/摘要来源.txt');
+    await page.click('#btn-add-src');
+    await page.waitForFunction(()=>document.querySelector('#src-path').value==='');
+    assert.doesNotMatch(await page.textContent('#pack-summary'),/加密并隐藏文件名|加密内容/);
+    const errorsBeforeArchivePwd = errors.length;
+    await page.click('#btn-archive-pwd');
+    await page.fill('#pwd-input','summary-pass');
+    await page.click('#pwd-ok');
+    assert.match(await page.textContent('#pack-summary'),/加密并隐藏文件名/);
+    await page.selectOption('#archive-fmt','zip');
+    assert.match(await page.textContent('#pack-summary'),/加密内容/);
+    assert.deepEqual(errors.slice(errorsBeforeArchivePwd),[],'压缩密码与摘要不应产生页面错误（原 archiveCaps ReferenceError）');
+    console.log('PASS archive password summary for 7z and zip without ReferenceError');
     console.log('PASS direct file and folder grants, manual input, old host, shared administration, revoke, per-task options and delete preflight');
     const complete = {done:true,ok:true,progress:100,state:'success',clearable:true};
     const dest = '/vol1/解压 结果/资料.2026';

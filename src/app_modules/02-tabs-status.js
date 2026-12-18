@@ -1,8 +1,14 @@
 // —— 职责：标签页切换与服务状态轮询 ——
 let activeTab = 'extract';
+let startupPath = new URLSearchParams(location.search).get('path');
 const allTabs = () => [...document.querySelectorAll('.tab')];
 function showTab(name) {
   const changed = activeTab !== name;
+  if (changed && !cfg) document.documentElement.dataset.startupTab = name;
+  if (changed && activeTab === 'extract') {
+    startupPath = null;
+    clearAutoStartPending();
+  }
   activeTab = name;
   const tabs = allTabs();
   for (const t of tabs) {
@@ -18,10 +24,12 @@ function showTab(name) {
   }
   const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   if (changed) document.body.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
+  if (!cfg) return;
   if (name === 'settings') { loadVault(); loadAuthorizations(); }
   else if (changed) maskVaultPasswords();
   if (name === 'tasks') { startMonitor(); loadRecoveries(); }
-  else if (!monitorRunning) stopMonitor();
+  // 离开 tasks 不主动停轮询：monitorTick 在空闲且不在 tasks 页时自停（10-tasks.js）。
+  // 原 `else if (!monitorRunning) stopMonitor()` 恒不成立（进 tasks 已置 monitorRunning=true），是死代码。
 }
 for (const t of document.querySelectorAll('.tab')) {
   t.onclick = () => showTab(t.dataset.tab);
@@ -60,5 +68,5 @@ window.addEventListener('pagehide', () => {
   if (!document.persisted) stopMonitor();
 });
 window.addEventListener('pageshow', (e) => {
-  if (e.persisted) startMonitor();
+  if (e.persisted && cfg) startMonitor();
 });

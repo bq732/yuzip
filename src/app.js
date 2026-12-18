@@ -1,7 +1,7 @@
 // —— 职责：全局状态、会话密码、BASE 与 api() 请求封装 ——
 import { TrimApp } from './vendor/trimjs.js';
 
-const app = new TrimApp();
+const app = window.mobileStartup?.app || new TrimApp();
 const $ = (id) => document.getElementById(id);
 
 // —— 通用小工具：路径输入解析/合并、乱序回包守卫 ——
@@ -97,9 +97,15 @@ async function api(path, method = 'GET', payload = null, timeoutMs = 30000) {
 
 // —— 职责：标签页切换与服务状态轮询 ——
 let activeTab = 'extract';
+let startupPath = new URLSearchParams(location.search).get('path');
 const allTabs = () => [...document.querySelectorAll('.tab')];
 function showTab(name) {
   const changed = activeTab !== name;
+  if (changed && !cfg) document.documentElement.dataset.startupTab = name;
+  if (changed && activeTab === 'extract') {
+    startupPath = null;
+    clearAutoStartPending();
+  }
   activeTab = name;
   const tabs = allTabs();
   for (const t of tabs) {
@@ -115,10 +121,12 @@ function showTab(name) {
   }
   const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   if (changed) document.body.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
+  if (!cfg) return;
   if (name === 'settings') { loadVault(); loadAuthorizations(); }
   else if (changed) maskVaultPasswords();
   if (name === 'tasks') { startMonitor(); loadRecoveries(); }
-  else if (!monitorRunning) stopMonitor();
+  // 离开 tasks 不主动停轮询：monitorTick 在空闲且不在 tasks 页时自停（10-tasks.js）。
+  // 原 `else if (!monitorRunning) stopMonitor()` 恒不成立（进 tasks 已置 monitorRunning=true），是死代码。
 }
 for (const t of document.querySelectorAll('.tab')) {
   t.onclick = () => showTab(t.dataset.tab);
@@ -157,48 +165,86 @@ window.addEventListener('pagehide', () => {
   if (!document.persisted) stopMonitor();
 });
 window.addEventListener('pageshow', (e) => {
-  if (e.persisted) startMonitor();
+  if (e.persisted && cfg) startMonitor();
 });
 
 // —— 职责：飞牛主题同步与固定偏好 ——
-// 初始值与事件均来自飞牛。独立打开或桥接不可用时使用浅色。
+// 跟随模式先读取当前飞牛窗口，SDK 返回的主题始终优先。
 const themeChoices = {
   auto: ['跟随系统', 'M17.45 12a5.45 5.45 0 1 1-10.9 0 5.45 5.45 0 1 1 10.9 0ZM3 9A9.5 9.5 0 0 1 19 5.6M19 2.3v3.6h-3.6M21 15a9.5 9.5 0 0 1-16 3.4M5 21.7v-3.6h3.6'],
   dark: ['固定深色', 'M20 15A9 9 0 0 1 9 3a9 9 0 1 0 11 12Z'],
   light: ['固定浅色', 'M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1'],
 };
 const themeKey = 'com.yu.yuzip.theme';
+const hostThemeKey = 'com.yu.yuzip.hostTheme';
+const hostFrame = window.startupFrame;
+delete window.startupFrame;
+let startupTheme = window.mobileStartup?.theme;
+delete window.mobileStartup;
 let themeMode = 'auto', hostTheme = null, themeSeq = 0;
 try {
   const saved = localStorage.getItem(themeKey);
   if (Object.hasOwn(themeChoices, saved)) themeMode = saved;
 } catch {}
-// 首次读取可能被 pageshow、前后台切换或主题事件替代，只接受最新结果。
-let finishFirstTheme;
-const firstTheme = new Promise(resolve => { finishFirstTheme = resolve; });
-if (themeMode !== 'auto') finishFirstTheme();
-async function waitForFirstTheme() {
-  // 桥接无响应时沿用本次窗口上一次有效底色，保留对晚到结果的监听。
-  const {themeScope, theme} = document.documentElement.dataset;
-  const warm = themeScope && (theme === 'dark' || theme === 'light');
-  const timer = setTimeout(() => finishFirstTheme('timeout'), warm ? 150 : 2000);
-  const result = await firstTheme;
-  clearTimeout(timer);
-  if ((result === 'timeout' || warm) && !hostTheme && document.documentElement.dataset.theme === 'dark') {
-    hostTheme = 'dark';
+function backgroundRGBA(color) {
+  if (/^rgba?\(/.test(color)) return color.match(/[\d.]+/g).map(Number);
+  // 浏览器可能保留 color(srgb …)、oklch(…) 等写法。只转换 CSS 色值，不读取页面像素。
+  if (!color || !CSS.supports('color', color)) return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 1;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.fillStyle = color;
+  ctx.fillRect(0, 0, 1, 1);
+  const [r,g,b,a] = ctx.getImageData(0, 0, 1, 1).data;
+  return [r,g,b,a / 255];
+}
+function frameTheme(frame) {
+  // 飞牛桌面的 html.class 与当前主题可能不同。以下 DOM 仅用于首屏，移动端可能没有这些节点。
+  const mode = frame.ownerDocument.body?.getAttribute('theme-mode');
+  if (mode === 'dark' || mode === 'light') return mode;
+
+  // 底板和内容区是兄弟节点。限定到当前窗口，避免读到其他应用或桌面背景。
+  const shell = frame.closest('.trim-ui__app-layout--window');
+  const backdrop = shell?.querySelector(':scope > .trim-ui__app-layout--background');
+  let remaining = 1, brightness = 0, scheme;
+  for (let el = backdrop || frame; el; el = el.parentElement || el.getRootNode().host) {
+    const style = getComputedStyle(el);
+    const declared = style.colorScheme?.replace(/\bonly\b/g, '').trim();
+    if (!scheme && (declared === 'dark' || declared === 'light')) scheme = declared;
+    const rgba = backgroundRGBA(style.backgroundColor);
+    if (!rgba) break;
+    const [r,g,b,a = 1] = rgba;
+    brightness += remaining * a * (0.299*r + 0.587*g + 0.114*b);
+    remaining *= 1 - a;
+    // 即使后面一层全黑或全白也不改变判断时，不必继续查找。
+    if (brightness >= 128) return 'light';
+    if (brightness + 255 * remaining < 128) return 'dark';
+    if (el === shell || style.backgroundImage !== 'none') break;
   }
-  drawTheme();
+  // 飞牛浅色桌面会移除 theme-mode。只有当前桌面窗口的底色无法判定时才用这个信号。
+  if (shell && mode === null) return 'light';
+  return scheme;
+}
+function initialTheme() {
+  try {
+    const mode = hostFrame && frameTheme(hostFrame);
+    if (mode) return mode;
+  } catch { /* 宿主不可访问时仍可直接启动。 */ }
+  try { if (localStorage.getItem(hostThemeKey) === 'dark') return 'dark'; } catch {}
+  return 'light';
 }
 function drawTheme() {
   const [label, icon] = themeChoices[themeMode];
-  const effective = themeMode === 'auto' ? (hostTheme || 'light') : themeMode;
+  const effective = themeMode === 'auto' ? (hostTheme || initialTheme()) : themeMode;
   document.documentElement.dataset.theme = effective;
   document.documentElement.dataset.themeMode = themeMode;
   $('theme-icon').setAttribute('d', icon);
   $('theme-label').textContent = label;
   const btn = $('theme-toggle');
-  btn.title = label + (themeMode === 'auto' ? '（飞牛' + (effective === 'dark' ? '深色' : '浅色') + '）' : '') + '，点击切换到' + themeChoices[nextTheme()][0];
+  btn.title = label + (themeMode === 'auto' && hostTheme ? '（飞牛' + (effective === 'dark' ? '深色' : '浅色') + '）' : '') + '，点击切换到' + themeChoices[nextTheme()][0];
   btn.setAttribute('aria-label', btn.title);
+  btn.title += '。仅保存在当前浏览器，不跨设备同步';
 }
 function nextTheme() {
   return { auto: 'dark', dark: 'light', light: 'auto' }[themeMode];
@@ -211,44 +257,54 @@ function acceptHostTheme(value) {
     ? (deviceScheme.matches ? 'dark' : 'light') : setting;
   if (mode !== 'dark' && mode !== 'light') return;
   ++themeSeq;
-  finishFirstTheme();
   if (hostTheme !== mode) {
-    try {
-      const scope = document.documentElement.dataset.themeScope;
-      sessionStorage.setItem('com.yu.yuzip.hostTheme' + (scope ? '.' + scope : ''), mode);
-    } catch {}
+    // 外层底色只决定本次首帧，缓存只记飞牛实际确认的值。
+    try { localStorage.setItem(hostThemeKey, mode); } catch {}
     hostTheme = mode;
     drawTheme();
   }
 }
 async function refreshHostTheme() {
   const seq = ++themeSeq;
+  const pending = startupTheme;
+  startupTheme = null;
   if (themeMode !== 'auto' || document.hidden) return;
   try {
-    const config = await app.getPlatformConfig();
+    const config = await (pending || app.getPlatformConfig());
     if (seq === themeSeq && !document.hidden) acceptHostTheme(config);
-  } catch { /* 旧版宿主没有配置接口，保留最近一次有效主题。 */ }
-  finally {
-    if (seq === themeSeq && !document.hidden) finishFirstTheme();
-  }
+  } catch { /* 桥接不可用时保留当前显示的主题。 */ }
 }
 $('theme-toggle').onclick = () => {
   themeMode = nextTheme();
-  try { localStorage.setItem(themeKey, themeMode); } catch {}
+  try { localStorage.setItem(themeKey, themeMode); }
+  catch { toast('浏览器无法保存主题，本次窗口仍生效'); }
   drawTheme();
   refreshHostTheme();
 };
-if (themeMode !== 'auto') drawTheme();
+window.addEventListener('storage', event => {
+  if (event.key !== themeKey && event.key !== null) return;
+  themeMode = Object.hasOwn(themeChoices, event.newValue) ? event.newValue : 'auto';
+  drawTheme();
+  refreshHostTheme();
+});
+drawTheme();
 refreshHostTheme();
 (async () => {
   try {
+    await app.ready();
+    if (app.isWeb !== true || app.isStandaloneWeb !== false) return;
     await app.$on('os/theme', acceptHostTheme);
-  } catch { /* 移动端没有事件总线，通过外观变化与页面生命周期事件同步。 */ }
+  } catch { /* 宿主初始化失败时仍可通过页面生命周期事件重试读取。 */ }
 })();
 if (deviceScheme?.addEventListener) deviceScheme.addEventListener('change', refreshHostTheme);
 else deviceScheme?.addListener?.(refreshHostTheme);
 window.addEventListener('focus', refreshHostTheme);
-window.addEventListener('pageshow', refreshHostTheme);
+// 仅跳过首次加载自带的 pageshow，避免作废首个回复。移动端恢复时未必带 persisted 标志。
+let firstPageShow = true;
+window.addEventListener('pageshow', event => {
+  if (!firstPageShow || event.persisted) refreshHostTheme();
+  firstPageShow = false;
+});
 window.addEventListener('pagehide', () => { ++themeSeq; });
 document.addEventListener('resume', refreshHostTheme);
 document.addEventListener('visibilitychange', refreshHostTheme);
@@ -720,7 +776,7 @@ function setMuted(control, disabled, title) {
 }
 
 
-// 兜底能力表只在 /api/config 拉取失败时使用，字段与后端 archive_format_capabilities 同构；
+// 格式控件初始化期间和旧后端缺少能力字段时使用，与 archive_format_capabilities 同构。
 // 正常路径由后端单点下发 archiveCapabilities（与 do_archive 实际分支保持一致）。
 const FALLBACK_FORMATS = ['7z', 'zip', 'tar', 'tar.gz', 'tar.bz2', 'tar.xz', 'tar.zst', 'gz', 'bz2', 'xz'];
 const FALLBACK_ZIP_LIKE = ['zip', 'jar', 'whl', 'apk', 'epub', 'docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp'];
@@ -738,34 +794,14 @@ function fallbackArchiveCapabilities() {
   }
   return caps;
 }
-const FALLBACK_CONFIG = {
-  codepages: [
-    { value: '', label: '自动 / UTF-8（默认）' }, { value: 'gbk', label: 'GBK / CP936（简体中文）' },
-    { value: 'gb18030', label: 'GB18030（简体中文扩展）' }, { value: 'big5', label: 'Big5 / CP950（繁体中文）' },
-    { value: 'cp932', label: 'Shift-JIS / CP932（日文）' }, { value: 'cp949', label: 'EUC-KR / CP949（韩文）' },
-    { value: 'cp437', label: 'CP437（DOS 西欧）' }, { value: 'cp850', label: 'CP850（DOS 拉丁）' }
-  ],
-  formats: FALLBACK_FORMATS,
-  archiveCapabilities: fallbackArchiveCapabilities(),
-  extractOnly: ['rar', 'rar5', 'arj', 'lzh', 'iso', 'cab', 'wim'],
-  home: '', browseRoots: []
-};
-async function loadConfig() {
-  try {
-    // 旧版入口或静态开发页未内嵌配置时，保留原有接口。
-    const raw = $('startup-config')?.textContent;
-    if (raw) {
-      try { cfg = JSON.parse(raw); } catch { /* 回退到接口 */ }
-    }
-    if (!cfg?.ok) cfg = await api('/api/config');
-    setStatus(true);
-  } catch (e) {
-    // 拉取失败给降级默认值，避免下拉永久空白
-    cfg = Object.assign({}, FALLBACK_CONFIG);
-    // 任务页可能未渲染，用 toast 保证提示可见
-    setStatus(false, '配置加载失败，已使用默认值: ' + e.message);
-    toast('配置加载失败，已使用默认值: ' + e.message);
+const fallbackCapabilities = fallbackArchiveCapabilities();
+
+function applyConfig(config) {
+  if (!config?.settings || typeof config.settings !== 'object' ||
+      !config.codepages?.length || !config.formats?.length || !Array.isArray(config.extractOnly)) {
+    throw Error('当前账号配置不完整');
   }
+  cfg = config;
   // 保留已推断代码页，避免重建下拉时冲掉
   const guessed = $('codepage') ? $('codepage').value : '';
   const buildCodepages = (sel) => {
@@ -790,12 +826,12 @@ async function loadConfig() {
 }
 
 async function initFromUrl() {
-  const p = new URLSearchParams(location.search).get('path');
-  if (!p) return;
+  const p = startupPath;
+  if (!p || extractSelection().length || activeTab !== 'extract') return;
   // 先申请再读取文件统计。等待时若用户改选，不启动来源于旧链接的任务。
   if (cfg?.canRequestAccess) {
     const seq = listGuard.next();
-    if (!await ensureAccess({files:[p]}) || !listGuard.isCurrent(seq) ||
+    if (!await ensureAccess({files:[p]}) || !listGuard.isCurrent(seq) || startupPath !== p ||
         extractSelection().length || $('panel-extract').hidden) return;
   }
   // 只进 chip，输入框留空，避免把长路径摊在界面上
@@ -804,7 +840,7 @@ async function initFromUrl() {
   invalidateListing();   // 同步已选文件 chip 与入口按钮
   $('path-hint').dataset.source = 'file-manager';  // 文件管理器来源标记（invalidate 之后）
   syncExtractMode();
-  if (cfg && cfg.settings && cfg.settings.autoStartFromOpen) setAutoStartPending(p);
+  if (cfg.settings.autoStartFromOpen === true) setAutoStartPending(p);
   doList();
 }
 
@@ -1061,7 +1097,7 @@ async function resumeBackgroundJobs() {
     if (!active.length) return;
     startMonitor(true);
     const openedPath = currentExtractPath();
-    if (!openedPath) showTab('tasks');
+    if (!startupPath && !openedPath && activeTab === 'extract') showTab('tasks');
     toast('已连接后台任务：' + active.length + ' 个运行中');
   } catch (e) { /* 连接不上时由任务页现有提示处理 */ }
 }
@@ -1330,6 +1366,7 @@ async function ensureExtractAccess(paths, dest, remove) {
 // —— 职责：列目录与日志/大小格式化 ——
 function invalidateListing() {
   // 手动改路径视为脱离文件管理器来源，清掉来源标记让提示回到通用文案
+  listGuard.invalidate();
   clearAutoStartPending();
   const hint = $('path-hint');
   if (hint && hint.dataset.source) delete hint.dataset.source;
@@ -2819,8 +2856,8 @@ async function startExtractNow(automatic = false) {
       if (probe && probe.notice) toast(probe.notice);
       // 探测期间换包或改为多选，不能再按原路径提交全量解压。
       if (extractSelection().length !== 1 || path !== currentExtractPath() || listing !== originalListing) return;
-      if (automatic && (probe.fromSuffix || listing?.path !== path
-          || listing.fromSuffix || !cfg?.settings?.autoStartFromOpen)) return;
+      if (automatic && (probe.fromSuffix || listing?.path !== path || $('panel-extract').hidden
+          || listing.fromSuffix || cfg?.settings?.autoStartFromOpen !== true)) return;
     } catch (e) {
       showAlert('无法解压', e.message + '。已中止操作。');
       return;
@@ -3130,7 +3167,7 @@ const SINGLE_STREAM_FORMATS = ['xz', 'bz2', 'gz'];
 // 格式基础能力：优先取后端 /api/config 下发的 archiveCapabilities（唯一口径），
 // 仅在配置未加载/缺项时回退到 06a-config.js 的同构兜底表。
 function formatCapabilities(fmt) {
-  const table = (cfg && cfg.archiveCapabilities) || FALLBACK_CONFIG.archiveCapabilities;
+  const table = (cfg && cfg.archiveCapabilities) || fallbackCapabilities;
   return table[fmt] || { volume: false, archiveCodepage: false, password: false, passwordEncoding: false };
 }
 
@@ -3262,55 +3299,57 @@ $('btn-archive-pwd').onclick = () => {
   }, 'archive');
 };
 $('btn-archive').onclick = async () => {
-  // 慢网双击会起两个任务写同一输出文件，故防重
+  // 慢网双击会起两个任务写同一输出文件，故防重。
+  // 必须同步置位：校验阶段有多个 await，晚置位会让这些窗口内可并发进入。
   if (archiving) return;
-  const out = $('archive-out').value.trim();
-  const typed = normalizePathList($('src-path').value);
-  const allSources = mergePaths(sources, typed);
-  if (!allSources.length) { toast('请先添加要压缩的文件或文件夹'); return; }
-  if (cfg?.canRequestAccess) {
-    const first = allSources[0];
-    const destination = out || parentPath(first) + '/';
-    const ok = await ensureAccess({sources:allSources, output:destination});
-    if (!ok || archiving) return;
-    if (out !== $('archive-out').value.trim() ||
-        JSON.stringify(allSources) !== JSON.stringify(mergePaths(sources,normalizePathList($('src-path').value)))) {
-      toast('压缩路径已变化，请重新提交'); return;
-    }
-  }
-  // xz/bz2/gz 遇目录/多源会报退出码2，提前拦截并给建议
-  
-  const curFmt = $('archive-fmt').value;
-  if (SINGLE_STREAM_FORMATS.includes(curFmt)) {
-    // 手输路径可能还没统计过：先补齐大小/类型，再判断目录与多源
-    const unknown = allSources.filter(s => !sourceStats[s]);
-    if (unknown.length) {
-      try {
-        const items = await statPaths(unknown);
-        items.forEach((it, i) => {
-          sourceStats[unknown[i]] = it;
-          if (it.path) sourceStats[it.path] = it;
-        });
-      } catch (e) {  }
-    }
-    const anyDir = allSources.some(s => sourceStats[s] && sourceStats[s].dir);
-    if (allSources.length > 1 || anyDir) {
-      toast(curFmt + ' 只能压缩单个文件，目录或多个文件请改用 tar.' + curFmt);
-      return;
-    }
-  }
-  // 置灰项不再提交，避免后端按无效组合报错
-  const caps = capabilities();
-  const volume = caps.volume ? selectedVolumeValue() : '';
-  
-  const volRaw = ($('volume').value === 'custom') ? ($('volume-size').value || '').trim() : '';
-  if (caps.volume && $('volume').value === 'custom' && !/^[1-9]\d*$/.test(volRaw)) {
-    toast('请填写有效的分卷大小（正整数，单位 KB/MB/GB）'); return;
-  }
-  // 校验通过才清空并入来源，失败保留输入避免重填
-  sources = allSources; $('src-path').value = ''; refreshSources();
-  archiving = true; $('btn-archive').disabled = true;
+  archiving = true;
+  $('btn-archive').disabled = true;
   try {
+    const out = $('archive-out').value.trim();
+    const typed = normalizePathList($('src-path').value);
+    const allSources = mergePaths(sources, typed);
+    if (!allSources.length) { toast('请先添加要压缩的文件或文件夹'); return; }
+    if (cfg?.canRequestAccess) {
+      const first = allSources[0];
+      const destination = out || parentPath(first) + '/';
+      const ok = await ensureAccess({sources:allSources, output:destination});
+      if (!ok) return;
+      if (out !== $('archive-out').value.trim() ||
+          JSON.stringify(allSources) !== JSON.stringify(mergePaths(sources,normalizePathList($('src-path').value)))) {
+        toast('压缩路径已变化，请重新提交'); return;
+      }
+    }
+    // xz/bz2/gz 遇目录/多源会报退出码2，提前拦截并给建议
+  
+    const curFmt = $('archive-fmt').value;
+    if (SINGLE_STREAM_FORMATS.includes(curFmt)) {
+      // 手输路径可能还没统计过：先补齐大小/类型，再判断目录与多源
+      const unknown = allSources.filter(s => !sourceStats[s]);
+      if (unknown.length) {
+        try {
+          const items = await statPaths(unknown);
+          items.forEach((it, i) => {
+            sourceStats[unknown[i]] = it;
+            if (it.path) sourceStats[it.path] = it;
+          });
+        } catch (e) {  }
+      }
+      const anyDir = allSources.some(s => sourceStats[s] && sourceStats[s].dir);
+      if (allSources.length > 1 || anyDir) {
+        toast(curFmt + ' 只能压缩单个文件，目录或多个文件请改用 tar.' + curFmt);
+        return;
+      }
+    }
+    // 置灰项不再提交，避免后端按无效组合报错
+    const caps = capabilities();
+    const volume = caps.volume ? selectedVolumeValue() : '';
+  
+    const volRaw = ($('volume').value === 'custom') ? ($('volume-size').value || '').trim() : '';
+    if (caps.volume && $('volume').value === 'custom' && !/^[1-9]\d*$/.test(volRaw)) {
+      toast('请填写有效的分卷大小（正整数，单位 KB/MB/GB）'); return;
+    }
+    // 校验通过才清空并入来源，失败保留输入避免重填
+    sources = allSources; $('src-path').value = ''; refreshSources();
     const output = out || defaultOut();
     await startJob('/api/archive', {
       sources: allSources, output, fmt: $('archive-fmt').value,
@@ -3797,51 +3836,60 @@ function syncThemeButtonStyle() {
 if (mobileNavigation?.addEventListener) mobileNavigation.addEventListener('change', syncThemeButtonStyle);
 else mobileNavigation?.addListener?.(syncThemeButtonStyle);
 
-// 两项风格独立保存。连选时立即预览，过期的响应不能回滚后一次选择。
+// 只迁移从未设置过的风格。慢响应不能覆盖用户在等待期间的选择。
+const appearanceKeys = ['navStyle', 'uiStyle'];
+const missingStyles = new Set();
+function applyStyle(key, value) {
+  const control = $('pref-' + key);
+  control.value = value === 'glass' ? 'glass' : 'flat';
+  document.documentElement.dataset[key] = control.value;
+  syncThemeButtonStyle();
+  updateFoldSummaries();
+}
 function loadAppearance() {
   const state = $('appearance-state');
-  let pending = 0;
-  const failed = new Set();
-  for (const key of ['navStyle', 'uiStyle']) {
+  for (const key of appearanceKeys) {
     const control = $('pref-' + key);
-    const apply = value => {
-      control.value = value === 'glass' ? 'glass' : 'flat';
-      document.documentElement.dataset[key] = control.value;
-      syncThemeButtonStyle();
-    };
-    apply(currentSettings()[key]);
+    const value = document.documentElement.dataset[key];
+    if (!value) missingStyles.add(key);
+    applyStyle(key, value);
     control.disabled = false;
-    let version = 0;
     control.onchange = () => {
-      const change = ++version;
-      const value = control.value;
-      apply(value);
-      pending++;
-      state.textContent = '正在保存…';
-      settingsSaveChain = settingsSaveChain.then(async () => {
-        try {
-          const result = await api('/api/settings', 'POST', {[key]: value});
-          if (result.settings?.[key] !== value) throw new Error('服务器未保存外观设置');
-          cfg.settings = result.settings;
-          failed.delete(key);
-          saveRetry(key);
-        } catch (e) {
-          if (change === version) {
-            failed.add(key);
-            retryPreference(key,control,value);
-            apply(currentSettings()[key]);
-            toast('外观保存失败，已恢复原设置。' + e.message);
-          }
-        } finally {
-          if (!--pending) state.textContent = failed.size ? '保存失败，请重新选择' : '已保存';
-          updateFoldSummaries();
-        }
-      });
+      missingStyles.delete(key);
+      applyStyle(key, control.value);
+      try {
+        localStorage.setItem('com.yu.yuzip.' + key, control.value);
+        saveRetry(key);
+        state.textContent = '已保存在此浏览器';
+      } catch {
+        state.textContent = '保存失败，仅本次窗口生效';
+        retryPreference(key, control, control.value);
+      }
     };
   }
+  window.addEventListener('storage', event => {
+    for (const key of appearanceKeys) {
+      if (event.key !== null && event.key !== 'com.yu.yuzip.' + key) continue;
+      missingStyles.delete(key);
+      saveRetry(key);
+      applyStyle(key, event.newValue);
+    }
+  });
+}
+function migrateAppearance(settings) {
+  for (const key of missingStyles) {
+    const storageKey = 'com.yu.yuzip.' + key;
+    let value = settings[key] === 'glass' ? 'glass' : 'flat';
+    try {
+      const saved = localStorage.getItem(storageKey);
+      if (saved === 'flat' || saved === 'glass') value = saved;
+      else localStorage.setItem(storageKey, value);
+    } catch { /* 禁用本地存储时继续使用本次窗口的外观。 */ }
+    applyStyle(key, value);
+  }
+  missingStyles.clear();
 }
 function loadDefaults() {
-  loadAppearance();
   const s = currentSettings();
   for (const [key, field] of [['defaultFormat','archive-fmt'],['defaultLevel','level'],['defaultPolicy','policy'],['defaultThreads','ex-threads']]) {
     const original = $(field);
@@ -3876,6 +3924,7 @@ function loadDefaults() {
 }
 // 折叠摘要与保存状态分开，避免后台返回时覆盖摘要或展开后恢复旧状态。
 const foldControls = [];
+let appearanceToggled = false;
 // 现有五栏的折叠位已持久化，新增栏使用第 6 位，不随显示顺序变化。
 const settingCards = [...document.querySelectorAll('#panel-settings .card:not(.authorizations)'),
   document.querySelector('#panel-settings .authorizations')];
@@ -3923,7 +3972,8 @@ for (const card of settingCards) {
   };
   toggle.onclick = () => {
     setExpanded(card.classList.contains('folded'));
-    persistFolds();
+    if (cfg) persistFolds();
+    else if (card.classList.contains('appearance')) appearanceToggled = true;
     if (card.classList.contains('folded')) {
       if (card.querySelector('#vault-list')) maskVaultPasswords();
       updateFoldSummaries();
@@ -3975,7 +4025,10 @@ function retryPreference(key,control,value) {
 }
 function restoreFolds() {
   const mask = cfg?.settings?.foldedSettings ?? 24;
-  foldControls.forEach((apply,i) => apply(!(mask & (1 << i))));
+  foldControls.forEach((apply,i) => {
+    if (!appearanceToggled || !settingCards[i].classList.contains('appearance')) apply(!(mask & (1 << i)));
+  });
+  if (cfg && appearanceToggled) persistFolds();
   updateFoldSummaries();
 }
 let foldVersion = 0;
@@ -4018,23 +4071,71 @@ try {
   if (!lang.startsWith('zh')) document.title = 'YuZip';
 } catch (e) {  }
 
-// 初始化须串行：先建下拉，否则 doList 设的代码页被冲掉
-async function initializePage() {
-  const themeReady = waitForFirstTheme();
+// 外观可独立使用。业务控件只在本次网关配置通过校验、下拉和一次性选项就绪后解锁。
+const accountSections = document.querySelectorAll(
+  '#panel-extract, #panel-create, #panel-tasks, #panel-settings .card:not(.appearance)');
+function lockAccountSections(locked) {
+  for (const section of accountSections) {
+    section.toggleAttribute('inert', locked);
+    section.setAttribute('aria-busy', String(locked));
+  }
+}
+// 兼容尚不支持 inert 的旧版内嵌浏览器。
+if (!('inert' in HTMLElement.prototype)) {
+  for (const type of ['click', 'keydown', 'beforeinput', 'change', 'focusin']) {
+    document.addEventListener(type, event => {
+      if (!event.target.closest?.('[inert]')) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (type === 'focusin') event.target.blur();
+    }, true);
+  }
+}
+
+async function initializeAccount(request) {
+  const status = $('config-status');
+  const retry = $('config-retry');
+  retry.hidden = true;
+  status.classList.add('pending');
+  $('config-message').textContent = startupPath ? '正在读取设置，随后打开压缩包…' : '正在读取当前账号设置…';
   try {
-    await loadConfig();
+    const {config, error, redirecting} = await request;
+    if (redirecting) return;
+    if (error) throw Error(error);
+    applyConfig(config);
+    migrateAppearance(cfg.settings);
     renderSettingsForm();
     resetOnceOptions();
     loadDefaults();
     restoreFolds();
-    await themeReady;
-  } finally {
-    delete document.documentElement.dataset.starting;
+  } catch (error) {
+    cfg = null;
+    $('config-message').textContent = '加载设置失败，文件操作已暂停。' + error.message;
+    status.classList.remove('pending');
+    retry.hidden = false;
+    return;
   }
+  status.hidden = true;
+  lockAccountSections(false);
   loadRecoveries(true);
+  if (activeTab === 'settings') { loadVault(); loadAuthorizations(); }
+  // 文件关联优先，避免恢复后台任务抢走焦点、打断仍在等待授权的打开操作。
   initFromUrl();
-  resumeBackgroundJobs();
+  if (activeTab === 'tasks') startMonitor();
+  else resumeBackgroundJobs();
 }
-initializePage();
+
+lockAccountSections(true);
+const restoredTab = document.documentElement.dataset.startupTab;
+if (restoredTab) {
+  startupPath = null;
+  showTab(restoredTab);
+}
+loadAppearance();
+restoreFolds();
 renderSources();
 renderExtractChips();
+$('config-retry').onclick = () => initializeAccount(window.loadStartupConfig());
+initializeAccount(window.startupConfig);
+delete window.startupConfig;
+delete document.documentElement.dataset.starting;

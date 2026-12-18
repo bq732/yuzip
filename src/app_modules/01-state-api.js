@@ -1,7 +1,7 @@
 // —— 职责：全局状态、会话密码、BASE 与 api() 请求封装 ——
 import { TrimApp } from './vendor/trimjs.js';
 
-const app = new TrimApp();
+const app = window.mobileStartup?.app || new TrimApp();
 const $ = (id) => document.getElementById(id);
 
 // —— 通用小工具：路径输入解析/合并、乱序回包守卫 ——
