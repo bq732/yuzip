@@ -320,7 +320,9 @@ label.inline-field select{min-width:88px}
 .pwd-show.active{color:var(--accent);background:var(--accent-weak)}
 .pwd-show.active .eye-on{display:none}
 .pwd-show.active .eye-off{display:inline}
-.pwd-field.has-two-actions .pwd-show{right:34px}
+/* 明文切换按钮始终存在放最右；清除 X 仅在可清除/有内容时出现，放在其左侧。 */
+.pwd-field.has-two-actions .pwd-show{right:6px}
+.pwd-field.has-two-actions .pwd-clear:not(.pwd-show){right:34px}
 .pwd-clear:hover{background:var(--line);color:var(--ink)}
 .pwd-show.active:hover{background:color-mix(in srgb,var(--accent) 18%,transparent);color:var(--accent)}
 .pwd-clear:focus-visible,.pwd-show:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
