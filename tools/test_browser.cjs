@@ -219,6 +219,9 @@ const path = require('node:path');
     releaseConfig();
     configGate = null;
     await page.waitForSelector('#config-status',{state:'hidden'});
+    // 打开前端即预热授权列表，首次进入设置页前按钮和计数已就绪。
+    await page.waitForSelector('#grant-add:enabled');
+    assert.equal(await page.textContent('#grant-count'),'1 个已授权目录');
     assert.equal(await page.getAttribute('html','data-nav-style'),'glass');
     assert.equal(await page.getAttribute('html','data-ui-style'),'glass');
     assert(await page.isVisible('#pref-uiStyle'));

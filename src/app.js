@@ -1172,15 +1172,20 @@ function fetchAuthorizations(revoke, shared = false) {
 }
 
 // 切页、刷新和内置浏览器可以共用一次只读查询。等待时保留本页已确认的权限和输入焦点。
-function loadAuthorizations() {
-  if (grantBusy || grantRefresh) return grantRefresh;
+function loadAuthorizations(quiet = false) {
+  if (grantBusy) return grantRefresh;
+  if (grantRefresh) {
+    if (!quiet) grantRefresh.reportError = true;
+    return grantRefresh;
+  }
   const refresh = fetchAuthorizations().then(result => {
     if (grantRefresh === refresh) renderAuthorizations(result);
   }).catch(e => {
-    if (grantRefresh === refresh) showGrantError(e);
+    if (grantRefresh === refresh && (refresh.reportError || !quiet)) showGrantError(e);
   }).finally(() => {
     if (grantRefresh === refresh) grantRefresh = null;
   });
+  refresh.reportError = !quiet;
   grantRefresh = refresh;
   return refresh;
 }
@@ -4144,6 +4149,10 @@ async function initializeAccount(request) {
   lockAccountSections(false);
   loadRecoveries(true);
   if (activeTab === 'settings') { loadVault(); loadAuthorizations(); }
+  else if (!startupPath) {
+    // 打开前端即预热设置页的授权状态，首次进入设置页不再出现按钮禁用、共享按钮晚到。失败静默，进设置页时再提示。
+    loadAuthorizations(true);
+  }
   // 文件关联优先，避免恢复后台任务抢走焦点、打断仍在等待授权的打开操作。
   initFromUrl();
   if (activeTab === 'tasks') startMonitor();

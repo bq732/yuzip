@@ -68,6 +68,10 @@ async function initializeAccount(request) {
   lockAccountSections(false);
   loadRecoveries(true);
   if (activeTab === 'settings') { loadVault(); loadAuthorizations(); }
+  else if (!startupPath) {
+    // 打开前端即预热设置页的授权状态，首次进入设置页不再出现按钮禁用、共享按钮晚到。失败静默，进设置页时再提示。
+    loadAuthorizations(true);
+  }
   // 文件关联优先，避免恢复后台任务抢走焦点、打断仍在等待授权的打开操作。
   initFromUrl();
   if (activeTab === 'tasks') startMonitor();
