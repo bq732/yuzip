@@ -2240,6 +2240,33 @@ function makeTaskAction(kind, j) {
   return btn;
 }
 
+function taskFolder(j) {
+  // 解压返回实际落盘目录，压缩返回成品文件名。其他任务的 output 可能是命令日志。
+  const {dest, output} = j.result || {};
+  if (j.kind === 'extract' && dest?.startsWith('/')) return dest;
+  if (j.kind === 'archive' && output?.startsWith('/')) return parentPath(output) || '/';
+  return '';
+}
+
+async function openTaskFolder(button, folder) {
+  if (button.disabled) return;
+  if (app.isStandaloneWeb || typeof app.openFileManager !== 'function') {
+    toast('请在飞牛中打开文件管理器，目录为 ' + folder);
+    return;
+  }
+  button.disabled = true;
+  try {
+    const res = await app.openFileManager(folder);
+    if (res === false || res?.code != null && res.code !== 0 || res?.success === false)
+      throw Error(res?.msg || res?.message || '飞牛未能打开该目录');
+  } catch (e) {
+    toast(grantUnavailable(e) ? '当前飞牛版本不支持打开文件管理器' :
+      '无法打开文件夹，' + (e?.msg || e?.message || '请检查目录和访问权限'));
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function taskRow(j, expanded) {
   const st = jobStatus(j);
   const row = document.createElement('div');
@@ -2283,11 +2310,13 @@ function taskRow(j, expanded) {
     if (expanded) { const pre = row.querySelector('.task-console'); if (pre) pre.scrollTop = pre.scrollHeight; }
   };
   actions.appendChild(logToggle);
-  if (j.result?.dest || j.result?.output && j.kind === 'archive') {
-    const path = document.createElement('button');
-    path.className = 'ghost'; path.textContent = '复制路径';
-    path.onclick = () => copyText(j.result.dest || j.result.output).then(() => toast('已复制输出路径'), () => toast('复制失败'));
-    actions.appendChild(path);
+  const folder = taskFolder(j);
+  if (folder) {
+    const open = document.createElement('button');
+    open.type = 'button'; open.className = 'ghost open-folder';
+    open.textContent = '打开文件夹'; open.title = folder;
+    open.onclick = () => openTaskFolder(open, folder);
+    actions.appendChild(open);
   }
   // 轮询只回末尾日志，复制时才取完整
   const copy = document.createElement('button');
@@ -3724,6 +3753,15 @@ function packSummary() {
 }
 $('panel-create').addEventListener('input',packSummary);
 $('panel-create').addEventListener('change',packSummary);
+// 桌面按钮在顶栏内，手机导航移到底部后，按钮留在内容区。
+const mobileNavigation = window.matchMedia?.('(max-width:640px)');
+function syncThemeButtonStyle() {
+  const styles = document.documentElement.dataset;
+  $('theme-toggle').dataset.style = (mobileNavigation?.matches ? styles.uiStyle : styles.navStyle) || 'flat';
+}
+if (mobileNavigation?.addEventListener) mobileNavigation.addEventListener('change', syncThemeButtonStyle);
+else mobileNavigation?.addListener?.(syncThemeButtonStyle);
+
 // 两项风格独立保存。连选时立即预览，过期的响应不能回滚后一次选择。
 function loadAppearance() {
   const state = $('appearance-state');
@@ -3734,6 +3772,7 @@ function loadAppearance() {
     const apply = value => {
       control.value = value === 'glass' ? 'glass' : 'flat';
       document.documentElement.dataset[key] = control.value;
+      syncThemeButtonStyle();
     };
     apply(currentSettings()[key]);
     control.disabled = false;

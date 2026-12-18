@@ -9,7 +9,7 @@ const path = require('node:path');
     const page = await browser.newPage({viewport:{width:390,height:844},colorScheme:'light'});
     page.setDefaultTimeout(8000);
     const errors = [];
-    let paged = false, recovered = false;
+    let paged = false, recovered = false, taskRows = [];
     let submitted, browsed = 0, rejectStyle = false;
     const settings = {deleteOriginal:true,defaultFormat:'7z',protectResources:true,pairVolumes:true};
     const grants = new Set(), files = new Set(), shared = new Set(['/vol1/shared']), asked = [];
@@ -46,7 +46,7 @@ const path = require('node:path');
           Object.assign(obj,{available:true,admin,sharedAvailable:true,
             items:[...[...grants].map(path=>({path,personal:true})),...[...shared].map(path=>({path,personal:false}))]});
         }
-        if (name === 'api/jobs') obj.jobs = [];
+        if (name === 'api/jobs') obj.jobs = taskRows;
         if (name === 'api/browse') browsed++;
         if (name === 'api/vault') obj.items = [{id:'ref',label:'常用'}];
         if (name === 'api/settings') {
@@ -86,6 +86,11 @@ const path = require('node:path');
           isWeb = !location.search.includes('mobileHost');
           getPlatformConfig(){ window.themeReads = (window.themeReads || 0)+1; return {theme:window.mode||'dark'} }
           $on(e,f){ if(!this.isWeb) throw Error('mobile'); if(e==='os/theme') window.change=f }
+          async openFileManager(path){
+            (window.openedFolders ||= []).push(path);
+            if (window.refuseFolder) return {code:1,msg:'目录已移动'};
+            return {code:0};
+          }
           async pickFile(opts){
             if (!window.pick) throw {msg:'Cancelled'};
             window.options = opts;
@@ -171,11 +176,13 @@ const path = require('node:path');
             return [style.borderRadius,style.color,style.backgroundColor,style.backgroundImage,
               getComputedStyle(document.querySelector('#theme-toggle svg')).color];
           });
-          const key = ui + theme + width;
-          if (themeButton.has(key)) assert.deepEqual(button,themeButton.get(key),'导航风格不应改变主题按钮');
+          const buttonStyle = width <= 640 ? ui : nav;
+          const key = buttonStyle + theme + width;
+          if (themeButton.has(key)) assert.deepEqual(button,themeButton.get(key),'主题按钮不应混入另一项风格');
           themeButton.set(key,button);
-          assert.equal(button[0],ui === 'glass' ? '28px' : '8px');
-          if (theme === 'dark' && ui === 'glass') {
+          assert.equal(button[0],buttonStyle === 'glass' ? '28px' : '8px');
+          assert.equal(button[3] !== 'none',buttonStyle === 'glass');
+          if (theme === 'dark' && buttonStyle === 'glass') {
             assert.equal(button[1],'rgb(240, 246, 255)');
             assert.equal(button[4],'rgb(179, 215, 255)');
           }
@@ -433,6 +440,32 @@ const path = require('node:path');
     assert.equal(submitted.options.protectResources,false);
     assert.equal(submitted.options.pairVolumes,false);
     console.log('PASS direct file and folder grants, manual input, old host, shared administration, revoke, per-task options and delete preflight');
+    const complete = {done:true,ok:true,progress:100,state:'success',clearable:true};
+    const dest = '/vol1/解压 结果/资料.2026';
+    const archiveDir = '/vol2/归档 #1';
+    taskRows = [
+      {...complete,id:'unpack',kind:'extract',result:{dest,files:1}},
+      {...complete,id:'pack',kind:'archive',result:{output:archiveDir+'/test.7z.001',volumes:2}},
+      {...complete,id:'test',kind:'test',result:{output:'7z log'}},
+    ];
+    for (const mobile of [false,true]) {
+      await page.setViewportSize({width:mobile ? 390 : 1366,height:820});
+      await page.goto('http://yuzip.test/index.html' + (mobile ? '?mobileHost=1' : ''),{waitUntil:'networkidle'});
+      await page.click('#tab-tasks');
+      const unpack = page.locator('[data-id=unpack] .open-folder');
+      const pack = page.locator('[data-id=pack] .open-folder');
+      await unpack.waitFor({state:'visible'});
+      assert.equal(await page.getByRole('button',{name:'打开文件夹'}).count(),2);
+      assert.equal(await page.getByRole('button',{name:'复制路径'}).count(),0);
+      await unpack.click();
+      await pack.click();
+      assert.deepEqual(await page.evaluate(()=>window.openedFolders),[dest,archiveDir]);
+      await page.evaluate(()=>{window.refuseFolder=true});
+      await unpack.click();
+      await page.waitForFunction(()=>document.querySelector('#toast').textContent.includes('目录已移动'));
+      assert(await unpack.isEnabled());
+    }
+    console.log('PASS desktop and mobile file manager, extract folder, archive parent and host refusal');
     assert.deepEqual(errors,[]);
     console.log('PASS four appearance combinations, reload, failed save, fnOS theme, cancel, vault, settings, 9 widths, keep original, 30k tree, paged search, selection, overwrite preview, recovery and mobile theme without event bus');
   } finally {
