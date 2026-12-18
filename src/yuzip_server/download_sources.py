@@ -286,10 +286,8 @@ def _baidu_skip(uid, row):
         return "缺少状态" if row.get("status") is None else "非完成状态"
     if str(row.get("failCode") or 0) != "0":
         return "任务报告错误"
-    if not _baidu_folder(row) and row.get("currentSize") is not None:
-        current = _download_number(row["currentSize"])
-        if current < 0 or current != _download_number(row.get("size")):
-            return "进度与大小不符"
+    # completed 组中 status=5 才是完成状态。currentSize 是进度快照，完成后仍可能
+    # 为 0 或滞后。入队时必须另用 size 核对 NAS 实际文件，再校验归档内容。
     return ""
 
 
@@ -372,11 +370,35 @@ def completed_files(uid, provider, row):
         if _baidu_folder(row):
             tid = str(row["id"])
             if not tid.startswith("-") and len(tid) <= 128 and tid.isprintable():
-                for child in _baidu_tasks(uid, tid):
-                    if not _baidu_folder(child) and not _baidu_skip(uid, child):
+                children = list(_baidu_tasks(uid, tid))
+                if not children:
+                    raise ValueError("百度网盘尚未返回目录内文件明细")
+                problem = ""
+                for child in children:
+                    if _baidu_folder(child) or _baidu_skip(uid, child):
+                        continue
+                    try:
                         yield from _baidu_file(child)
+                    except ValueError as exc:
+                        problem = str(exc)
+                if problem:
+                    raise ValueError(problem)
+            else:
+                raise ValueError("百度网盘目录任务 ID 无效")
             return
-        yield from _baidu_file(row)
+        try:
+            yield from _baidu_file(row)
+        except ValueError:
+            # 单文件列表可能缺少路径或大小，只用同一任务已完成的同名文件明细补齐。
+            tid = str(row["id"])
+            if len(tid) > 128:
+                raise
+            details = [item for item in _baidu_tasks(uid, tid)
+                       if item.get("name") == row.get("name") and not _baidu_folder(item)
+                       and not _baidu_skip(uid, item)]
+            if len(details) != 1:
+                raise
+            yield from _baidu_file(details[0])
         return
     yield from _fnos_files(uid, row)
 
@@ -386,8 +408,13 @@ def _baidu_file(row):
     if (not (isinstance(folder, str) and re.match(r"^/vol[0-9]+/", folder))
             and isinstance(row.get("targetPath"), str) and re.match(r"^/vol[0-9]+/", row["targetPath"])):
         folder = row["targetPath"]
-    if not isinstance(folder, str) or not isinstance(name, str) or "/" in name:
+    if not isinstance(name, str) or "/" in name:
         return
+    if nested._nested_extension(name) not in nested.NESTED_ARCHIVE_EXTS:
+        return
+    if not isinstance(folder, str) or not os.path.isabs(folder) or _download_number(row.get("size")) <= 0:
+        raise ValueError("百度网盘未返回有效的本地路径或文件大小")
+    folder = folder.rstrip("/")
     if os.path.basename(folder) == name:
         folder = os.path.dirname(folder)
     item = _download_file(folder, name, row.get("size"))
@@ -405,9 +432,17 @@ def _fnos_files(uid, row):
     if _download_number(row["id"]) <= 0:
         return
     files = _task_list(_fnos_payload(fncli(uid, "download", "files", str(row["id"]))), ("files",))
+    if not files:
+        raise ValueError("下载中心尚未返回逐文件明细")
+    pending = False
     for file in files:
-        if str(file.get("priority", 1)) == "0" or str(file.get("progress")) not in ("1", "1.0"):
+        if str(file.get("priority", 1)) == "0":
+            continue
+        if str(file.get("progress")) not in ("1", "1.0"):
+            pending = True
             continue
         item = _download_file(folder, file.get("name"), file.get("size"))
         if item:
             yield item
+    if pending:
+        raise ValueError("下载中心还有文件未确认完成")

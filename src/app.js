@@ -1241,7 +1241,7 @@ async function verifyPaths(paths, action = 'verify') {
 
 // files 是确定的归档文件，sources 可以混合文件与文件夹。先处理必要目录，避免多次询问。
 async function ensureAccess({files = [], sources = [], dirs = [], picked = false, legacy = false,
-                             remove = false, output = ''}) {
+                             remove = false, output = '', exactDirs = false}) {
   if (!cfg?.canRequestAccess || app.isStandaloneWeb) return true;
   return withGrantControls(async () => {
     const result = await readAuthorizations();
@@ -1291,8 +1291,8 @@ async function ensureAccess({files = [], sources = [], dirs = [], picked = false
       const requested = [];
       for (const path of targets) {
         if (covered(path) || requested.some(root => coversDirectory(root,path))) continue;
-        if (picked && dirs.includes(path)) throw Error('飞牛未确认目录授权，请刷新列表核对');
-        await obtain(path, roots.has(path) && (dirs.includes(path) || !!output));
+        if (picked && dirs.includes(path) && !exactDirs) throw Error('飞牛未确认目录授权，请刷新列表核对');
+        await obtain(path, !exactDirs && roots.has(path) && (dirs.includes(path) || !!output));
         requested.push(path);
       }
       await sync();
@@ -2065,14 +2065,96 @@ let downloadBusy = false;
 let editingDownload = '';
 let downloadRevision = 'initial';
 const downloadNames = {fnos:'飞牛下载中心', baidu:'百度网盘'};
+let downloadEditVersion = 0;
+
+function syncDownloadOptions() {
+  const follow = $('download-follow').checked;
+  $('download-custom').hidden = follow;
+  $('download-follow-hint').hidden = !follow;
+  $('download-order-row').hidden = !$('download-password').checked;
+  $('download-nested-options').hidden = !$('download-nested').checked;
+  $('download-carriers-row').hidden = !$('download-hidden').checked || !$('download-clean').checked;
+  const warnings = [];
+  if ((follow ? currentSettings().defaultPolicy : $('download-policy').value) === 'overwrite')
+    warnings.push('将自动覆盖输出目录中的同名文件。');
+  if ($('download-delete').checked)
+    warnings.push('需要原包写入、删除和所在目录写入权限。删除可能影响做种或后续校验。');
+  $('download-risk').hidden = !warnings.length;
+  $('download-risk').textContent = warnings.join(' ');
+}
+
+function downloadConfig() {
+  const followGlobal = $('download-follow').checked;
+  const options = {};
+  for (const field of $('download-custom').querySelectorAll('[data-dl]')) {
+    if (field.type === 'number' && !field.validity.valid) {
+      if (followGlobal || !$('download-nested').checked) continue;
+      field.reportValidity();
+      throw Error('请检查嵌套解压的层数、数量和总大小上限');
+    }
+    options[field.dataset.dl] = field.type === 'checkbox' ? field.checked :
+      field.type === 'number' ? field.valueAsNumber : field.value;
+  }
+  return {source:grantPath($('download-source').value.trim()),
+    dest:$('download-dest').value.trim() ? grantPath($('download-dest').value.trim()) : '',
+    provider:$('download-provider').value, recursive:$('download-recursive').checked,
+    followGlobal, deleteOriginal:$('download-delete').checked, options};
+}
+
+async function checkDownloadDirs(data, field) {
+  const {source, dest, deleteOriginal} = data;
+  const dirs = field ? [data[field]] : [source, dest].filter(Boolean);
+  if (!await ensureAccess({dirs, exactDirs:true})) throw Error('未取得目录授权，请检查飞牛授权后重试');
+  const result = await api('/api/downloads','POST',{action:'validate',field,source,dest,deleteOriginal});
+  if (result.verified !== true) throw Error('未确认目录权限，请更新雨压缩后重试');
+}
+
+async function pickDownloadDirectory(target, value) {
+  const field = target.id === 'download-source' ? 'source' : 'dest';
+  const info = $(target.id + '-status');
+  const version = downloadEditVersion;
+  const previous = target.value;
+  info.classList.remove('download-error');
+  info.textContent = '正在检查目录权限…';
+  try {
+    const path = grantPath(value);
+    await checkDownloadDirs({[field]:path},field);
+    if (version !== downloadEditVersion || target.value !== previous || $('download-form').hidden) return false;
+    target.value = path;
+    info.textContent = field === 'source' ? '已确认读取权限' : '已确认写入权限';
+    return true;
+  } catch (e) {
+    if (version === downloadEditVersion && target.value === previous) {
+      info.classList.add('download-error');
+      info.textContent = e.message;
+    }
+    return false;
+  }
+}
 
 function editDownload(rule) {
+  downloadEditVersion++;
   editingDownload = rule?.id || '';
   const provider = $('download-provider');
   provider.value = rule?.provider || [...provider.options].find(option => !option.disabled)?.value || '';
   $('download-source').value = rule?.source || '';
   $('download-dest').value = rule?.dest || '';
   $('download-recursive').checked = rule?.recursive ?? true;
+  $('download-follow').checked = rule ? rule.followGlobal ?? true : false;
+  $('download-delete').checked = rule?.deleteOriginal === true;
+  const defaults = {...currentSettings(), ...rule?.options};
+  defaults.defaultThreads ??= '0';
+  defaults.defaultPolicy ??= 'rename';
+  if (!rule && defaults.defaultPolicy === 'overwrite') defaults.defaultPolicy = 'rename';
+  for (const field of $('download-custom').querySelectorAll('[data-dl]')) {
+    const value = defaults[field.dataset.dl];
+    if (field.type === 'checkbox') field.checked = !!value;
+    else field.value = value;
+  }
+  $('download-form-title').textContent = rule ? '编辑监控' : '添加监控';
+  $('download-save').textContent = rule ? '保存修改' : '保存并启用';
+  for (const id of ['download-source-status','download-dest-status','download-form-error']) $(id).textContent = '';
+  syncDownloadOptions();
   $('download-form').hidden = false;
   $('download-provider').focus();
 }
@@ -2120,6 +2202,10 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
     const paths = document.createElement('p');
     paths.className = 'download-path';
     paths.textContent = rule.source + '\n→ ' + (rule.dest || '各压缩包所在目录');
+    const prefs = document.createElement('p');
+    prefs.className = 'hint';
+    prefs.textContent = [rule.followGlobal === false ? '独立设置' : '跟随全局设置',
+      rule.deleteOriginal ? '成功后删除原包' : '保留原包'].join(' · ');
     const details = document.createElement('p');
     details.className = rule.error ? 'hint download-error' : 'hint';
     details.textContent = (rule.checked ? '最近检查 ' + new Date(rule.checked * 1000).toLocaleString() + ' · ' : '') +
@@ -2133,18 +2219,22 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
       b.onclick = click;
       actions.append(b);
     }
-    const run = action => refreshDownloads({action, id:rule.id});
+    const run = action => refreshDownloads({action, id:rule.id},rule);
     if (connected && rule.enabled) add('立即检查', () => run('check'));
+    if (connected && rule.enabled) add('补查历史', () => showConfirm(
+      '检查下载器中「' + rule.source + '」' + (rule.recursive ? '及子目录' : '') +
+      '的全部已完成记录，提交未处理的压缩包。此次补查保留原包，遇到重名自动另存。',
+      () => run('history'), null, '补查历史下载', '开始补查'));
     if (connected) add('编辑', () => editDownload(rule));
     if (connected || rule.enabled) add(rule.enabled ? '暂停' : '启用', () => run(rule.enabled ? 'pause' : 'resume'));
     add('移除', () => showConfirm('移除对「' + rule.source + '」的监控？已提交的任务和文件不受影响。',
       () => run('remove'), null, '移除监控', '移除'));
-    row.append(title, paths, details, actions);
+    row.append(title, paths, prefs, details, actions);
     list.append(row);
   }
 }
 
-async function refreshDownloads(request = {action:'list'}) {
+async function refreshDownloads(request = {action:'list'}, rule) {
   if (downloadBusy) return;
   downloadBusy = true;
   const panel = $('download-panel');
@@ -2155,17 +2245,17 @@ async function refreshDownloads(request = {action:'list'}) {
   const action = request.action;
   try {
     if (action === 'save') {
-      const source = grantPath($('download-source').value.trim());
-      const output = $('download-dest').value.trim();
-      const dest = output ? grantPath(output) : '';
-      const recursive = $('download-recursive').checked;
-      const provider = $('download-provider').value;
-      if (!provider || $('download-provider').selectedOptions[0]?.disabled) throw Error('请先授权或检测所选下载器');
-      if (!await ensureAccess({dirs:dest ? [source,dest] : [source]})) return;
-      if (source !== grantPath($('download-source').value.trim()) || output !== $('download-dest').value.trim() ||
-          recursive !== $('download-recursive').checked || provider !== $('download-provider').value ||
-          request.id !== editingDownload || $('download-form').hidden) throw Error('配置已变化，请重新保存');
-      Object.assign(request, {source,dest,provider,recursive});
+      $('download-form-error').textContent = '';
+      const config = downloadConfig();
+      if (!config.provider || $('download-provider').selectedOptions[0]?.disabled) throw Error('请先授权或检测所选下载器');
+      const version = downloadEditVersion;
+      notice.textContent = '正在确认监控和输出目录权限…';
+      await checkDownloadDirs(config);
+      if (version !== downloadEditVersion || request.id !== editingDownload || $('download-form').hidden ||
+          JSON.stringify(config) !== JSON.stringify(downloadConfig())) throw Error('配置已变化，请重新保存');
+      Object.assign(request, config);
+    } else if (rule && ['resume','check','history'].includes(action)) {
+      await checkDownloadDirs({...rule,deleteOriginal:action !== 'history' && rule.deleteOriginal});
     }
     panel.inert = true;
     if (action !== 'list') notice.textContent = '正在处理…';
@@ -2192,10 +2282,12 @@ async function refreshDownloads(request = {action:'list'}) {
     if (action === 'probe') notice.textContent = (result.probeSummary ||
       downloadNames[request.provider] + '连接正常，读取到 ' + result.probeCount + ' 条已完成记录') +
       '。检测不会触发解压。';
-    if (action === 'check') startMonitor(true);
+    if (action === 'check' || action === 'history') startMonitor(true);
+    if (action === 'save') notice.textContent = '目录权限已确认，监控配置已保存';
   } catch (e) {
     notice.textContent = e.message;
     notice.classList.add('download-error');
+    if (action === 'save') $('download-form-error').textContent = e.message;
     if (action === 'connect') {
       hideDownloadLogin();
       try {
@@ -2211,6 +2303,10 @@ async function refreshDownloads(request = {action:'list'}) {
   }
 }
 
+for (const name of ['source','dest']) {
+  $('download-' + name).oninput = () => { $('download-' + name + '-status').textContent = ''; };
+}
+$('download-form').onchange = syncDownloadOptions;
 $('download-new').onclick = () => editDownload();
 $('download-cancel').onclick = () => { $('download-form').hidden = true; editingDownload = ''; };
 $('download-refresh').onclick = () => refreshDownloads();
@@ -3531,7 +3627,7 @@ async function pickInto(target, directory, multiple) {
     try {
       const res = await app.pickUserFile({multiple:!!multiple && !directory, directory:!!directory,
         title:directory ? '选择文件夹' : '选择文件', okText:'选择并授权'});
-      picked = grantResult(res);
+      picked = Array.isArray(res) ? res.map(grantPath) : grantResult(res);
     } catch (e) {
       if (pickerCancelled(e)) {
         if (authorizationCancelled(e)) toast(authorizationFailure(e).message);
@@ -3558,6 +3654,9 @@ async function pickInto(target, directory, multiple) {
     }
   }
   if (!Array.isArray(picked) || !picked.length) return PICK_CANCELLED;
+  if (directory && (target.id === 'download-source' || target.id === 'download-dest')) {
+    return await pickDownloadDirectory(target, picked[0]) ? picked[0] : PICK_CANCELLED;
+  }
   const request = directory ? {dirs:picked} : {files:picked};
   if (!await ensureAccess({...request, picked:!legacy, legacy})) return PICK_CANCELLED;
   {
@@ -3797,8 +3896,14 @@ function closeBrowseModal() {
   closeModal('browse-modal'); browseTarget = null; browseDirOnly = false; browseSelection.clear();
 }
 $('browse-cancel').onclick = closeBrowseModal;
-$('browse-ok').onclick = () => {
+$('browse-ok').onclick = async () => {
   const typed = $('browse-path').value.trim();
+  if (browseDirOnly && ['download-source','download-dest'].includes(browseTarget?.id)) {
+    const target = browseTarget, path = typed || browsePath;
+    closeBrowseModal();
+    await pickDownloadDirectory(target, path);
+    return;
+  }
   if (browseMulti) {
     
     if (typed && typed !== browsePath) {

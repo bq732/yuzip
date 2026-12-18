@@ -890,6 +890,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             data["password"] = item["password"]
         data.pop("_selection_identity", None)
+        data.pop("_download", None)
+        data.pop("_downloadSize", None)
         if path in ("/api/extract", "/api/preview"):
             try:
                 _yz_listing._resolve_selection(data, uid)

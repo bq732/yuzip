@@ -125,7 +125,7 @@ class DownloadTest(unittest.TestCase):
                                    currentSize=size-1 if status == 5 else size, status=status))
         with patch.object(jobs, "submit_job") as submit:
             self.action("check", id=rid)
-            submit.assert_not_called()
+            submit.assert_called_once()  # status=5，进度字段滞后，实际文件大小和内容均正确。
             self.cloud[-1].update(currentSize=size)
             self.action("check", id=rid)
             self.cloud.reverse()
@@ -165,8 +165,8 @@ class DownloadTest(unittest.TestCase):
         with patch.object(api, "fncli", side_effect=[{"list":rows}, {"authorized":True}]):
             result = self.action("probe", provider="baidu")
         self.assertEqual(result["probeCount"], 7)
-        self.assertIn("可跟踪 1 条", result["probeSummary"])
-        for reason in ("重复任务", "非完成状态", "任务报告错误", "进度与大小不符", "缺少状态", "缺少有效任务 ID"):
+        self.assertIn("可跟踪 2 条", result["probeSummary"])
+        for reason in ("重复任务", "非完成状态", "任务报告错误", "缺少状态", "缺少有效任务 ID"):
             self.assertIn(reason, result["probeSummary"])
         self.assertNotIn("secret.zip", str(result))
         self.assertNotIn("cloud-identifier", str(result))
@@ -201,6 +201,159 @@ class DownloadTest(unittest.TestCase):
             self.action("check", id=rid)
             submit.assert_called_once()
             self.assertEqual(submit.call_args.args[2]["path"], str(new))
+
+    def test_baidu_pending_file_and_size_recovery(self):
+        rid = self.add("baidu")
+        path = self.archive(self.source)
+        content = path.read_bytes()
+        path.unlink()
+        self.cloud.append(dict(id="12", name=path.name, status=5, size=len(content), currentSize=0,
+                               savePath=str(self.source)))
+        with patch.object(jobs, "submit_job") as submit:
+            first = self.action("check", id=rid)["rules"][0]
+            self.assertIn("重试", first["error"])
+            path.write_bytes(content[:-1])
+            self.assertIn("大小不符", self.action("check", id=rid)["rules"][0]["error"])
+            submit.assert_not_called()
+            path.write_bytes(content)
+            self.assertFalse(self.action("check", id=rid)["rules"][0]["error"])
+            self.action("check", id=rid)
+            submit.assert_called_once()
+
+    def test_rule_settings_and_edit_preserve_pending(self):
+        data = dict(source=str(self.source), provider="fnos", followGlobal=False, deleteOriginal=True,
+                    options={"defaultThreads":"2", "defaultPolicy":"skip", "autoPassword":True,
+                             "recursiveExtract":True, "recursiveLimit":27, "detectHiddenArchives":True})
+        rid = self.action("save", **data)["rules"][0]["id"]
+        self.report(self.archive(self.source))
+        self.action("save", id=rid, dest=str(self.output), **data)
+        server.update_settings({"defaultThreads":"8", "recursiveLimit":1}, self.uid)
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            submit.assert_called_once()
+            jid, _, params = submit.call_args.args
+            prefs = dl.core.JOBS[jid]["_settings_snapshot"]
+            self.assertEqual(params["threads"], 2)
+            self.assertEqual(params["dest"], str(self.output))
+            self.assertFalse(params["autoRename"] or params["overwrite"] or params["options"]["keepOriginal"])
+            self.assertTrue(prefs["autoPassword"] and prefs["detectHiddenArchives"] and prefs["recursiveExtract"])
+            self.assertEqual(prefs["recursiveLimit"], 27)
+            self.action("pause", id=rid)
+            self.assertFalse(self.action("save", id=rid, **data)["rules"][0]["enabled"])
+            self.action("resume", id=rid)
+            self.action("save", id=rid, provider="fnos", source=str(self.source), followGlobal=True)
+            server.update_settings({"defaultThreads":"4", "defaultPolicy":"overwrite","deleteOriginal":True}, self.uid)
+            self.report(self.archive(self.source, "other.zip"))
+            self.action("check", id=rid)
+            self.assertEqual(submit.call_count, 2)
+            jid, _, params = submit.call_args.args
+            self.assertEqual(params["threads"], 4)
+            self.assertTrue(params["overwrite"] and params["options"]["keepOriginal"])
+            self.assertEqual(dl.core.JOBS[jid]["_settings_snapshot"]["recursiveLimit"],1)
+
+    def test_save_validation_is_fresh_and_not_bypassed(self):
+        data = dict(source=str(self.source), provider="fnos", dest=str(self.output))
+        def allowed(path, uid, mode="read", *, fresh=False):
+            self.assertTrue(fresh)
+            return path != str(self.source) or mode == "read"
+        with patch.object(acl, "check_acl", side_effect=allowed):
+            self.assertTrue(self.action("validate", **data)["verified"])
+            with self.assertRaisesRegex(ValueError,"监控目录不可写"):
+                self.action("save", **data, deleteOriginal=True)
+            with self.assertRaisesRegex(ValueError,"原地解压"):
+                self.add()
+        with patch.object(acl, "_within_authorized", return_value=False):
+            with self.assertRaisesRegex(ValueError, "未获得目录授权"):
+                self.action("save", **data)
+        with patch.object(acl, "check_acl", return_value=False):
+            with self.assertRaisesRegex(ValueError,"输出目录不可写"):
+                self.action("validate", field="dest", dest=str(self.output))
+            with self.assertRaisesRegex(ValueError,"监控目录不可读"):
+                self.action("save", **data)
+        for bad in (dict(options={"deleteOriginal":True}), dict(options={"recursiveDepth":9}),
+                    dict(options={"defaultPolicy":"other"}), dict(followGlobal="false"), dict(deleteOriginal=1)):
+            with self.assertRaises(ValueError):
+                self.action("save", **data, **bad)
+        self.assertFalse(self.action("list")["rules"])
+
+    def test_encrypted_baidu_with_independent_vault(self):
+        server.update_settings({"autoPassword": False}, self.uid)
+        rule = self.action("save", provider="baidu", source=str(self.source), dest=str(self.output),
+                           followGlobal=False, options={"autoPassword": True, "passwordOrder": "saved"})["rules"][0]
+        (self.source / "item").write_bytes(b"test")
+        path = self.source / "locked.7z"
+        subprocess.run([server.SEVENZ, "a", "-psecret", "-mhe=on", str(path), "item"], cwd=self.source,
+                       check=True, stdout=subprocess.DEVNULL)
+        self.cloud.append(dict(id=12, name=path.name, savePath=str(self.source), status=5,
+                               size=path.stat().st_size, currentSize=0))
+        with patch.object(dl.settings._yz_vault, "vault_list",
+                          return_value=[{"password": "bad"}, {"password": "secret"}]):
+            self.action("check", id=rule["id"])
+            for _ in range(200):
+                pending = jobs.list_jobs(self.uid)
+                if pending and pending[0]["done"]:
+                    break
+                time.sleep(.05)
+        self.assertTrue(pending and pending[0]["ok"], pending)
+        self.assertEqual((self.output / "locked" / "item").read_bytes(), b"test")
+        self.assertTrue(path.exists())
+        self.assertNotIn("secret", Path(dl._download_store(self.uid)).read_text())
+
+    def test_submit_failure_is_retriable(self):
+        rid = self.add()
+        self.report(self.archive(self.source))
+        with patch.object(jobs, "submit_job", side_effect=RuntimeError("暂时失败")):
+            self.assertIn("暂时失败", self.action("check", id=rid)["rules"][0]["error"])
+        self.assertFalse(jobs.list_jobs(self.uid))
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            self.action("check", id=rid)
+            submit.assert_called_once()
+
+    def test_delete_original_and_nested_success(self):
+        rid = self.action("save", provider="baidu", source=str(self.source), deleteOriginal=True,
+                          options={"recursiveExtract":True,"cleanupNested":True})["rules"][0]["id"]
+        nested = self.archive(self.folder,"inner.zip")
+        path = self.source / "outer.zip"
+        with zipfile.ZipFile(path,"w") as z:
+            z.write(nested, "inner.zip")
+        self.cloud.append(dict(id=31, status=5, name=path.name, savePath=str(self.source),
+                               size=path.stat().st_size, currentSize=0))
+        with patch.object(acl, "may_remove_original", return_value=False):
+            self.assertIn("原包写入", self.action("check", id=rid)["rules"][0]["error"])
+            self.assertEqual(jobs.list_jobs(self.uid), [])
+        self.action("check", id=rid)
+        for _ in range(200):
+            pending = jobs.list_jobs(self.uid)
+            if pending and pending[0]["done"]:
+                break
+            time.sleep(.05)
+        self.assertTrue(pending[0]["ok"],pending)
+        self.assertFalse(path.exists())
+        self.assertFalse((self.source/"outer"/"inner.zip").exists())
+        self.assertEqual((self.source/"outer"/"inner"/"sample.txt").read_text(),"test")
+
+    def test_delete_revoked_after_queue_and_history_safe(self):
+        self.report(self.archive(self.source, "old.zip"))
+        rid = self.action("save", provider="fnos", source=str(self.source), deleteOriginal=True,
+                          options={"defaultPolicy":"overwrite"})["rules"][0]["id"]
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            submit.assert_not_called()
+            self.action("history", id=rid)
+            self.action("history", id=rid)
+            submit.assert_called_once()
+            params = submit.call_args.args[2]
+            self.assertTrue(params["options"]["keepOriginal"] and params["autoRename"])
+            self.assertFalse(params["overwrite"])
+            path = self.archive(self.source)
+            self.report(path)
+            self.action("check", id=rid)
+            jid, _, params = submit.call_args.args
+            with patch.object(acl, "may_remove_original", return_value=False):
+                with self.assertRaisesRegex(ValueError, "删除"):
+                    server.do_extract(dl.core.JOBS[jid], params)
+            self.assertTrue(path.exists())
 
     def test_pause_resume_and_failure(self):
         rid = self.add(recursive=True)
@@ -446,6 +599,39 @@ class DownloadTest(unittest.TestCase):
             self.action("check", id=rid)
             submit.assert_called_once()
             self.assertEqual(submit.call_args.args[2]["path"], str(path))
+
+    def test_baidu_incomplete_children_do_not_block_valid_files(self):
+        rid = self.add("baidu", True)
+        self.cloud.append(dict(id=32, status=5, isDir=True, count=2))
+        paths = [self.archive(self.sub, n) for n in ("a.zip", "b.zip")]
+        children = [dict(name=p.name, savePath=str(self.sub), size=p.stat().st_size,
+                         currentSize=0, status=5) for p in paths]
+        children[0]["size"] = 0
+
+        def mock(uid, *args):
+            if args[:3] == ("baidu-netdisk", "task", "info"):
+                return {"list": children}
+            return self.request(uid, *args)
+
+        with patch.object(api, "fncli", side_effect=mock), patch.object(jobs, "submit_job") as submit:
+            self.assertIn("重试", self.action("check", id=rid)["rules"][0]["error"])
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(paths[1]))
+            children[0]["size"] = paths[0].stat().st_size
+            self.assertFalse(self.action("check", id=rid)["rules"][0]["error"])
+            self.assertEqual(submit.call_count, 2)
+            self.assertEqual(submit.call_args.args[2]["path"], str(paths[0]))
+
+    def test_baidu_single_missing_size_uses_completed_details(self):
+        rid = self.add("baidu")
+        path = self.archive(self.source)
+        row = dict(id=77, name=path.name, status=5, size=0, savePath=str(self.source))
+        self.cloud.append(row)
+        with patch.object(api, "fncli", side_effect=[{"list": [row]}, {"list": [
+                dict(row, size=path.stat().st_size, currentSize=0)]}]) as cli, patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            self.assertEqual(cli.call_args.args[1:5], ("baidu-netdisk", "task", "info", "77"))
+            submit.assert_called_once()
 
     def test_shared_snapshot_and_retry(self):
         self.add()

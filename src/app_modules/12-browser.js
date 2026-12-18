@@ -21,7 +21,7 @@ async function pickInto(target, directory, multiple) {
     try {
       const res = await app.pickUserFile({multiple:!!multiple && !directory, directory:!!directory,
         title:directory ? '选择文件夹' : '选择文件', okText:'选择并授权'});
-      picked = grantResult(res);
+      picked = Array.isArray(res) ? res.map(grantPath) : grantResult(res);
     } catch (e) {
       if (pickerCancelled(e)) {
         if (authorizationCancelled(e)) toast(authorizationFailure(e).message);
@@ -48,6 +48,9 @@ async function pickInto(target, directory, multiple) {
     }
   }
   if (!Array.isArray(picked) || !picked.length) return PICK_CANCELLED;
+  if (directory && (target.id === 'download-source' || target.id === 'download-dest')) {
+    return await pickDownloadDirectory(target, picked[0]) ? picked[0] : PICK_CANCELLED;
+  }
   const request = directory ? {dirs:picked} : {files:picked};
   if (!await ensureAccess({...request, picked:!legacy, legacy})) return PICK_CANCELLED;
   {
@@ -287,8 +290,14 @@ function closeBrowseModal() {
   closeModal('browse-modal'); browseTarget = null; browseDirOnly = false; browseSelection.clear();
 }
 $('browse-cancel').onclick = closeBrowseModal;
-$('browse-ok').onclick = () => {
+$('browse-ok').onclick = async () => {
   const typed = $('browse-path').value.trim();
+  if (browseDirOnly && ['download-source','download-dest'].includes(browseTarget?.id)) {
+    const target = browseTarget, path = typed || browsePath;
+    closeBrowseModal();
+    await pickDownloadDirectory(target, path);
+    return;
+  }
   if (browseMulti) {
     
     if (typed && typed !== browsePath) {
