@@ -35,7 +35,7 @@ const path = require('node:path');
       if (sizeLimit) assert.match(text,/绕过体积上限.*占满磁盘/);
       else assert.doesNotMatch(text,/绕过体积上限|占满磁盘|继续解压|取消解压/);
     };
-    let configGate, moduleGate, heldVersion = 0, failConfig = false, configReads = 0, rootReads = 0;
+    let configGate, moduleGate, styleGate, heldVersion = 0, failConfig = false, configReads = 0, rootReads = 0;
     const settings = {deleteOriginal:true,defaultFormat:'7z',protectResources:true,pairVolumes:true};
     const grants = new Set(), files = new Set(), shared = new Set(['/vol1/shared']), asked = [];
     let admin = false, denyDelete = false, deleteChecks = 0, grantLists = 0;
@@ -124,9 +124,11 @@ const path = require('node:path');
       if (name === 'index.html' && moduleGate) {
         // 使用独立模块地址，防止 WebKit 直接使用上一页已解析的模块。
         const html = require('node:fs').readFileSync('src/index.html','utf8');
-        return r.fulfill({contentType:'text/html', body:html.replaceAll('"app.js"',`"app.js?held=${++heldVersion}"`)});
+        return r.fulfill({contentType:'text/html', body:html.replaceAll('"app.js"',`"app.js?held=${++heldVersion}"`)
+          .replaceAll('"style.css"',`"style.css?held=${heldVersion}"`)});
       }
       if (name === 'app.js' && url.searchParams.has('held')) await moduleGate;
+      if (name === 'style.css' && url.searchParams.has('held')) await styleGate;
       if (name === 'host.html') {
         const background = url.searchParams.has('dark') ? '#101827' :
           url.searchParams.has('light') ? '#f2f5fb' : url.searchParams.has('clear') ? 'transparent' : '#ff0044';
@@ -237,7 +239,7 @@ const path = require('node:path');
     assert.equal(await page.evaluate(() => window.themeReads || 0),0);
     await page.evaluate(() => localStorage.removeItem('com.yu.yuzip.theme'));
     // 模块下载期间采样真正的 iframe 画布。透明 CSS 在内外 color-scheme 不同时仍可能被补成黑白底。
-    const hostBackgroundVisible = async () => {
+    const startupPixel = async () => {
       const shot = (await page.screenshot({clip:{x:7,y:7,width:3,height:3}})).toString('base64');
       return page.evaluate(async encoded => {
         const img = new Image();
@@ -246,7 +248,7 @@ const path = require('node:path');
         const ctx = document.createElement('canvas').getContext('2d');
         ctx.drawImage(img,0,0);
         const [r,g,b] = ctx.getImageData(1,1,1,1).data;
-        return r > 230 && g < 30 && b < 100;
+        return [r,g,b];
       }, shot);
     };
     await page.setViewportSize({width:390,height:844});
@@ -260,10 +262,60 @@ const path = require('node:path');
       const doc = document.querySelector('iframe')?.contentDocument;
       return doc?.documentElement?.dataset.starting === 'frame' && !!doc.querySelector('link[rel=stylesheet]')?.sheet;
     });
-    assert(await hostBackgroundVisible(), '启动画布遮挡了飞牛背景');
+    const [r,g,b] = await startupPixel();
+    assert(r > 230 && g < 30 && b < 100, '启动画布遮挡了飞牛背景');
     releaseModule();
     moduleGate = null;
     await page.frame({name:'app'}).waitForFunction(() => !!window.firstFrame);
+    // 宿主与固定主题相反。分别暂停样式、主模块，核对实际画布而非只看 data-theme。
+    for (const [theme, style, rgb, scriptFirst] of [
+      ['light','flat',[244,246,250]], ['dark','flat',[11,18,32]],
+      ['light','glass',[230,240,255]], ['dark','glass',[11,20,40]],
+      ['dark','flat',[11,18,32],true]
+    ]) {
+      let releaseStyle;
+      styleGate = new Promise(resolve => { releaseStyle = resolve; });
+      moduleGate = new Promise(resolve => { releaseModule = resolve; });
+      try {
+        const darkHost = theme === 'light';
+        await page.emulateMedia({colorScheme:darkHost ? 'dark' : 'light'});
+        await page.goto('http://yuzip.test/host.html?' + (darkHost ? 'dark&darkScheme' : 'light'));
+        await page.evaluate(([theme,style]) => {
+          localStorage.setItem('com.yu.yuzip.theme',theme);
+          localStorage.setItem('com.yu.yuzip.uiStyle',style);
+          const frame = document.querySelector('iframe');
+          frame.src = frame.dataset.src;
+        },[theme,style]);
+        await page.waitForFunction(() => !!document.querySelector('iframe').contentDocument?.querySelector('link[rel=stylesheet]'));
+        if (scriptFirst) {
+          const downloaded = page.waitForResponse(response => response.url().includes('/app.js?held='));
+          releaseModule();
+          await (await downloaded).finished();
+        }
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        assert.deepEqual(await startupPixel(),rgb,theme + '/' + style + ' 样式下载时露出了飞牛背景');
+        assert.equal(await page.frame({name:'app'}).getAttribute('html','data-starting'),'frame');
+        releaseStyle();
+        await page.waitForFunction(() => !!document.querySelector('iframe').contentDocument?.querySelector('link[rel=stylesheet]')?.sheet);
+        const styled = await startupPixel();
+        assert.equal(styled[1] < 128,theme === 'dark','主脚本下载期间应保持固定主题');
+        releaseModule();
+        const app = page.frame({name:'app'});
+        await app.waitForFunction(() => !!window.firstFrame);
+        assert.equal(await app.evaluate(() => window.firstFrame[0]),theme);
+        assert.equal(await app.evaluate(() => window.themeReads || 0),0);
+        assert.deepEqual(await startupPixel(),styled,'显示正文时底色发生变化');
+      } finally {
+        releaseStyle();
+        releaseModule();
+        styleGate = moduleGate = null;
+      }
+    }
+    await page.evaluate(() => {
+      localStorage.removeItem('com.yu.yuzip.theme');
+      localStorage.setItem('com.yu.yuzip.uiStyle','glass');
+    });
+    console.log('PASS fixed themes over opposite host backgrounds while CSS and JS are loading');
     for (const theme of ['light','light','dark','dark']) {
       // 设备、iframe 配色声明故意与底色相反。飞牛未响应时就应显示正确的第一帧。
       await page.emulateMedia({colorScheme:theme === 'dark' ? 'light' : 'dark'});

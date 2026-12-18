@@ -4,13 +4,16 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <style>
-  /* 放在外部样式之前。内外配色不一致时浏览器会给透明 iframe 补白底或黑底。 */
+  /* 仅跟随模式透出飞牛底板。固定主题在样式表和模块下载前就要盖住相反的宿主底色。 */
   html[data-starting] body { display:none }
-  html:root[data-starting="frame"] { background:transparent; color-scheme:var(--frame-scheme,light dark) }
+  html:root[data-starting="frame"]:not([data-theme]) { background:transparent; color-scheme:var(--frame-scheme,light dark) }
   html:root[data-starting="mobile"] { background:transparent }
   html[data-starting="window"]:not([data-theme]) { background:Canvas; color:CanvasText; color-scheme:light dark }
-  html[data-starting="window"][data-theme="dark"] { color-scheme:dark }
-  html[data-starting="window"][data-theme="light"] { color-scheme:light }
+  html[data-starting][data-theme] { background-color:var(--bg,var(--startup-bg)); color:var(--muted) }
+  html[data-starting][data-theme="dark"] { color-scheme:dark; --startup-bg:#0b1220 }
+  html[data-starting][data-theme="light"] { color-scheme:light; --startup-bg:#f4f6fa }
+  html[data-starting][data-theme="dark"][data-ui-style="glass"] { --startup-bg:#0b1428 }
+  html[data-starting][data-theme="light"][data-ui-style="glass"] { --startup-bg:#e6f0ff }
 </style>
 <link rel="modulepreload" id="trimjs-preload" href="vendor/trimjs.js">
 <link rel="modulepreload" href="app.js">
@@ -97,19 +100,13 @@
       }
     };
     window.startupConfig = window.loadStartupConfig();
-    window.showStartupError = () => {
-      document.getElementById('config-message').textContent = '界面资源加载失败';
-      const retry = document.getElementById('config-retry');
-      retry.hidden = false;
-      retry.onclick = () => location.reload();
-      delete root.dataset.starting;
-    };
   })();
 </script>
 <title>雨压缩</title>
-<link rel="stylesheet" href="style.css">
 </head>
 <body>
+<!-- 样式表放在正文开头，让浏览器先绘制上方的底色，仍在应用内容之前加载样式。 -->
+<link rel="stylesheet" href="style.css">
 <div class="app">
   <!-- 标题由 fnOS 窗口边框显示 -->
   <header class="topbar">
@@ -556,6 +553,16 @@
 </div>
 
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+<script>
+  // 普通脚本等前面的样式表就绪再执行，避免 WebKit 在模块先下载完时提前显示无样式的正文。
+  function showStartupError() {
+    document.getElementById('config-message').textContent = '界面资源加载失败';
+    const retry = document.getElementById('config-retry');
+    retry.hidden = false;
+    retry.onclick = () => location.reload();
+    delete document.documentElement.dataset.starting;
+  }
+</script>
 <script type="module" src="app.js" onerror="showStartupError()"></script>
 </body>
 </html>
