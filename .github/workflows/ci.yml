@@ -203,20 +203,22 @@ jobs:
 
   # macOS 上 /tmp 是 /private/tmp 的符号链接：验证 testlib.py 的 realpath 归一化修复，
   # 该修复在 Linux 上是 no-op，只有 macOS runner 能覆盖。
+  # 该作业与 CPU 架构无关，使用 Intel 标准托管机：macos-latest（arm64）容量紧张时
+  # 会长时间分配不到运行器，15 分钟后被取消（The job was not acquired by Runner）。
   macos:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: 下载并校验 7-Zip (macOS arm64)
+      - name: 下载并校验 7-Zip (macOS x64)
         run: |
           set -euo pipefail
           curl -fsSL --retry 3 -o /tmp/7z-mac.tar.xz \
-            https://github.com/ip7z/7zip/releases/download/26.06/7z2606-mac.tar.xz
-          echo "b6f17920b4240940461dac8ef4009891881ac44d2a5ead625ede2ec8472185dd  /tmp/7z-mac.tar.xz" | shasum -a 256 -c -
+            https://github.com/ip7z/7zip/releases/download/26.06/7z2606-mac-x64.tar.xz
+          echo "3af68b124052da7fc2a246c96b0bea6a68bfee389baa788f4cead1a133445586  /tmp/7z-mac.tar.xz" | shasum -a 256 -c -
           mkdir -p "$RUNNER_TEMP/7zmac"
           tar -xJf /tmp/7z-mac.tar.xz -C "$RUNNER_TEMP/7zmac" 7zz
           chmod +x "$RUNNER_TEMP/7zmac/7zz"
