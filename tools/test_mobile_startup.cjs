@@ -7,12 +7,15 @@ module.exports = async function mobileStartup(browser) {
   const sdk = 'vendor/trimjs.js?v=mobile-test';
   const html = read('index.html').replaceAll('"vendor/trimjs.js"', '"' + sdk + '"');
   const module = read('app.js').replace("'./vendor/trimjs.js'", "'./" + sdk + "'");
-  for (const [version, scenario] of [
+  for (const [version, scenario, fixed] of [
     ['1.36.0','fast'], ['1.36.1','slow'], ['1.35.9','legacy'], ['1.36.0','failed'],
-    ['1.36.0','fixed'], ['1.35.0','fixed']
+    ['1.36.0','fixed','light'], ['1.36.0','fixed','dark'],
+    ['1.35.0','fixed','light'], ['1.35.0','fixed','dark']
   ]) {
     const device = scenario === 'slow' ? 'Android 15' : 'iPhone';
+    const host = fixed === 'light' ? 'dark' : 'light';
     const page = await browser.newPage({viewport:{width:390,height:844},
+      colorScheme:host,
       userAgent:'Mozilla/5.0 (' + device + ') Mobile FNAppVer/' + version});
     page.setDefaultTimeout(6000);
     const errors = [], sdkRequests = [];
@@ -37,9 +40,9 @@ module.exports = async function mobileStartup(browser) {
           formats:['7z'],codepages:[{value:'',label:'自动'}],extractOnly:[]}});
         return route.abort();
       });
-      await page.addInitScript(scenario => {
-        localStorage.setItem('com.yu.yuzip.hostTheme','dark');
-        if (scenario === 'fixed') localStorage.setItem('com.yu.yuzip.theme','light');
+      await page.addInitScript(({scenario,fixed,host}) => {
+        localStorage.setItem('com.yu.yuzip.hostTheme',fixed ? host : 'dark');
+        if (fixed) localStorage.setItem('com.yu.yuzip.theme',fixed);
         window.calls = [];
         window.flutter_inappwebview = {
           _platformReady:true,
@@ -50,16 +53,16 @@ module.exports = async function mobileStartup(browser) {
             if (name !== 'getPlatformConfig') return null;
             if (scenario === 'slow') await new Promise(resolve => { window.finishTheme = resolve; });
             if (scenario === 'failed') throw Error('bridge unavailable');
-            return reply({theme:'light'});
+            return reply({theme:host});
           }
         };
         requestAnimationFrame(function sample() {
           if (!document.getElementById('theme-toggle')?.getClientRects().length) return requestAnimationFrame(sample);
           window.firstTheme = document.documentElement.dataset.theme;
         });
-      },scenario);
+      },{scenario,fixed,host});
       await page.goto('http://mobile.test/index.html',{waitUntil:'commit'});
-      const fixed = scenario === 'fixed', modern = version.startsWith('1.36.') && !fixed;
+      const modern = version.startsWith('1.36.') && !fixed;
       // 主模块尚未返回时，原生桥已经初始化。固定模式不发起主题请求。
       // WebKit 在主脚本暂停时不一定刷新动画帧，先确认已进入新文档，再独立检查桥接调用。
       await page.locator('link[rel=stylesheet]').waitFor({state:'attached'});
@@ -67,11 +70,11 @@ module.exports = async function mobileStartup(browser) {
         fixed ? 1 : 2, {polling:25});
       assert.equal(await page.getAttribute('html','data-starting'),modern ? 'mobile' : 'window');
       const color = await page.evaluate(() => getComputedStyle(document.documentElement).backgroundColor);
-      assert.equal(color,modern ? 'rgba(0, 0, 0, 0)' : fixed ? 'rgb(244, 246, 250)' : 'rgb(11, 18, 32)');
+      assert.equal(color,modern ? 'rgba(0, 0, 0, 0)' : fixed === 'light' ? 'rgb(244, 246, 250)' : 'rgb(11, 18, 32)');
       release();
       await page.waitForFunction(() => !!window.firstTheme);
       assert.equal(await page.evaluate(() => window.firstTheme),
-        ['slow','failed'].includes(scenario) ? 'dark' : 'light',version + '/' + scenario);
+        fixed || (['slow','failed'].includes(scenario) ? 'dark' : 'light'),version + '/' + scenario);
       assert.notEqual(await page.evaluate(() => getComputedStyle(document.documentElement).backgroundColor),'rgba(0, 0, 0, 0)');
       if (scenario === 'slow') {
         await page.locator('#tab-create').click();

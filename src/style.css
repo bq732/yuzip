@@ -133,8 +133,8 @@
 :root:not([data-theme-mode="auto"]) .half-disc{display:none}
 @media(max-width:640px){.topbar:has(#theme-toggle){position:static}}
 
-/* 首帧的隐藏与嵌入窗口底色在 index.html 里先于外部样式生效。 */
-html[data-starting="window"] { background:var(--bg); color:var(--muted) }
+/* 底色已由入口绘制，玻璃背景与正文使用相同的渐变。 */
+html[data-starting][data-theme][data-ui-style=glass] { background-image:var(--wave),var(--sky) }
 html[data-starting]::before {
   content:"正在加载雨压缩…"; position:fixed; inset:0; display:grid; place-items:center;
   font:14px system-ui,sans-serif; visibility:hidden; animation:startup-wait 0s .6s forwards;
