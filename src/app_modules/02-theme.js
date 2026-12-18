@@ -1,5 +1,5 @@
 // —— 职责：飞牛主题同步与固定偏好 ——
-// 跟随模式先用外层窗口的底色，飞牛返回的主题始终优先。
+// 跟随模式先读取当前飞牛窗口，SDK 返回的主题始终优先。
 const themeChoices = {
   auto: ['跟随系统', 'M17.45 12a5.45 5.45 0 1 1-10.9 0 5.45 5.45 0 1 1 10.9 0ZM3 9A9.5 9.5 0 0 1 19 5.6M19 2.3v3.6h-3.6M21 15a9.5 9.5 0 0 1-16 3.4M5 21.7v-3.6h3.6'],
   dark: ['固定深色', 'M20 15A9 9 0 0 1 9 3a9 9 0 1 0 11 12Z'],
@@ -7,31 +7,56 @@ const themeChoices = {
 };
 const themeKey = 'com.yu.yuzip.theme';
 const hostThemeKey = 'com.yu.yuzip.hostTheme';
+const hostFrame = window.startupFrame;
+delete window.startupFrame;
 let themeMode = 'auto', hostTheme = null, themeSeq = 0;
 try {
   const saved = localStorage.getItem(themeKey);
   if (Object.hasOwn(themeChoices, saved)) themeMode = saved;
 } catch {}
+function backgroundRGBA(color) {
+  if (/^rgba?\(/.test(color)) return color.match(/[\d.]+/g).map(Number);
+  // 浏览器可能保留 color(srgb …)、oklch(…) 等写法。只转换 CSS 色值，不读取页面像素。
+  if (!color || !CSS.supports('color', color)) return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 1;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.fillStyle = color;
+  ctx.fillRect(0, 0, 1, 1);
+  const [r,g,b,a] = ctx.getImageData(0, 0, 1, 1).data;
+  return [r,g,b,a / 255];
+}
+function frameTheme(frame) {
+  // 飞牛桌面的 html.class 与当前主题可能不同。以下 DOM 仅用于首屏，移动端可能没有这些节点。
+  const mode = frame.ownerDocument.body?.getAttribute('theme-mode');
+  if (mode === 'dark' || mode === 'light') return mode;
+
+  // 底板和内容区是兄弟节点。限定到当前窗口，避免读到其他应用或桌面背景。
+  const shell = frame.closest('.trim-ui__app-layout--window');
+  const backdrop = shell?.querySelector(':scope > .trim-ui__app-layout--background');
+  let remaining = 1, brightness = 0, scheme;
+  for (let el = backdrop || frame; el; el = el.parentElement || el.getRootNode().host) {
+    const style = getComputedStyle(el);
+    const declared = style.colorScheme?.replace(/\bonly\b/g, '').trim();
+    if (!scheme && (declared === 'dark' || declared === 'light')) scheme = declared;
+    const rgba = backgroundRGBA(style.backgroundColor);
+    if (!rgba) break;
+    const [r,g,b,a = 1] = rgba;
+    brightness += remaining * a * (0.299*r + 0.587*g + 0.114*b);
+    remaining *= 1 - a;
+    // 即使后面一层全黑或全白也不改变判断时，不必继续查找。
+    if (brightness >= 128) return 'light';
+    if (brightness + 255 * remaining < 128) return 'dark';
+    if (el === shell || style.backgroundImage !== 'none') break;
+  }
+  return scheme;
+}
 function initialTheme() {
-  // iframe 经常是透明的。按从近到远的顺序叠加半透明底色，遇到实色即停止。
   try {
-    let remaining = 1, brightness = 0, scheme;
-    for (let el = window.frameElement; el; el = el.parentElement || el.getRootNode().host) {
-      const style = getComputedStyle(el);
-      const declared = style.colorScheme?.replace(/\bonly\b/g, '').trim();
-      if (!scheme && (declared === 'dark' || declared === 'light')) scheme = declared;
-      const color = style.backgroundColor;
-      if (!/^rgba?\(/.test(color)) break;
-      const [r,g,b,a = 1] = color.match(/[\d.]+/g).map(Number);
-      brightness += remaining * a * (0.299*r + 0.587*g + 0.114*b);
-      remaining *= 1 - a;
-      // 即使后面一层全黑或全白也不改变判断时，不必继续查找。
-      if (brightness >= 128) return 'light';
-      if (brightness + 255 * remaining < 128) return 'dark';
-      if (style.backgroundImage !== 'none') break;
-    }
-    if (scheme) return scheme;
-  } catch { /* 无法读取外层窗口时仍可直接启动。 */ }
+    const mode = hostFrame && frameTheme(hostFrame);
+    if (mode) return mode;
+  } catch { /* 宿主不可访问时仍可直接启动。 */ }
   try { if (localStorage.getItem(hostThemeKey) === 'dark') return 'dark'; } catch {}
   return 'light';
 }

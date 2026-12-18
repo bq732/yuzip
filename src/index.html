@@ -8,6 +8,8 @@
   html[data-starting] body { display:none }
   html:root[data-starting="frame"] { background:transparent; color-scheme:var(--frame-scheme,light dark) }
   html[data-starting="window"]:not([data-theme]) { background:Canvas; color:CanvasText; color-scheme:light dark }
+  html[data-starting="window"][data-theme="dark"] { color-scheme:dark }
+  html[data-starting="window"][data-theme="light"] { color-scheme:light }
 </style>
 <link rel="modulepreload" href="vendor/trimjs.js">
 <link rel="modulepreload" href="app.js">
@@ -15,10 +17,19 @@
   (() => {
     const root = document.documentElement;
     if (window === window.top) root.dataset.starting = 'window';
-    else if (window.frameElement) {
-      // 模块加载前先匹配内外画布，具体主题由主题模块单独选择。
-      const scheme = getComputedStyle(window.frameElement).colorScheme;
-      if (scheme) root.style.setProperty('--frame-scheme', scheme);
+    else {
+      try {
+        // WebKit 跨域读取 frameElement 即使返回 null 也会报错。只探测一次，供主题模块复用。
+        const origin = location.ancestorOrigins?.[0];
+        if (!origin || (origin !== 'null' && origin === window.origin)) {
+          const frame = window.frameElement;
+          if (frame) {
+            window.startupFrame = frame;
+            const scheme = getComputedStyle(frame).colorScheme;
+            if (scheme) root.style.setProperty('--frame-scheme', scheme);
+          }
+        }
+      } catch { /* 外层不可读也要继续初始化。 */ }
     }
     try {
       for (const key of ['navStyle', 'uiStyle']) {
@@ -27,6 +38,11 @@
       }
       const mode = localStorage.getItem('com.yu.yuzip.theme');
       if (mode === 'dark' || mode === 'light') root.dataset.theme = mode;
+      else if (root.dataset.starting === 'window') {
+        // 独立 WebView 没有外层底板。模块加载期间先沿用飞牛确认过的主题。
+        const cached = localStorage.getItem('com.yu.yuzip.hostTheme');
+        if (cached === 'dark' || cached === 'light') root.dataset.theme = cached;
+      }
     } catch {}
 
     // 与模块并行。即使旧模板加载新模块失败，也能独立发现升级并保留文件关联参数。

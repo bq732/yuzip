@@ -35,7 +35,7 @@ const path = require('node:path');
       if (sizeLimit) assert.match(text,/绕过体积上限.*占满磁盘/);
       else assert.doesNotMatch(text,/绕过体积上限|占满磁盘|继续解压|取消解压/);
     };
-    let configGate, moduleGate, failConfig = false, configReads = 0, rootReads = 0;
+    let configGate, moduleGate, heldVersion = 0, failConfig = false, configReads = 0, rootReads = 0;
     const settings = {deleteOriginal:true,defaultFormat:'7z',protectResources:true,pairVolumes:true};
     const grants = new Set(), files = new Set(), shared = new Set(['/vol1/shared']), asked = [];
     let admin = false, denyDelete = false, deleteChecks = 0;
@@ -123,9 +123,9 @@ const path = require('node:path');
       if (name === 'index.html' && moduleGate) {
         // 使用独立模块地址，防止 WebKit 直接使用上一页已解析的模块。
         const html = require('node:fs').readFileSync('src/index.html','utf8');
-        return r.fulfill({contentType:'text/html', body:html.replaceAll('"app.js"','"app.js?v=held"')});
+        return r.fulfill({contentType:'text/html', body:html.replaceAll('"app.js"',`"app.js?held=${++heldVersion}"`)});
       }
-      if (name === 'app.js' && url.searchParams.get('v') === 'held') await moduleGate;
+      if (name === 'app.js' && url.searchParams.has('held')) await moduleGate;
       if (name === 'host.html') {
         const background = url.searchParams.has('dark') ? '#101827' :
           url.searchParams.has('light') ? '#f2f5fb' : url.searchParams.has('clear') ? 'transparent' : '#ff0044';
@@ -283,6 +283,71 @@ const path = require('node:path');
       assert.equal(await app.evaluate(() => window.firstFrame[0]),expected,query);
     }
     console.log('PASS nonblocking first frame, outer backgrounds, translucent layers, scheme fallback and repeated opens');
+    // 飞牛桌面的底板和内容区是兄弟节点。根节点的 class、其他窗口、设备和缓存都可能不匹配。
+    let desktop;
+    await page.route('http://yuzip.test/fnos.html', r => r.fulfill({contentType:'text/html',body:desktop}));
+    for (const [width, mode, plate, expected] of [
+      [1280,'dark','#fff','dark'], [390,'light','#0c0c0d','light'],
+      [1280,'','#0c0c0d','dark'], [390,'auto','#fff','light'],
+      [390,'','color(srgb 0 0 0)','dark'], [1280,'','oklch(1 0 0)','light']
+    ]) {
+      const other = expected === 'dark' ? 'light' : 'dark';
+      const wrong = other === 'dark' ? '#000' : '#fff';
+      await page.setViewportSize({width,height:800});
+      await page.emulateMedia({colorScheme:other});
+      await page.evaluate(value => localStorage.setItem('com.yu.yuzip.hostTheme',value),other);
+      desktop = `<!doctype html><html class="${other}"><style>
+        body{margin:0;background:${wrong}}
+        .trim-ui__app-layout--window{position:relative;isolation:isolate}
+        .trim-ui__app-layout--background{position:absolute;inset:0;z-index:-1}
+        iframe{display:block;width:100vw;height:100vh;border:0}
+        </style><body ${mode ? 'theme-mode="'+mode+'"' : ''}>
+        <div class="trim-ui__app-layout--window">
+          <div class="trim-ui__app-layout--background" style="background:${wrong}"></div>
+        </div>
+        <div class="trim-ui__app-layout--window">
+          <div class="trim-ui__app-layout--background" style="background:${plate}"></div>
+          <div class="trim-ui__app-layout--body-active"><div>
+            <iframe name="app" src="index.html?startup&slowHost${width < 640 ? '&mobileHost=1' : ''}"></iframe>
+          </div></div>
+        </div>`;
+      await page.goto('http://yuzip.test/fnos.html');
+      const app = page.frame({name:'app'});
+      await app.waitForFunction(() => !!window.firstFrame && window.reads?.length);
+      assert.equal(await app.evaluate(() => window.firstFrame[0]),expected,[width,mode,plate].join(' '));
+      assert.equal(await app.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme')),other);
+      await app.evaluate(theme => window.reads.forEach(resolve => resolve({theme})),other);
+      await app.waitForFunction(theme => document.documentElement.dataset.theme === theme,other);
+    }
+    console.log('PASS fnOS body theme, window-specific sibling backdrop, modern CSS colors and SDK correction');
+    await page.setViewportSize({width:390,height:844});
+    // 独立 WebView 没有 frameElement。分别暂停脚本和 SDK，检查加载中、第一帧和最终确认的主题。
+    for (const cached of ['dark','light']) {
+      const actual = cached === 'dark' ? 'light' : 'dark';
+      await page.emulateMedia({colorScheme:actual});
+      await page.evaluate(value => localStorage.setItem('com.yu.yuzip.hostTheme',value),cached);
+      moduleGate = new Promise(resolve => { releaseModule = resolve; });
+      await page.goto('http://yuzip.test/index.html?startup&mobileHost=1&slowHost',{waitUntil:'commit'});
+      await page.waitForFunction(() => document.querySelector('link[rel=stylesheet]')?.sheet &&
+        document.documentElement.dataset.starting === 'window');
+      assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme),cached);
+      releaseModule();
+      moduleGate = null;
+      await initial([cached,'flat','glass','glass']);
+      await page.evaluate(theme => window.reads.forEach(resolve => resolve({theme})),actual);
+      await page.waitForFunction(theme => document.documentElement.dataset.theme === theme,actual);
+      assert.equal(await page.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme')),actual);
+    }
+    await page.route('http://other.test/mobile.html', r => r.fulfill({contentType:'text/html',
+      body:'<body theme-mode="dark"><iframe name="app" src="http://yuzip.test/index.html?startup&mobileHost=1&slowHost"></iframe>'}));
+    await page.goto('http://other.test/mobile.html');
+    const isolated = page.frame({name:'app'});
+    await isolated.waitForFunction(() => !!window.firstFrame && window.reads?.length);
+    assert(await isolated.evaluate(() => window.parent !== window &&
+      !document.documentElement.style.getPropertyValue('--frame-scheme')));
+    await isolated.evaluate(() => window.reads.forEach(resolve => resolve({theme:'dark'})));
+    await isolated.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
+    console.log('PASS standalone mobile startup, slow SDK and cross-origin iframe');
     // 外层为红色，只用于首帧；飞牛返回浅色时以飞牛为准。
     await page.goto('http://yuzip.test/host.html');
     const frame = page.frame({name:'app'});
@@ -529,11 +594,14 @@ const path = require('node:path');
     await page.addInitScript(() => {
       Object.defineProperty(navigator,'userAgent',{value:'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148'});
     });
+    // 明确从浅色切换到深色，独立于前面的首屏用例最终使用的设备外观。
+    await page.emulateMedia({colorScheme:'light'});
     await page.goto('http://yuzip.test/index.html?mobileHost=1',{waitUntil:'networkidle'});
     assert.equal(await mode(),'dark');
-    await page.evaluate(() => { window.mode='light'; });
+    const beforeSwitch = await page.evaluate(() => { window.mode='light'; return window.themeReads; });
     await page.emulateMedia({colorScheme:'dark'});
-    await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
+    await page.waitForFunction(before => window.themeReads > before &&
+      document.documentElement.dataset.theme === 'light',beforeSwitch);
     await page.emulateMedia({colorScheme:'light'});
     await page.emulateMedia({colorScheme:'dark'});
     await page.waitForTimeout(450);
