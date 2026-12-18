@@ -850,14 +850,19 @@ $('alert-ok').onclick = () => {
 
 // 按到达顺序排队，避免后到者覆盖回调导致串任务
 const confirmQueue = createCallbackQueue((item) => {
-  $('size-confirm-title').textContent = item.title || '体积超限提醒';
-  $('size-confirm-ok').textContent = item.action || '继续解压';
-  $('size-confirm-cancel').textContent = item.title ? '取消' : '取消解压';
+  $('size-confirm-title').textContent = item.title;
+  $('size-confirm-ok').textContent = item.action;
+  $('size-confirm-cancel').textContent = item.cancel;
   $('size-confirm-message').textContent = item.message;
+  const hint = $('size-confirm-hint');
+  hint.textContent = item.hint;
+  hint.hidden = !item.hint;
   openModal('size-confirm-modal', '#size-confirm-ok');
 });
-function showConfirm(message, onOk, onCancel, title, action) {
-  confirmQueue.push({ title, action, message: message || '', onOk: onOk || null, onCancel: onCancel || null });
+function showConfirm(message, onOk, {
+  title = '确认操作', action = '确认', cancel = '取消', hint = '', onCancel = null
+} = {}) {
+  confirmQueue.push({ title, action, cancel, hint, message: message || '', onOk, onCancel });
 }
 
 function settleConfirm(which) {
@@ -1106,7 +1111,8 @@ function renderAuthorizations(result) {
       button.onclick = () => showConfirm(
         (personal ? '撤销这项个人授权？若上级目录或应用仍有授权，此目录仍可访问。' :
           '撤销这项共享授权将影响所有使用雨压缩的账号。') + '不会删除文件。\n' + path,
-        () => loadAuthorizations(path, !personal), null, personal ? '撤销个人授权' : '撤销共享授权', '撤销授权');
+        () => loadAuthorizations(path, !personal),
+        { title: personal ? '撤销个人授权' : '撤销共享授权', action: '撤销授权' });
       row.append(button);
     }
     list.append(row);
@@ -2238,7 +2244,7 @@ const TASK_ACTIONS = {
   },
   confirm: {
     cls: 'ghost task-confirm', text: '查看并确认',
-    onclick: j => () => retrySizeConfirm(j.id, j.error),
+    onclick: j => () => showSizeConfirm(j.id, j.error),
   },
   stop: {
     cls: 'ghost danger task-stop', text: '停止任务',
@@ -2584,9 +2590,7 @@ async function refreshTasks() {
           retryPasswordJob(j.id, j.kind);
         } else if (j.needConfirm && !j.ok) {
           rememberJob(j.id);
-          showConfirm(j.error,
-            () => resolveSizeConfirm(j.id, 'continued'),
-            () => resolveSizeConfirm(j.id, 'cancelled'));
+          showSizeConfirm(j.id, j.error);
         } else if (firstTaskSync && !jobParams.has(j.id)) {
           // 仅跳过首刷时的普通历史任务提示
           rememberJob(j.id);
@@ -2659,11 +2663,13 @@ async function resolveSizeConfirm(id, action) {
     toast('处理失败: ' + e.message);
   }
 }
-function retrySizeConfirm(id, message) {
-  
+function showSizeConfirm(id, message) {
   showConfirm(message || '该任务解压体积超过上限，是否继续解压？',
-    () => resolveSizeConfirm(id, 'continued'),
-    () => resolveSizeConfirm(id, 'cancelled'));
+    () => resolveSizeConfirm(id, 'continued'), {
+      title: '体积超限提醒', action: '继续解压', cancel: '取消解压',
+      hint: '继续解压将绕过体积上限，但压缩比异常与不安全路径仍会被拦截。超大文件可能占满磁盘，请确认空间充足。',
+      onCancel: () => resolveSizeConfirm(id, 'cancelled')
+    });
 }
 
 function anyActiveJobs(jobs) {
@@ -2767,7 +2773,7 @@ async function loadRecoveries(notify = false) {
             showAlert('已恢复 ' + r.paths.length + ' 个旧文件',r.paths.slice(0,100).join('\n'));
           } catch (e) { showAlert('恢复未完成', e.message); }
           finally { loadRecoveries(); }
-        },null,'核对恢复清单','恢复旧文件');
+        }, { title: '核对恢复清单', action: '恢复旧文件' });
       list.appendChild(btn);
     }
     if (items.length && notify) toast('发现待恢复的旧文件，请在任务页核对');

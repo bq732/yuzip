@@ -10,7 +10,17 @@ const path = require('node:path');
     page.setDefaultTimeout(8000);
     const errors = [];
     let paged = false, recovered = false, taskRows = [];
-    let submitted, browsed = 0, rejectStyle = false;
+    let submitted, browsed = 0, rejectStyle = false, failConfirmOnce = false;
+    const checkConfirmation = async (title, action, sizeLimit = false) => {
+      await page.waitForSelector('#size-confirm-modal:visible');
+      assert.equal(await page.textContent('#size-confirm-title'),title);
+      assert.equal(await page.textContent('#size-confirm-ok'),action);
+      assert.equal(await page.textContent('#size-confirm-cancel'),sizeLimit ? '取消解压' : '取消');
+      assert.equal(await page.isVisible('#size-confirm-hint'),sizeLimit);
+      const text = await page.textContent('#size-confirm-modal');
+      if (sizeLimit) assert.match(text,/绕过体积上限.*占满磁盘/);
+      else assert.doesNotMatch(text,/绕过体积上限|占满磁盘|继续解压|取消解压/);
+    };
     let configGate, failConfig = false, configReads = 0, rootReads = 0;
     const settings = {deleteOriginal:true,defaultFormat:'7z',protectResources:true,pairVolumes:true};
     const grants = new Set(), files = new Set(), shared = new Set(['/vol1/shared']), asked = [];
@@ -53,6 +63,10 @@ const path = require('node:path');
         }
         if (name === 'api/jobs') obj.jobs = taskRows;
         if (name === 'api/resolve-confirm') {
+          if (failConfirmOnce) {
+            failConfirmOnce = false;
+            return r.fulfill({status:503,json:{ok:false,error:'稍后重试'}});
+          }
           obj.id = 'continued';
           taskRows = [{id:obj.id,kind:'extract',done:true,ok:false,needPassword:true,state:'waiting'}];
         }
@@ -417,6 +431,7 @@ const path = require('node:path');
     assert.deepEqual(submitted.selection,{id:'page-ref',ids:[200,3100],exclude:true});
     await page.click('#tab-tasks');
     await page.click('#restore-list button');
+    await checkConfirmation('核对恢复清单','恢复旧文件');
     assert.equal(recovered,false);
     await page.click('#size-confirm-ok');
     await page.waitForSelector('#alert-modal:not([hidden])');
@@ -530,12 +545,14 @@ const path = require('node:path');
     await page.fill('#grant-path','/vol1/手动共享');
     await page.click('#grant-shared');
     await page.getByRole('button',{name:'撤销共享授权 /vol1/手动共享',exact:true}).click();
+    await checkConfirmation('撤销共享授权','撤销授权');
     await page.click('#size-confirm-ok');
     await page.waitForSelector('#grant-refresh:enabled');
     assert(!shared.has('/vol1/手动共享') && shared.has('/vol1/公共'));
     assert.equal(await page.evaluate(()=>document.body.scrollWidth-document.body.clientWidth),0);
     const revoke = page.getByRole('button',{name:'撤销授权 /vol1/u/abc',exact:true});
     await revoke.click();
+    await checkConfirmation('撤销个人授权','撤销授权');
     await page.click('#size-confirm-cancel');
     assert(grants.has('/vol1/u/abc'));
     await revoke.click();
@@ -626,7 +643,21 @@ const path = require('node:path');
     await page.waitForFunction(()=>document.querySelector('[data-id=outer] .task-status')?.textContent==='完成');
     assert.match(await page.textContent('#toast'),/任务完成.*外包/);
     taskRows = [{...waiting,id:'size',needConfirm:true,error:'体积超限'}];
+    recovered = false;
+    failConfirmOnce = true;
     await page.reload({waitUntil:'networkidle'});
+    await checkConfirmation('体积超限提醒','继续解压',true);
+    // 在超限窗口尚未关闭时排入普通确认，消息、按钮和说明都要随队列切换。
+    await page.locator('#restore-list button').evaluate(btn => btn.click());
+    await checkConfirmation('体积超限提醒','继续解压',true);
+    await Promise.all([page.waitForResponse('**/api/resolve-confirm'),page.click('#size-confirm-ok')]);
+    await checkConfirmation('核对恢复清单','恢复旧文件');
+    await page.click('#size-confirm-cancel');
+    assert.equal(recovered,false);
+    await page.click('#tab-tasks');
+    await page.click('[data-id=size] .task-confirm');
+    await checkConfirmation('体积超限提醒','继续解压',true);
+    console.log('PASS size warning isolated from recovery and permission confirmations, queue and retry');
     await page.click('#size-confirm-ok');
     await page.waitForSelector('#pwd-modal:visible');
     await page.click('#pwd-cancel');

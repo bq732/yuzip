@@ -391,15 +391,15 @@
   </div>
 </div>
 
-<!-- 体积确认 -->
+<!-- 操作确认 -->
 <div class="modal" id="size-confirm-modal" hidden>
-  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="size-confirm-title">
-    <h3 id="size-confirm-title">体积超限提醒</h3>
+  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="size-confirm-title" aria-describedby="size-confirm-message size-confirm-hint">
+    <h3 id="size-confirm-title">确认操作</h3>
     <p class="muted" id="size-confirm-message"></p>
-    <p class="hint">继续解压将绕过体积上限，但压缩比异常与不安全路径仍会被拦截。超大文件可能占满磁盘，请确认空间充足。</p>
+    <p class="hint" id="size-confirm-hint" hidden></p>
     <div class="modal-actions">
-      <button id="size-confirm-cancel" class="ghost" type="button">取消解压</button>
-      <button id="size-confirm-ok" class="primary" type="button">继续解压</button>
+      <button id="size-confirm-cancel" class="ghost" type="button">取消</button>
+      <button id="size-confirm-ok" class="primary" type="button">确认</button>
     </div>
   </div>
 </div>
