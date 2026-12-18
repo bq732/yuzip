@@ -261,7 +261,7 @@ python3 tools/tests-uninstall.py
 ```
 src/                 应用源码
   server.py          后端兼容入口，转发模块属性读写
-  yuzip_server/      Python 后端包，由 __init__.py 注册模块和依赖
+  yuzip_server/      Python 后端包，config + 19 个职责模块，由 __init__.py 注册模块和依赖（下列为代表模块）
     commit.py        解压暂存、目标检查、提交与回滚
     settings.py      用户设置、密码候选、自动匹配缓存和加密成员验证
     batch.py         批次密码复用、分卷配对与任务调度

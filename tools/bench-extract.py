@@ -92,6 +92,8 @@ def main():
     ap.add_argument("--save-baseline", help="把本次耗时写入基线 JSON（如 baseline.json）")
     ap.add_argument("--max-regress", type=float, default=0.5,
                     help="允许的耗时回退比例（默认 0.5 即 1.5 倍）")
+    ap.add_argument("--max-cpu-regress", type=float, default=5.0,
+                    help="允许的 CPU 时间回退比例（默认 5.0；CPU 不受共享 runner 的 IO/调度抖动影响，比 wall-clock 稳定）")
     ap.add_argument("--one", nargs=3, metavar=("NAME", "ARCHIVE", "DEST"),
                     help=argparse.SUPPRESS)
     ap.add_argument("--params", default="{}", help=argparse.SUPPRESS)
@@ -153,19 +155,27 @@ def main():
         status = 1
     if args.save_baseline:
         with open(args.save_baseline, "w", encoding="utf-8") as fh:
-            json.dump({k: {"seconds": v["seconds"]} for k, v in results.items()}, fh,
-                      indent=2, sort_keys=True)
+            json.dump({k: {m: v[m] for m in ("seconds", "cpu", "child_cpu")}
+                       for k, v in results.items()}, fh, indent=2, sort_keys=True)
     if args.baseline:
         with open(args.baseline, encoding="utf-8") as fh:
             base = json.load(fh)
         for name, cur in results.items():
             if name not in base:
                 continue
-            limit = base[name]["seconds"] * (1 + args.max_regress)
-            if cur["seconds"] > limit:
-                print("REGRESSION %-12s %.3fs > %.3fs (baseline %.3fs)"
-                      % (name, cur["seconds"], limit, base[name]["seconds"]), file=sys.stderr)
-                status = 1
+            # wall-clock 受共享 runner 抖动影响，放宽阈值只拦数量级退化；
+            # CPU 时间（Python 自身 + 7z 子进程）不受 IO/调度抖动影响，作为更严的守卫。
+            # 旧基线可能只有 seconds，缺字段时跳过该项，保持向后兼容。
+            checks = [("seconds", args.max_regress)]
+            for key in ("cpu", "child_cpu"):
+                if key in base[name] and base[name][key] > 0:
+                    checks.append((key, args.max_cpu_regress))
+            for key, maxr in checks:
+                limit = base[name][key] * (1 + maxr)
+                if cur[key] > limit:
+                    print("REGRESSION %-12s %s %.3f > %.3f (baseline %.3f, max-regress %s)"
+                          % (name, key, cur[key], limit, base[name][key], maxr), file=sys.stderr)
+                    status = 1
     return status
 
 

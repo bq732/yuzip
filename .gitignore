@@ -11,6 +11,7 @@ workdir/extract*/
 
 # 本地临时文件
 /tmp/
+.tmp-*/
 *.log
 *.pid
 src/passwords.json.key
