@@ -1,0 +1,252 @@
+"""飞牛下载联动回归。模拟下载器接口，使用真实队列和解压器，不访问 NAS。"""
+import os
+from pathlib import Path
+import subprocess
+import tarfile
+import time
+import unittest
+from unittest.mock import patch
+import zipfile
+
+import testlib
+
+ROOT = Path(testlib.make_root("yuzip-download-"))
+testlib.isolate(str(ROOT / "var"), str(Path(__file__).resolve().parents[1] / "src"))
+os.environ.update(YUZIP_DEV_NO_ACL="1", TRIM_API_TOKEN="")
+import server
+from yuzip_server import acl, downloads as dl, download_sources as api, jobs
+
+testlib.require_7z(server)
+testlib.allow_test_root(server, ROOT)
+
+
+class DownloadTest(unittest.TestCase):
+    def setUp(self):
+        self.uid = str(1000 + len(list(ROOT.glob("user*"))))
+        self.folder = ROOT / ("user" + self.uid)
+        self.source = self.folder / "input"
+        self.output = self.folder / "out"
+        self.sub = self.source / "sub"
+        self.sub.mkdir(parents=True)
+        self.output.mkdir()
+        self.rows = []
+        self.cloud = []
+        self.files = []
+        self.cli = patch.object(api, "fncli", side_effect=self.request)
+        self.cli.start()
+        self.addCleanup(self.cli.stop)
+        self.action("connect", code="fake-test")
+
+    def request(self, uid, *args):
+        self.assertEqual(self.uid, uid)
+        if args[0] == "login":
+            return {"uid": int(uid), "token_persisted": True, "refresh_token_persisted": True}
+        if args == ("download", "ls"):
+            return {"tasks": self.rows}
+        if args[:2] == ("download", "files"):
+            return self.files
+        if args[0] == "baidu-netdisk":
+            self.assertEqual(args[1:7], ("task", "list", "--transfer", "download", "--state", "completed"))
+            return {"list": self.cloud}
+        if args != ("logout",):
+            raise AssertionError(args)
+
+    def action(self, action, **args):
+        return dl.download_action(self.uid, dict(action=action, **args))
+
+    def add(self, provider="fnos", recursive=False, dest=""):
+        return self.action("save", source=str(self.source), dest=str(dest), provider=provider,
+                           recursive=recursive)["rules"][-1]["id"]
+
+    def archive(self, folder, name="test.zip"):
+        path = folder / name
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("sample.txt", "test")
+        return path
+
+    def report(self, path, **extra):
+        row = dict(id=len(self.rows)+1, state="complete", type="aria2", save_dir=str(path.parent),
+                   name=path.name, total_size=path.stat().st_size)
+        row.update(extra)
+        self.rows.append(row)
+
+    def test_in_place_and_recursion(self):
+        server.update_settings({"deleteOriginal": True}, self.uid)
+        self.report(self.archive(self.source, "old.zip"))
+        rid = self.add(recursive=True)
+        path = self.archive(self.sub)
+        self.report(path)
+        self.action("check", id=rid)
+        for _ in range(200):
+            pending = jobs.list_jobs(self.uid)
+            if pending and pending[0]["done"]:
+                break
+            time.sleep(.05)
+        self.assertEqual(len(pending), 1)
+        self.assertTrue(pending[0]["ok"], pending[0])
+        self.assertEqual((self.sub / "test/sample.txt").read_text(), "test")
+        self.assertTrue(path.exists())
+        self.assertFalse((self.source / "old").exists())
+        self.assertFalse(dl.download_action("2000", {"action":"list"})["rules"])
+        self.assertNotIn("seen", self.action("list")["rules"][0])
+        self.assertNotIn("fake-test", Path(dl._download_store(self.uid)).read_text())
+
+    def test_completed_only_no_scan(self):
+        rid = self.add()
+        path = self.archive(self.source)
+        self.report(path, state="pausedDL")
+        self.report(path, state="downloading")
+        self.report(path, state="failed")
+        self.report(path, error_code=7)
+        self.report(path, total_size=5)
+        self.report(self.archive(self.sub))
+        other = self.folder / "input2"
+        other.mkdir()
+        self.report(self.archive(other))
+        self.report(path, name="../input/test.zip")
+        self.report(path, uid=999)
+        self.archive(self.source, "unreported.zip")
+        with patch.object(os, "listdir", side_effect=AssertionError("禁止扫描")), patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            submit.assert_not_called()
+            self.rows[0]["state"] = "complete"
+            self.action("check", id=rid)
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(path))
+
+    def test_baidu_and_dedup(self):
+        rid = self.add("baidu", True, self.output)
+        path = self.archive(self.sub)
+        size = path.stat().st_size
+        for i, status in enumerate([0, 1, 3, 4, 6, 5]):
+            self.cloud.append(dict(id=str(i+1), name=path.name, savePath=str(path), size=size,
+                                   currentSize=size-1 if status == 5 else size, status=status))
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            submit.assert_not_called()
+            self.cloud[-1].update(currentSize=size)
+            self.action("check", id=rid)
+            self.cloud.reverse()
+            self.action("check", id=rid)
+            self.cloud.append(dict(self.cloud[0], id="duplicate"))
+            self.action("check", id=rid)
+            submit.assert_called_once()
+            params = submit.call_args.args[2]
+            self.assertEqual(params["dest"], str(self.output))
+            self.assertTrue(params["autoRename"] and params["options"]["keepOriginal"])
+            self.assertFalse(params["overwrite"])
+
+    def test_pause_resume_and_failure(self):
+        rid = self.add(recursive=True)
+        with self.assertRaises(ValueError):
+            self.action("save", source=str(self.sub), provider="fnos")
+        self.action("pause", id=rid)
+        self.report(self.archive(self.source))
+        self.action("resume", id=rid)
+        self.report(self.archive(self.source, "new.zip"))
+        with patch.object(api, "fncli", side_effect=ValueError("断线")):
+            self.assertIn("断线", self.action("check", id=rid)["rules"][0]["error"])
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            submit.assert_called_once()
+        self.assertEqual(self.action("remove", id=rid)["rules"], [])
+
+    def test_bt_files_and_recheck(self):
+        rid = self.add(recursive=True)
+        path = self.archive(self.sub)
+        self.report(path, type="qbt", save_dir=str(self.source), state="pausedUP")
+        self.files = [dict(name="sub/test.zip", size=path.stat().st_size, priority=p, progress=v)
+                      for p, v in [(0,1), (1,0.9)]]
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            submit.assert_not_called()
+            self.files.append(dict(self.files[0], priority=1))
+            self.rows[0]["id"] = 2
+            self.action("check", id=rid)
+            submit.assert_called_once()
+            params = submit.call_args.args[2]
+            path.rename(path.with_suffix(".old"))
+            self.archive(self.sub)
+            with self.assertRaisesRegex(ValueError, "变化"):
+                server.do_extract({}, params)
+
+    def test_acl_and_links(self):
+        rid = self.add()
+        path = self.archive(self.source)
+        symlink = self.source / "link.zip"
+        symlink.symlink_to(path)
+        bad = self.source / "tail.zip"
+        bad.write_bytes(path.read_bytes()[:-5])
+        self.report(symlink)
+        self.report(bad)
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            self.report(path)
+            with patch.object(acl, "acl_denied", return_value=True):
+                self.action("check", id=rid)
+            submit.assert_not_called()
+
+    def test_wrong_user(self):
+        with patch.object(api, "fncli", return_value={"uid": "999", "token_persisted": True,
+                                                     "refresh_token_persisted": True}):
+            with self.assertRaises(ValueError):
+                self.action("connect", code="dummy")
+        self.assertFalse(self.action("list")["connected"])
+
+    def test_folder_task_children(self):
+        rid = self.add("baidu", True)
+        path = self.archive(self.sub)
+        size = path.stat().st_size
+        self.cloud.append(dict(id="folder", status=5, count=2))
+        def mock(uid, *args):
+            if args[:3] == ("baidu-netdisk", "task", "info"):
+                self.assertEqual(args[3], "folder")
+                return {"list": [dict(name=path.name, savePath=str(self.sub), size=size,
+                                      currentSize=size, status=state) for state in (5, 6)]}
+            return self.request(uid, *args)
+        with patch.object(api, "fncli", side_effect=mock), patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(path))
+
+    def test_shared_snapshot_and_retry(self):
+        self.add()
+        self.add(dest=self.output, provider="baidu")
+        self.action("save", provider="fnos", source=str(self.sub))
+        self.report(self.archive(self.source))
+        self.report(self.archive(self.sub))
+        with patch.object(api, "fncli", side_effect=self.request) as calls, patch.object(jobs, "submit_job") as submit:
+            state = dl._load_downloads(self.uid)
+            dl._download_check(self.uid, state, state["rules"])
+            self.assertEqual(calls.call_count, 2)
+            self.assertEqual(submit.call_count, 2)
+            state = dl._load_downloads(self.uid)
+            dl._download_check(self.uid, state, state["rules"])
+            self.assertEqual(submit.call_count, 2)
+
+    def test_tar_and_invalid_exe(self):
+        rid = self.add()
+        path = self.source / "example.tar"
+        text = self.source / "sample.txt"
+        text.write_text("test")
+        with tarfile.open(path, "w") as tf:
+            tf.add(text, arcname="sample.txt")
+        self.report(path)
+        exe = self.source / "setup.exe"
+        exe.write_bytes(b"MZ" + bytes(64))
+        self.report(exe)
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(path))
+
+    def test_7z(self):
+        (self.source / "item").write_bytes(b"test")
+        path = self.source / "test.7z"
+        subprocess.run([server.SEVENZ, "a", str(path), "item"], cwd=self.source, check=True,
+                       stdout=subprocess.DEVNULL)
+        self.assertTrue(dl.verify_download(str(path), str(self.output), self.uid))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

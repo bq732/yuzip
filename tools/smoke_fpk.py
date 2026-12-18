@@ -42,6 +42,7 @@ def smoke(package):
                 assert res.status == 200
                 return json.loads(res.read())
 
+        subprocess.run([app / "bin/fnos-cli", "--version"], check=True)
         subprocess.run([app / "bin/7zzs", "i"], check=True, stdout=subprocess.DEVNULL)
         try:
             service("start")

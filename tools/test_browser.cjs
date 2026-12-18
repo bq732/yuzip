@@ -11,6 +11,7 @@ const path = require('node:path');
     const errors = [];
     let paged = false, recovered = false, taskRows = [];
     let submitted, browsed = 0, rejectStyle = false;
+    let connected = false, monitors = [];
     let configGate, failConfig = false;
     const settings = {deleteOriginal:true,defaultFormat:'7z',protectResources:true,pairVolumes:true};
     const grants = new Set(), files = new Set(), shared = new Set(['/vol1/shared']), asked = [];
@@ -48,6 +49,18 @@ const path = require('node:path');
           }
           Object.assign(obj,{available:true,admin,sharedAvailable:true,
             items:[...[...grants].map(path=>({path,personal:true})),...[...shared].map(path=>({path,personal:false}))]});
+        }
+        if (name === 'api/downloads') {
+          const arg = r.request().postDataJSON();
+          if (arg.action === 'authorize') return r.fulfill({json:{ok:true,url:'/signin?test'}});
+          if (arg.action === 'connect') connected = true;
+          if (arg.action === 'save') {
+            if (arg.id) monitors = monitors.filter(m => m.id !== arg.id);
+            monitors.push({...arg,id:arg.id || 'task' + monitors.length,enabled:true});
+          }
+          if (arg.action === 'pause') monitors.find(m => m.id === arg.id).enabled = false;
+          if (arg.action === 'remove') monitors = monitors.filter(m => m.id !== arg.id);
+          Object.assign(obj,{connected,rules:monitors});
         }
         if (name === 'api/jobs') obj.jobs = taskRows;
         if (name === 'api/resolve-confirm') {
@@ -221,7 +234,7 @@ const path = require('node:path');
     await page.click('#pwd-ok');
     // 保留 Chromium 的传统滚动条，比较短任务页和长设置页的布局。
     for (const width of [1366,960,641,390]) {
-      await page.setViewportSize({width,height:800});
+      await page.setViewportSize({width,height:940});
       const positions = await page.evaluate(() => ['tasks','settings','tasks'].map(tab => {
         document.getElementById('tab-' + tab).click();
         const geometry = ['.tabs','main','#theme-toggle'].flatMap(selector => {
@@ -536,6 +549,37 @@ const path = require('node:path');
     assert.equal(submitted.options.protectResources,false);
     assert.equal(submitted.options.pairVolumes,false);
     console.log('PASS direct file and folder grants, manual input, old host, shared administration, revoke, per-task options and delete preflight');
+    await page.click('#tab-tasks');
+    await page.click('#download-auth');
+    await page.waitForSelector('#download-url:visible');
+    assert.equal(await page.getAttribute('#download-url','href'),'http://yuzip.test/signin?test');
+    await page.fill('#download-code','test-code');
+    await page.click('#download-connect');
+    await page.click('#download-new');
+    await pick('#download-pick-source',['/vol1/收件']);
+    const beforeSave = asked.length;
+    await page.click('#download-save');
+    await page.waitForSelector('#download-list article');
+    assert.equal(asked.length,beforeSave);
+    assert.equal(monitors[0].dest,'');
+    assert.equal(monitors[0].recursive,true);
+    await page.click('#download-new');
+    await page.selectOption('#download-provider','baidu');
+    await page.fill('#download-source','/vol1/网盘');
+    await page.fill('#download-dest','/vol2/解包');
+    await page.uncheck('#download-recursive');
+    await page.click('#download-save');
+    await page.waitForFunction(() => document.querySelectorAll('#download-list article').length === 2);
+    assert.deepEqual(asked.slice(beforeSave).sort(),['/vol1/网盘','/vol2/解包']);
+    assert.equal(monitors[1].provider,'baidu');
+    assert.equal(monitors[1].recursive,false);
+    await page.locator('#download-list article').first().getByText('暂停').click();
+    await page.waitForSelector('#download-list button:text("启用")');
+    await page.locator('#download-list article').first().getByText('移除').click();
+    await page.click('#size-confirm-ok');
+    await page.waitForFunction(() => document.querySelectorAll('#download-list article').length === 1);
+    assert.equal(monitors[0].dest,'/vol2/解包');
+    console.log('PASS download authorization, picker, manual paths, separate rules and pause/remove');
     const complete = {done:true,ok:true,progress:100,state:'success',clearable:true};
     const dest = '/vol1/解压 结果/资料.2026';
     const archiveDir = '/vol2/归档 #1';

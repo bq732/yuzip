@@ -122,9 +122,12 @@ def test_feature_data_lifecycle():
             "settings-1001.json": '{"recursiveExtract":true,"detectHiddenArchives":true,"keepHiddenCarriers":true,"recursiveLimit":333,"cleanupNested":true,"deleteOriginal":true}',
             "passwords.json": "encrypted-vault",
             "passwords.json.key": "vault-key",
+            "downloads-1000.json": "monitor rules",
+            "download-login-1000/session": "CLI state",
             "parallel.json": "5",
             "recovery/registry-id": "file stamps",
         }
+        d(var + "/download-login-1000")
         d(var + "/recovery")
         for name, data in paths.items():
             touch(os.path.join(var, name), data)

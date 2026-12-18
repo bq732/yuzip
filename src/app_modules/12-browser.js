@@ -329,6 +329,8 @@ for (const [btnId, target, isDir, multi] of [
   ['btn-pick-src', $('src-path'), false, true],
   ['btn-pick-src-dir', $('src-path'), true, true],
   ['btn-pick-dest', $('extract-dest'), true, false],
+  ['download-pick-source', $('download-source'), true, false],
+  ['download-pick-dest', $('download-dest'), true, false],
   ['btn-pick-out', $('archive-out'), true, false],
 ]) {
   const btn = $(btnId);

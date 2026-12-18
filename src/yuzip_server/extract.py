@@ -2056,6 +2056,9 @@ def do_extract(job, params):
     # 任务提交时固定设置快照，之后修改设置页或不影响已提交任务及其内层处理。
     snapshot = job.get("_settings_snapshot")
     settings = dict(snapshot) if isinstance(snapshot, dict) else _yz_settings.get_settings(params.get("uid"))
+    if params.get("_download"):
+        from .downloads import verify_download
+        verify_download(params["path"], params["dest"], params["uid"])
     if params.get("_selection_identity") and params["_selection_identity"] != _yz_listing.selection_identity(params["path"]):
         raise ValueError("归档已变化，请重新打开")
     options = params.get("options")

@@ -106,6 +106,9 @@ jobs:
           total=$((pass + skip))
           [ "$declared" = "$total" ] || { echo "期望 ${declared} 项，实际 pass+skip=${total}"; exit 1; }
 
+      - name: 下载联动回归
+        run: python3 tools/test_downloads.py
+
       - name: 可选功能与自解压包回归
         env:
           YUZIP_DEV_NO_ACL: '1'

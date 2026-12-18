@@ -1013,3 +1013,16 @@ input[type=checkbox]{accent-color:#1869e3}
 #grant-list li>div{flex:1;min-width:0;overflow-wrap:anywhere;white-space:pre-wrap}
 #grant-list small{display:block;color:var(--muted);margin-top:3px}
 #grant-list button{flex:none}
+
+/* 下载联动 */
+#download-panel .card-head{align-items:center;flex-wrap:wrap}
+#download-panel .path-row{margin-block:6px}
+#download-panel .card-head .path-row{margin:0}
+#download-panel :is(input[type=text],input[type=password]){flex:1 1 220px;min-width:0}
+#download-panel a{color:var(--accent-ink)}
+#download-panel :is(.hint,.download-path){overflow-wrap:anywhere;white-space:pre-wrap}
+#download-notice:not(:empty){color:var(--warn)}
+#download-form,#download-login,#download-list article{border-top:1px solid var(--line);margin-top:14px;padding:12px 0 0}
+#download-form .field{margin-top:10px}
+#download-list .download-path{margin-block:6px}
+#download-list .hint{margin-block:4px}

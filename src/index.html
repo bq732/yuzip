@@ -223,6 +223,47 @@
         <div class="tree-tools"><select id="task-filter" aria-label="任务筛选"><option value="">全部任务</option><option value="attention">待处理</option><option value="retryable">可重试</option><option value="running">运行中与排队</option><option value="ended">已结束</option></select><span class="hint" id="task-totals"></span></div>
         <div id="task-list" class="task-list"></div><button class="ghost" id="task-more" hidden>更多历史任务</button>
       </section>
+      <section class="card" id="download-panel" aria-labelledby="download-heading">
+        <div class="card-head">
+          <div class="head-main"><h2 id="download-heading">下载联动</h2><span class="hint" id="download-summary"></span></div>
+          <div class="path-row">
+            <button class="ghost" id="download-refresh">刷新</button>
+            <button class="primary" id="download-new" hidden>添加监控</button>
+          </div>
+        </div>
+        <p class="hint">每 30 秒查询下载器的完成记录。只处理新完成且能识别的独立压缩包，保留下载原包，遇到重名自动另存。</p>
+        <div class="path-row">
+          <button class="ghost" id="download-auth">连接飞牛账号</button>
+          <button class="ghost" id="download-logout" hidden>断开连接</button>
+        </div>
+        <div id="download-login" hidden>
+          <p class="hint">请使用当前飞牛账号，勾选用户信息和需要联动的下载器权限。授权码 5 分钟内有效。会话保存在本机应用私有目录。</p>
+          <a id="download-url" target="_blank" rel="noopener noreferrer">打开飞牛授权页 ↗</a>
+          <div class="path-row">
+            <input type="password" aria-label="一次性授权码" id="download-code" autocomplete="off" placeholder="粘贴一次性授权码">
+            <button class="primary" id="download-connect">完成授权</button>
+            <button class="ghost" id="download-cancel-auth">取消</button>
+          </div>
+        </div>
+        <p id="download-notice" role="status" class="hint"></p>
+        <div id="download-form" hidden>
+          <div class="path-row">
+            <label class="inline-field">下载器
+              <select id="download-provider"><option value="fnos">飞牛下载中心</option><option value="baidu">百度网盘</option></select>
+            </label>
+            <label class="check"><input id="download-recursive" type="checkbox" checked> 包含所有子目录</label>
+          </div>
+          <div class="field"><label for="download-source">监控目录</label>
+            <div class="path-row"><input type="text" id="download-source" placeholder="选择或输入下载保存目录"><button class="ghost" id="download-pick-source">选择目录</button></div>
+          </div>
+          <div class="field"><label for="download-dest">输出目录（可选）</label>
+            <div class="path-row"><input type="text" id="download-dest" placeholder="留空则解压到各压缩包所在目录"><button class="ghost" id="download-pick-dest">选择目录</button></div>
+          </div>
+          <p class="hint">保存或重新启用后只接收之后完成的任务。自动尝试密码和嵌套解压沿用设置。</p>
+          <div class="path-row"><button class="primary" id="download-save">保存并启用</button><button class="ghost" id="download-cancel">取消</button></div>
+        </div>
+        <div id="download-list"></div>
+      </section>
     </section>
 
     <!-- ================= 设置 ================= -->

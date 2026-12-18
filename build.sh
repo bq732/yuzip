@@ -87,6 +87,30 @@ fetch_sevenz() {
   echo "$out"
 }
 
+fetch_fncli() {
+  local arch=$1 sha=$SHA_FNCLI_X64
+  [ "$arch" = arm64 ] && sha=$SHA_FNCLI_ARM64
+  local name="fnos-cli-$FNCLI_VER-linux-$arch.gz" src=fnnas-labs/fnos-cli-skill
+  local dir="$DEPS/fnos-cli-$FNCLI_VER"
+  mkdir -p "$dir"
+  if [ ! -s "$dir/$name" ]; then
+    curl -fsSL --retry 3 -o "$dir/$name.part" "https://github.com/$src/releases/download/v$FNCLI_VER/$name" ||
+      curl -fsSL --retry 3 -o "$dir/$name.part" "https://registry.npmmirror.com/-/binary/fnos-cli/v$FNCLI_VER/$name"
+    mv "$dir/$name.part" "$dir/$name"
+  fi
+  verify_sha "$dir/$name" "$sha"
+  gzip -dc "$dir/$name" > "$dir/$arch"
+  for name in LICENSE THIRD_PARTY_NOTICES.txt; do
+    if [ ! -s "$dir/$name" ]; then
+      curl -fsSL --retry 3 -o "$dir/$name.part" "https://raw.githubusercontent.com/$src/$FNCLI_DOC_REV/$name"
+      mv "$dir/$name.part" "$dir/$name"
+    fi
+    sha=$SHA_FNCLI_LICENSE
+    [ "$name" = THIRD_PARTY_NOTICES.txt ] && sha=$SHA_FNCLI_NOTICES
+    verify_sha "$dir/$name" "$sha"
+  done
+}
+
 fetch_sdk() {
   local tgz=$DEPS/trimjs-web-app-${SDK_VER}.tgz out=$DEPS/trimjs-${SDK_VER}
   if [ ! -s "$tgz" ]; then
@@ -134,6 +158,8 @@ fetch_python() {
 SEVENZ_X64="" PY_X64="" SEVENZ_ARM64="" PY_ARM64=""
 case " $ARCHS " in *" x86 "*) SEVENZ_X64=$(fetch_sevenz x64); PY_X64=$(fetch_python x86_64) ;; esac
 case " $ARCHS " in *" arm "*) SEVENZ_ARM64=$(fetch_sevenz arm64); PY_ARM64=$(fetch_python aarch64) ;; esac
+[ -z "$SEVENZ_X64" ] || fetch_fncli x64
+[ -z "$SEVENZ_ARM64" ] || fetch_fncli arm64
 TRIMJS=$(fetch_sdk)
 log "dependencies ready"
 
@@ -176,6 +202,11 @@ make_stage() {
   install -m 644 src/privilege.json   "$st/config/privilege"
   install -m 644 src/resource.json    "$st/config/resource"
 
+  local cli="$DEPS/fnos-cli-$FNCLI_VER" cpu=x64
+  [ "$platform" = arm ] && cpu=arm64
+  install -m 755 "$cli/$cpu" "$st/app/bin/fnos-cli"
+  install -m 644 "$cli/LICENSE" "$st/app/bin/fnos-cli-LICENSE"
+  install -m 644 "$cli/THIRD_PARTY_NOTICES.txt" "$st/app/bin/fnos-cli-NOTICES.txt"
   install -m 755 "$sevenz/7zzs"             "$st/app/bin/7zzs"
   install -m 644 "$sevenz/License.txt"      "$st/app/bin/7z-License.txt"
 

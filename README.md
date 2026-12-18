@@ -4,7 +4,7 @@
 
 雨压缩是飞牛 fnOS 上的压缩与解压工具。可以从文件管理器直接打开压缩包，预览目录、只解出选中的文件，或一次提交多个解压任务。支持分卷、加密、文件名编码修复和多层嵌套解压。
 
-[安装](#安装) · [目录授权](#目录授权) · [解压](#解压) · [压缩](#压缩) · [密码库与自动解压](#密码库与自动解压) · [清理与嵌套](#清理与嵌套) · [构建](#构建) · [测试](#测试)
+[安装](#安装) · [目录授权](#目录授权) · [解压](#解压) · [压缩](#压缩) · [密码库与自动解压](#密码库与自动解压) · [清理与嵌套](#清理与嵌套) · [下载联动](#下载联动) · [构建](#构建) · [测试](#测试)
 
 ## 安装
 
@@ -161,6 +161,19 @@
 
 上表仅适用于该包及其所有内层都已成功解出的情况。如果内层包需要密码，可以重试或取消输入以跳过该包。遇到失败、跳过、超限或部分损坏时，会保留受影响的包、它的上层包和最外层原包。取消任务不会恢复已经清理的文件。
 
+## 下载联动
+
+此功能默认关闭。雨压缩后台查询当前账号的下载任务，不监听文件系统，也不扫描下载目录。支持 [飞牛下载中心](https://github.com/fnnas-labs/fnos-cli-skill/blob/main/skills/fnos-cli/reference/download.md) 和 [飞牛版百度网盘](https://github.com/fnnas-labs/fnos-cli-skill/blob/main/skills/fnos-cli/reference/baidu-netdisk.md)。需要支持 [OAuth 授权](https://help.fnnas.com/articles/v1/settings/authorize) 的国内版 fnOS 1.2.0800 或更高版本，本机 5666 端口须能访问飞牛服务。百度网盘还需在飞牛中安装、登录并支持对应的授权路由。
+
+1. 在「任务 → 下载联动」点「连接飞牛账号」，打开授权页，使用当前账号授权用户信息和所需下载器。只勾选需要的权限。复制一次性授权码，在 5 分钟内粘贴到雨压缩。不要填写 NAS 密码。
+2. 点「添加监控」，选择下载器和监控目录。勾选「包含所有子目录」可匹配任意深度的子路径。同一下载器的监控范围不能重叠。选择目录时请求授权，手输路径在保存时统一申请。请使用实际存在的目录。
+3. 输出目录留空时，每个压缩包在其所在目录解压，例如「下载/课程/第一章.zip」会在「下载/课程」下解压。指定输出目录时，所有匹配的包都解压到该目录。自动任务保留原包，遇到重名自动另存，沿用账号的密码库和嵌套设置。
+4. 首次保存、编辑保存或恢复监控时，已完成记录只用于去重。此后每轮检查结束约 30 秒后再查询，也可点「立即检查」。关闭网页后后台继续工作。下载器若在查询前清除了完成记录，该任务将被漏过。
+
+仅处理接口明确报告完成且能确定本地路径和字节数的独立压缩包（包括 ZIP、7z、RAR、TAR 和可按内容识别的 EXE 自解压包）。多文件任务依赖下载器提供逐文件明细。跳过分卷、链接、未完成或大小不符的文件。文件移动、普通复制和解压生成的其他包不会单独触发任务。权限不足或文件已变动时请核对监控提示和任务页，必要时手动处理。
+
+监控配置和去重指纹按账号保存在应用数据目录的 `downloads-<uid>.json`。官方 CLI 的授权会话使用同目录下独立的 `download-login-<uid>/` 私有文件存储，请勿分享该目录。断开连接会停止查询并清除本地会话，保留规则。若要撤销授权，请在飞牛的授权管理中操作。卸载时选择保留或清除应用数据也会作用于联动配置和会话。
+
 ## 任务与数据
 
 - 「任务」页显示配置值和按可用内存收缩后的实际重任务上限。可筛选可重试任务，并查看批次完成数。预检支持中途取消。
@@ -184,7 +197,7 @@
 
 ## 构建
 
-在仓库根目录运行构建脚本。需要 Bash、curl、tar、xz、Python 3 和飞牛 [fnpack](https://developer.fnnas.com/docs/cli/fnpack)。脚本优先使用系统路径中的 `fnpack` 和 `python3`，找不到 `fnpack` 时再检查 `workdir/fnpack`。如果工具位于其他位置，可设置 `FNPACK` 和 `YUZIP_PY` 指向可执行文件。
+在仓库根目录运行构建脚本。需要 Bash、curl、tar、gzip、xz、Python 3 和飞牛 [fnpack](https://developer.fnnas.com/docs/cli/fnpack)。脚本优先使用系统路径中的 `fnpack` 和 `python3`，找不到 `fnpack` 时再检查 `workdir/fnpack`。如果工具位于其他位置，可设置 `FNPACK` 和 `YUZIP_PY` 指向可执行文件。
 
 ```bash
 # 默认同时构建 x86 和 ARM64
@@ -194,7 +207,7 @@
 YUZIP_ARCHS=x86 YUZIP_NOSIGN=1 ./build.sh
 ```
 
-脚本按架构下载、校验 SHA-256 并缓存 7-Zip、fnOS Web SDK 和 Python 运行时，在 `stage-<arch>/` 生成打包目录，最终将 FPK 写入 `dist/`。
+脚本按架构下载、校验 SHA-256 并缓存 7-Zip、fnOS Web SDK、fnos-cli 和 Python 运行时，在 `stage-<arch>/` 生成打包目录，最终将 FPK 写入 `dist/`。
 
 | 参数或变量 | 用途 |
 |---|---|
@@ -244,6 +257,7 @@ python3 tools/tests-uninstall.py
 
   python3 tools/tests-regress.py
   python3 tools/tests-features.py
+  python3 tools/test_downloads.py
   python3 tools/test_resolve_confirm.py
   python3 tools/test_split_merge.py
   python3 tools/test_split_bigfile.py
@@ -264,6 +278,8 @@ src/                 应用源码
   yuzip_server/      Python 后端包，由 __init__.py 注册模块和依赖
     commit.py        解压暂存、目标检查、提交与回滚
     settings.py      用户设置、密码候选、自动匹配缓存和加密成员验证
+    downloads.py     按账号管理监控规则、去重和后台提交
+    download_sources.py  飞牛官方 CLI 授权和已完成下载查询
     batch.py         批次密码复用、分卷配对与任务调度
     nested.py        递归解压、隐写包识别、清理、明细与单独重试
   app.js             前端运行时（由 app_modules/ 拼接生成，勿直接编辑）
@@ -307,4 +323,6 @@ wizard/uninstall      卸载数据处理选择
 ## 许可证
 
 本项目源码（`src/`、`build.sh`、`tools/`、`tools/tests-regress.py` 等测试脚本）以 MIT 发布，见 [LICENSE](LICENSE)。
+包内捆绑的 [fnos-cli](https://github.com/fnnas-labs/fnos-cli-skill) 使用 MIT 许可证，随包提供许可证与第三方声明。
+
 包内捆绑的 7-Zip 二进制遵循其自身许可证（LGPL + unRAR restriction），不适用 MIT。
