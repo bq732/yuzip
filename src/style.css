@@ -72,7 +72,7 @@
 }
 /* 透光表面与磨砂面分开。对话框和悬浮栏需要能遮住其后的文字。 */
 :root[data-ui-style=glass],:root[data-nav-style=glass] .topbar > :is(.tabs,.wordmark),
-:root[data-nav-style=glass] .topbar::before{
+:root[data-nav-style=glass] .topbar::before,#theme-toggle[data-style=glass]{
   --bg:#e6f0ff;
   --bg-sunken:#f0f6ff;
   --ink:#10203b;
@@ -102,7 +102,8 @@
 }
 :root[data-theme=dark][data-ui-style=glass],
 :root[data-theme=dark][data-nav-style=glass] .topbar > :is(.tabs,.wordmark),
-:root[data-theme=dark][data-nav-style=glass] .topbar::before{
+:root[data-theme=dark][data-nav-style=glass] .topbar::before,
+:root[data-theme=dark] #theme-toggle[data-style=glass]{
     --bg:#0b1428;
     --bg-sunken:#0f1c32;
     --ink:#f0f6ff;
@@ -132,8 +133,23 @@
 :root:not([data-theme-mode="auto"]) .half-disc{display:none}
 @media(max-width:640px){.topbar:has(#theme-toggle){position:static}}
 
+/* 模块和样式表下载期间只绘制底色，避免默认控件先出现并触发颜色过渡。 */
+html[data-starting] body { display:none }
+html[data-starting="window"] { background:var(--bg); color:var(--muted) }
+html[data-starting="window"]:not([data-theme]) { background:Canvas; color:CanvasText; color-scheme:light dark }
+html[data-starting="frame"] { background:transparent; color-scheme:light dark }
+html[data-starting]::before {
+  content:"正在加载雨压缩…"; position:fixed; inset:0; display:grid; place-items:center;
+  font:14px system-ui,sans-serif; visibility:hidden; animation:startup-wait 0s .6s forwards;
+}
+@keyframes startup-wait { to { visibility:visible } }
+
 *{box-sizing:border-box}
-html{-webkit-text-size-adjust:100%}
+/* 传统滚动条始终预留同一宽度，覆盖式滚动条不额外占位。 */
+html{-webkit-text-size-adjust:100%;scrollbar-gutter:stable}
+@supports not (scrollbar-gutter:stable){
+  body{overflow-y:scroll}
+}
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 body{
   margin:0;
@@ -161,7 +177,7 @@ body{
   display:grid;grid-template-columns:1fr auto 1fr;align-items:center;
   padding:18px 0;
 }
-:root[data-nav-style=glass] .tabs,:root[data-ui-style=glass] #theme-toggle.ghost,
+:root[data-nav-style=glass] .tabs,#theme-toggle.ghost[data-style=glass],
 :root[data-ui-style=glass] .modal-box,:root[data-ui-style=glass] dialog{
   background:linear-gradient(148deg,var(--ice),transparent 68%),var(--sheet);
   border:1px solid var(--edge);box-shadow:var(--shine),var(--float);
@@ -882,7 +898,7 @@ input[type=checkbox]{accent-color:#1869e3}
 .chip{background:var(--control);border-radius:16px}
 .file-row:has(input:checked):hover{background:var(--accent-weak)}
 #theme-toggle.ghost:hover{background:var(--lens)}
-:root[data-ui-style=glass] #theme-toggle.ghost:hover{background:linear-gradient(148deg,var(--ice),transparent 68%),var(--lens)}
+#theme-toggle.ghost[data-style=glass]:hover{background:linear-gradient(148deg,var(--ice),transparent 68%),var(--lens)}
 #panel-settings .card-head small{font-size:13px}
 @media(min-width:641px){
   html{scroll-padding-top:96px}
@@ -917,17 +933,18 @@ input[type=checkbox]{accent-color:#1869e3}
   input[type=search]{font-size:16px}
 }
 /* 扁平导航沿用上游的分段标签和贴底栏，保留主题按钮和安全区。 */
-:root:not([data-nav-style=glass]) .topbar > :is(.tabs,.wordmark){
+:root:not([data-nav-style=glass]) .topbar > :is(.tabs,.wordmark),#theme-toggle[data-style=flat]{
   --bg:#f4f6fa;--bg-elev:#fff;--bg-sunken:#f8fafc;--accent:#2563eb;
   --ink:#0f172a;--ink-2:#334155;--muted:#5f6d80;--line:#e2e8f0;--accent-ink:#1e40af;
 }
-:root[data-theme=dark]:not([data-nav-style=glass]) .topbar > :is(.tabs,.wordmark){
+:root[data-theme=dark]:not([data-nav-style=glass]) .topbar > :is(.tabs,.wordmark),
+:root[data-theme=dark] #theme-toggle[data-style=flat]{
   --bg:#0b1220;--bg-elev:#131c2e;--bg-sunken:#0f172a;--accent:#5b8cff;
   --ink:#e8eefb;--ink-2:#c2cddf;--muted:#8b9ab3;--line:#243047;--accent-ink:#a8c2ff;
 }
 :root:not([data-nav-style=glass]) .wordmark{color:var(--ink)}
-/* 切换按钮沿用整体界面风格。 */
-:root:not([data-ui-style=glass]) #theme-toggle{
+#theme-toggle:not([data-style=glass]){
+  --lens:var(--bg-elev);
   background:var(--bg-sunken);border:1px solid var(--line);border-radius:8px;box-shadow:none;
 }
 :root:not([data-nav-style=glass]) .tabs{
@@ -971,7 +988,8 @@ input[type=checkbox]{accent-color:#1869e3}
   :root[data-ui-style=glass] body::before,:root[data-nav-style=glass] .topbar::before{display:none}
 }
 @supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
-  :root[data-nav-style=glass] .tabs,:root[data-ui-style=glass] :is(#theme-toggle.ghost,.run-bar,.modal-box,dialog){background:var(--bg-elev)}
+  :root[data-nav-style=glass] .tabs,#theme-toggle.ghost[data-style=glass],
+  :root[data-ui-style=glass] :is(.run-bar,.modal-box,dialog){background:var(--bg-elev)}
 }
 
 

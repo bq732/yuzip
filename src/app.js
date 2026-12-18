@@ -169,14 +169,28 @@ const themeChoices = {
   light: ['固定浅色', 'M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1'],
 };
 const themeKey = 'com.yu.yuzip.theme';
-let themeMode = 'auto', hostTheme = 'light', themeSeq = 0;
+let themeMode = 'auto', hostTheme = null, themeSeq = 0;
 try {
   const saved = localStorage.getItem(themeKey);
   if (Object.hasOwn(themeChoices, saved)) themeMode = saved;
 } catch {}
+// 首次读取可能被 pageshow、前后台切换或主题事件替代，只接受最新结果。
+let finishFirstTheme;
+const firstTheme = new Promise(resolve => { finishFirstTheme = resolve; });
+if (themeMode !== 'auto') finishFirstTheme();
+async function waitForFirstTheme() {
+  // 桥接无响应时沿用本次窗口上一次有效底色，保留对晚到结果的监听。
+  const timer = setTimeout(() => finishFirstTheme('timeout'), 2000);
+  const result = await firstTheme;
+  clearTimeout(timer);
+  if (result === 'timeout' && !hostTheme && document.documentElement.dataset.theme === 'dark') {
+    hostTheme = 'dark';
+  }
+  drawTheme();
+}
 function drawTheme() {
   const [label, icon] = themeChoices[themeMode];
-  const effective = themeMode === 'auto' ? hostTheme : themeMode;
+  const effective = themeMode === 'auto' ? (hostTheme || 'light') : themeMode;
   document.documentElement.dataset.theme = effective;
   document.documentElement.dataset.themeMode = themeMode;
   $('theme-icon').setAttribute('d', icon);
@@ -196,7 +210,9 @@ function acceptHostTheme(value) {
     ? (deviceScheme.matches ? 'dark' : 'light') : setting;
   if (mode !== 'dark' && mode !== 'light') return;
   ++themeSeq;
+  finishFirstTheme();
   if (hostTheme !== mode) {
+    try { sessionStorage.setItem('com.yu.yuzip.hostTheme', mode); } catch {}
     hostTheme = mode;
     drawTheme();
   }
@@ -208,6 +224,9 @@ async function refreshHostTheme() {
     const config = await app.getPlatformConfig();
     if (seq === themeSeq && !document.hidden) acceptHostTheme(config);
   } catch { /* 旧版宿主没有配置接口，保留最近一次有效主题。 */ }
+  finally {
+    if (seq === themeSeq && !document.hidden) finishFirstTheme();
+  }
 }
 $('theme-toggle').onclick = () => {
   themeMode = nextTheme();
@@ -215,7 +234,7 @@ $('theme-toggle').onclick = () => {
   drawTheme();
   refreshHostTheme();
 };
-drawTheme();
+if (themeMode !== 'auto') drawTheme();
 refreshHostTheme();
 (async () => {
   try {
@@ -1024,7 +1043,7 @@ async function resumeBackgroundJobs() {
   try {
     const jobs = await refreshTasks();
     if (!jobs) return;
-    const active = jobs.filter(j => !j.done);
+    const active = jobs.filter(j => !j.done || j.state === 'settling');
     if (!active.length) return;
     startMonitor(true);
     const openedPath = currentExtractPath();
@@ -1239,18 +1258,14 @@ async function ensureAccess({files = [], sources = [], dirs = [], picked = false
       const parent = parentPath(p);
       if (legacy || remove || looksLikeSplitVolume(p) || /\.(r|z)\d{2,}$/i.test(p)) roots.add(parent);
     }
-    // 文件统一直接申请所在目录：不再单独申请单文件权限，避免检查后马上再补申请父目录。
-    const isFileInput = p => {
-      if (fileInputs.has(p)) return true;
-      if (!sourceInputs.has(p)) return false;
-      const stat = typeof sourceStats !== 'undefined' ? sourceStats[p] : null;
-      if (stat && typeof stat.dir === 'boolean') return !stat.dir;
-      const name = p.slice(p.lastIndexOf('/') + 1);
-      return /\.[^./]+$/.test(name);
-    };
+    // 手输压缩来源可能是文件，也可能是带点的目录。默认输出位于首个来源的父目录，
+    // 先把来源与输出的授权合并，避免先申请单文件又补申请其父目录。
     const inputTarget = p => {
-      if (!isFileInput(p)) return p;
       const parent = parentPath(p);
+      if (sourceInputs.has(p) && !fileInputs.has(p)) {
+        const stat = sourceStats[p];
+        if (/^\/vol\d+$/.test(parent) || (stat?.dir && !stat.error)) return p;
+      }
       if (!parent || /^\/vol\d+$/.test(parent))
         throw Error('不能自动申请整个存储卷，请先在设置中管理目录授权');
       return parent;
@@ -1270,28 +1285,23 @@ async function ensureAccess({files = [], sources = [], dirs = [], picked = false
       if (changed) { changed = false; await readAuthorizations(); }
     };
     try {
+      const missing = inputs.filter(p => !covered(p) && ![...roots].some(r => coversDirectory(r,p)));
+      const verified = await verifyPaths(missing, picked ? 'verify' : 'check-files');
+      const pending = missing.filter(p => !verified.has(p));
+      const targets = [...new Set([...roots, ...pending.map(inputTarget)])].sort((a,b)=>a.length-b.length);
       const requested = [];
-      for (const path of [...roots].sort((a,b)=>a.length-b.length)) {
+      for (const path of targets) {
         if (covered(path) || requested.some(root => coversDirectory(root,path))) continue;
         if (picked && dirs.includes(path)) throw Error('飞牛未确认目录授权，请刷新列表核对');
-        await obtain(path, dirs.includes(path) || !!output);
+        await obtain(path, roots.has(path) && (dirs.includes(path) || !!output));
         requested.push(path);
       }
       await sync();
       if (![...roots].every(covered)) throw Error('未确认目标目录授权，请在设置中核对');
-      const missing = inputs.filter(p => !covered(p));
-      const verified = await verifyPaths(missing, picked ? 'verify' : 'check-files');
-      const pending = missing.filter(p => !verified.has(p));
-      const targets = [...new Set(pending.map(inputTarget))].sort((a,b)=>a.length-b.length);
-      const requestedInputs = [];
-      for (const path of targets) {
-        if (covered(path) || requestedInputs.some(root => coversDirectory(root, path))) continue;
-        await obtain(path);
-        requestedInputs.push(path);
-      }
-      await sync();
-      if (!pending.every(covered) || !requestedInputs.every(covered))
-        throw Error('未确认所在目录授权，请在设置中核对');
+      const exact = pending.filter(p => !covered(p) && sourceInputs.has(p) && inputTarget(p) === p);
+      const confirmed = await verifyPaths(exact);
+      if (!pending.every(p => covered(p) || confirmed.has(p)))
+        throw Error('未确认文件或所在目录授权，请在设置中核对');
       if (remove) await verifyPaths(files, 'check-delete');
       return true;
     } finally { await sync(); }
@@ -2116,6 +2126,7 @@ function describe(j) {
 }
 
 function jobStatus(j) {
+  if (j.state === 'settling') return { text: '等待批次收尾', cls: 'queued' };
   if (j.state === 'interrupted') return { text: '已中断', cls: 'failed' };
   if (j.state === 'committing') return { text: '提交中', cls: 'running' };
   if (j.queued && !j.done) return { text: '排队中', cls: 'queued' };
@@ -2239,6 +2250,33 @@ function makeTaskAction(kind, j) {
   return btn;
 }
 
+function taskFolder(j) {
+  // 解压返回实际落盘目录，压缩返回成品文件名。其他任务的 output 可能是命令日志。
+  const {dest, output} = j.result || {};
+  if (j.kind === 'extract' && dest?.startsWith('/')) return dest;
+  if (j.kind === 'archive' && output?.startsWith('/')) return parentPath(output) || '/';
+  return '';
+}
+
+async function openTaskFolder(button, folder) {
+  if (button.disabled) return;
+  if (app.isStandaloneWeb || typeof app.openFileManager !== 'function') {
+    toast('请在飞牛中打开文件管理器，目录为 ' + folder);
+    return;
+  }
+  button.disabled = true;
+  try {
+    const res = await app.openFileManager(folder);
+    if (res === false || res?.code != null && res.code !== 0 || res?.success === false)
+      throw Error(res?.msg || res?.message || '飞牛未能打开该目录');
+  } catch (e) {
+    toast(grantUnavailable(e) ? '当前飞牛版本不支持打开文件管理器' :
+      '无法打开文件夹，' + (e?.msg || e?.message || '请检查目录和访问权限'));
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function taskRow(j, expanded) {
   const st = jobStatus(j);
   const row = document.createElement('div');
@@ -2282,11 +2320,13 @@ function taskRow(j, expanded) {
     if (expanded) { const pre = row.querySelector('.task-console'); if (pre) pre.scrollTop = pre.scrollHeight; }
   };
   actions.appendChild(logToggle);
-  if (j.result?.dest || j.result?.output && j.kind === 'archive') {
-    const path = document.createElement('button');
-    path.className = 'ghost'; path.textContent = '复制路径';
-    path.onclick = () => copyText(j.result.dest || j.result.output).then(() => toast('已复制输出路径'), () => toast('复制失败'));
-    actions.appendChild(path);
+  const folder = taskFolder(j);
+  if (folder) {
+    const open = document.createElement('button');
+    open.type = 'button'; open.className = 'ghost open-folder';
+    open.textContent = '打开文件夹'; open.title = folder;
+    open.onclick = () => openTaskFolder(open, folder);
+    actions.appendChild(open);
   }
   // 轮询只回末尾日志，复制时才取完整
   const copy = document.createElement('button');
@@ -2391,6 +2431,7 @@ let historyLimit = 40;
 let batchTotals = {};
 const collapsedBatches = new Set();
 function category(j) {
+  if (j.state === 'settling') return 'running';
   if (j.passwordPrompt || j.needPassword || j.needConfirm || j.state === 'partial' || j.result?.originalDeleteError || j.result?.nestedPartial ||
       j.result?.partial || j.result?.skipped || (j.done && !j.ok && !j.cancelled && !j.confirmResolved)) return 'attention';
   return j.done ? 'ended' : 'running';
@@ -2454,7 +2495,7 @@ function drawTaskList(list, jobs) {
     for (const j of rows) {
       let row = elements.get(j.id);
       if (!row) row = taskRow(j,false);
-      else if (row.dataset.done !== String(j.done)) {
+      else if (row.dataset.done !== String(j.done) || (row.dataset.state === 'settling' && j.state !== 'settling')) {
         const fresh = taskRow(j,row.classList.contains('expanded'));
         row.replaceWith(fresh);
         if (anchor === row) anchor = fresh;
@@ -2462,6 +2503,7 @@ function drawTaskList(list, jobs) {
         if (row.classList.contains('expanded')) loadTaskLog(row,j.id);
       } else if (!j.clearable) updateTaskRow(row,j);
       row.dataset.done = String(j.done);
+      row.dataset.state = j.state || '';
       place(row,j.id);
     }
   }
@@ -2486,7 +2528,7 @@ async function refreshTasks() {
     historyRows.clear();
     for (const j of jobs) if (j.clearable) historyRows.set(j.id,j);
     $('task-more').hidden = !r.more;
-    const active = jobs.filter(j => !j.done).length;
+    const active = jobs.filter(j => !j.done || j.state === 'settling').length;
     const badge = $('task-badge');
     badge.hidden = active === 0;
     badge.textContent = active;
@@ -2526,7 +2568,7 @@ async function refreshTasks() {
 
     for (const j of jobs) {
       if (!j.done) handleActiveJobPrompt(j);
-      if (j.done && !seenJobs.has(j.id)) {
+      if (j.done && j.state !== 'settling' && !seenJobs.has(j.id)) {
         // 服务端按任务 id 封存参数，待密码/待确认任务即使首刷也要弹框，不依赖本会话 jobParams
         if (j.needPassword && !j.ok) {
           rememberJob(j.id);
@@ -2617,7 +2659,7 @@ function retrySizeConfirm(id, message) {
 
 function anyActiveJobs(jobs) {
   if (!jobs) return true;   
-  return jobs.some(j => !j.done);
+  return jobs.some(j => !j.done || j.state === 'settling');
 }
 function stopMonitor() {
   monitorRunning = false;
@@ -3723,6 +3765,15 @@ function packSummary() {
 }
 $('panel-create').addEventListener('input',packSummary);
 $('panel-create').addEventListener('change',packSummary);
+// 桌面按钮在顶栏内，手机导航移到底部后，按钮留在内容区。
+const mobileNavigation = window.matchMedia?.('(max-width:640px)');
+function syncThemeButtonStyle() {
+  const styles = document.documentElement.dataset;
+  $('theme-toggle').dataset.style = (mobileNavigation?.matches ? styles.uiStyle : styles.navStyle) || 'flat';
+}
+if (mobileNavigation?.addEventListener) mobileNavigation.addEventListener('change', syncThemeButtonStyle);
+else mobileNavigation?.addListener?.(syncThemeButtonStyle);
+
 // 两项风格独立保存。连选时立即预览，过期的响应不能回滚后一次选择。
 function loadAppearance() {
   const state = $('appearance-state');
@@ -3733,6 +3784,7 @@ function loadAppearance() {
     const apply = value => {
       control.value = value === 'glass' ? 'glass' : 'flat';
       document.documentElement.dataset[key] = control.value;
+      syncThemeButtonStyle();
     };
     apply(currentSettings()[key]);
     control.disabled = false;
@@ -3944,14 +3996,22 @@ try {
 } catch (e) {  }
 
 // 初始化须串行：先建下拉，否则 doList 设的代码页被冲掉
-loadConfig().then(() => {
-  renderSettingsForm();
-  resetOnceOptions();
-  loadDefaults();
-  restoreFolds();
+async function initializePage() {
+  const themeReady = waitForFirstTheme();
+  try {
+    await loadConfig();
+    renderSettingsForm();
+    resetOnceOptions();
+    loadDefaults();
+    restoreFolds();
+    await themeReady;
+  } finally {
+    delete document.documentElement.dataset.starting;
+  }
   loadRecoveries(true);
   initFromUrl();
   resumeBackgroundJobs();
-});
+}
+initializePage();
 renderSources();
 renderExtractChips();

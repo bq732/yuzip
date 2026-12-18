@@ -176,7 +176,7 @@ async function resumeBackgroundJobs() {
   try {
     const jobs = await refreshTasks();
     if (!jobs) return;
-    const active = jobs.filter(j => !j.done);
+    const active = jobs.filter(j => !j.done || j.state === 'settling');
     if (!active.length) return;
     startMonitor(true);
     const openedPath = currentExtractPath();

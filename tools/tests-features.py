@@ -1601,6 +1601,136 @@ def _batch_cancel_and_origin():
 check("cancel queued item, ignore unrelated volumes and cap details", _batch_cancel_and_origin)
 
 
+def _batch_with_extra_volumes():
+    uid = 6120
+    settings(uid, recursiveExtract=True, pairVolumes=True, cleanupNested=True, deleteOriginal=True)
+    root = Path(fresh_dir(ROOT + "/extra-volumes"))
+    root.mkdir()
+    zip_data = make_zip(root / "base.zip", [("a.txt", b"payload")]).read_bytes()
+    other = make_zip(root / "second.zip", [("other.txt", b"unrelated")]).read_bytes()
+    subprocess.run([server.SEVENZ, "a", "-t7z", "base.7z", "base.zip"],
+                   cwd=root, check=True, stdout=subprocess.DEVNULL)
+    seven = (root / "base.7z").read_bytes()
+    for i, (fmt, pieces, safe) in enumerate([
+            ("zip", [zip_data[:64], zip_data[64:], b"unrelated"], False),
+            ("zip", [zip_data, other], False),
+            ("7z", [seven[:64], seven[64:], b"unrelated"], False),
+            ("7z", [seven[:64], seven[64:]], True)]):
+        d = root / str(i)
+        name = "joined." + fmt
+        paths = [make_zip(str(d / ("outer%d.zip" % n)), [(name + ".%03d" % n, chunk)])
+                 for n, chunk in enumerate(pieces, 1)]
+        ids = _batch_post(uid, paths)
+        _await_jobs(ids, uid, i + 1)
+        pair = next(j for j in server.list_jobs(uid) if j["title"].startswith("分卷配对 ")
+                    and str(d) in (j.get("result") or {}).get("dest", ""))
+        assert pair["ok"] and pair["result"]["files"], pair
+        assert bool(pair["result"].get("partial")) != safe, pair
+        assert pair["result"]["sourceVolumesDeleted"] == (len(pieces) if safe else 0)
+        for n, path in enumerate(paths, 1):
+            assert Path(path).exists() != safe
+            part = Path(path).with_suffix("") / (name + ".%03d" % n)
+            assert part.exists() != safe
+            if not safe:
+                assert part.read_bytes() == pieces[n - 1]
+check("only clean complete ZIP/7z volume spans, never unrelated suffixes", _batch_with_extra_volumes)
+
+
+def _batch_empty_folders():
+    uid = 6121
+    settings(uid, recursiveExtract=True, pairVolumes=True, deleteOriginal=True)
+    d = Path(fresh_dir(ROOT + "/folder-only"))
+    paths = [make_zip(str(d / "empty.zip"), [("folder/", b"")]),
+             make_zip(str(d / "normal.zip"), [("x", b"x")])]
+    ids = _batch_post(uid, paths)
+    rows = _await_jobs(ids, uid)
+    empty = next(j["result"] for j in rows if j["id"] == ids[0])
+    assert empty["files"] == 0 and not empty["originalDeleted"] and not empty.get("originalDeferred")
+    assert all(Path(p).exists() for p in paths)
+check("empty folders cannot qualify for deferred deletion", _batch_empty_folders)
+
+
+def _batch_cleanup_races():
+    from yuzip_server import jobs, acl
+    for uid, mode in enumerate(("cancel", "commit", "clear", "cancel-volume"), 6122):
+        settings(uid, recursiveExtract=True, pairVolumes=True, deleteOriginal=True,
+                 cleanupNested=mode == "cancel-volume")
+        d = Path(fresh_dir(ROOT + "/race-" + mode))
+        data = make_zip(d / "joined.zip", [("file.txt", b"payload")]).read_bytes()
+        paths = [make_zip(str(d / ("p%d.zip" % n)), [("data.zip.%03d" % n, part)])
+                 for n, part in enumerate([data[:64], data[64:]], 1)]
+        queue = []
+        with patch.object(jobs, "submit_job", side_effect=lambda *args: queue.append(args)):
+            ids = _batch_post(uid, paths)
+            for _ in ids:
+                jobs.worker(*queue.pop(0))
+        assert len(queue) == 1
+        pair_id = queue[0][0]
+        rows = [server.job_view(jid, uid, compact=True) for jid in ids]
+        assert all(j["state"] == "settling" and not j["clearable"] and not j["expiresAt"] for j in rows)
+        if mode == "clear":
+            h = _FakeHandler("/api/jobs/clear", {}, str(uid))
+            server.Handler.do_POST(h)
+            assert h.response_json()["ids"] == []
+            for jid in ids:
+                server.JOBS[jid]["finished"] = 1
+            jobs.sweep_jobs()
+            assert all(jid in server.JOBS for jid in ids)
+        replies = []
+        def cancel():
+            h = _FakeHandler("/api/cancel", {"id": pair_id}, str(uid))
+            server.Handler.do_POST(h)
+            replies.append((h.code, h.response_json()))
+
+        def permission(path, owner):
+            if mode.startswith("cancel") and not replies:
+                cancel()
+            return mode != "clear"
+
+        unlink = os.unlink
+        def before_unlink(path, *args, **kwargs):
+            if mode == "commit" and path in paths and not replies:
+                cancel()
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(acl, "may_remove_original", permission), patch.object(os, "unlink", before_unlink):
+            jobs.worker(*queue[0])
+        if mode.startswith("cancel"):
+            assert replies[0][1]["cancelled"] and server.job_view(pair_id, uid)["cancelled"]
+            assert len(list(d.rglob("data.zip.00?"))) == 2
+        elif mode == "commit":
+            assert replies[0][0] == 409 and not server.job_view(pair_id, uid)["cancelled"]
+        for jid, path in zip(ids, paths):
+            row = server.job_view(jid, uid, compact=True)
+            assert row and not row["result"].get("originalDeferred")
+            if mode == "commit":
+                assert row["clearable"] and row["result"]["originalDeleted"] and not Path(path).exists()
+            else:
+                assert row["state"] == "partial" and row["result"]["originalDeleteError"] and Path(path).exists()
+check("cancel before cleanup, reject late cancellation and protect pending history", _batch_cleanup_races)
+
+
+def _queued_cache_revocation():
+    from yuzip_server import jobs
+    uid = 6126
+    d = Path(fresh_dir(ROOT + "/cache-revoke"))
+    d.mkdir()
+    (d / "input").write_bytes(b"file")
+    subprocess.run([server.SEVENZ, "a", "-t7z", "-pfixture", "-mhe=on", "secure.7z", "input"],
+                   cwd=d, check=True, stdout=subprocess.DEVNULL)
+    path = str(d / "secure.7z")
+    for key in ("autoPasswordCache", "autoPassword"):
+        settings(uid, autoPassword=True, autoPasswordCache=True)
+        with patch.object(jobs, "submit_job") as submit:
+            jid = _batch_post(uid, [path], password="fixture")[0]
+            server.update_settings({key: False}, uid)
+        jobs.worker(*submit.call_args.args)
+        assert server.job_view(jid, uid)["ok"]
+        server.update_settings({key: True}, uid)
+        assert server.auto_password_cache_get(uid, path) is None
+check("queued extracts cannot reinstate revoked password caches", _queued_cache_revocation)
+
+
 def _transaction_contract():
     base = Path(fresh_dir(ROOT + "/transaction"))
     target = base / "target"

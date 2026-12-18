@@ -130,11 +130,11 @@ jobs:
         env:
           YUZIP_DEV_NO_ACL: '1'
           YUZIP_FEATURE_TMP: /tmp/yuzip-ci-features
-          EXPECTED_FEATURES: '83'
+          EXPECTED_FEATURES: '87'
         run: |
           set -euo pipefail
           python3 tools/tests-features.py | tee /tmp/features.out
-          # 功能测试汇总行形如「83 pass, 0 fail」；缺行或有失败都要拦住。
+          # 功能测试汇总行形如「87 pass, 0 fail」；缺行或有失败都要拦住。
           declared="$EXPECTED_FEATURES"
           summary=$(grep -oE '^[0-9]+ pass, [0-9]+ fail' /tmp/features.out | tail -1 || true)
           pass=$(echo "$summary" | awk '{print $1}')

@@ -69,6 +69,15 @@ function packSummary() {
 }
 $('panel-create').addEventListener('input',packSummary);
 $('panel-create').addEventListener('change',packSummary);
+// 桌面按钮在顶栏内，手机导航移到底部后，按钮留在内容区。
+const mobileNavigation = window.matchMedia?.('(max-width:640px)');
+function syncThemeButtonStyle() {
+  const styles = document.documentElement.dataset;
+  $('theme-toggle').dataset.style = (mobileNavigation?.matches ? styles.uiStyle : styles.navStyle) || 'flat';
+}
+if (mobileNavigation?.addEventListener) mobileNavigation.addEventListener('change', syncThemeButtonStyle);
+else mobileNavigation?.addListener?.(syncThemeButtonStyle);
+
 // 两项风格独立保存。连选时立即预览，过期的响应不能回滚后一次选择。
 function loadAppearance() {
   const state = $('appearance-state');
@@ -79,6 +88,7 @@ function loadAppearance() {
     const apply = value => {
       control.value = value === 'glass' ? 'glass' : 'flat';
       document.documentElement.dataset[key] = control.value;
+      syncThemeButtonStyle();
     };
     apply(currentSettings()[key]);
     control.disabled = false;
