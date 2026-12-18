@@ -88,3 +88,47 @@ def _plain_mp4():
     assert server.detect_format(p) == '', '真 MP4 不应被识别为压缩包'
     return '真 MP4 不误判为 ZIP'
 check("plain mp4 not detected as zip", _plain_mp4)
+
+
+# 大前缀 + ZIP64 结束记录：真实隐写包常在几百 MB 媒体数据后追加 ZIP64 归档。
+# EOCD 的目录偏移可能是 ZIP64 哨兵，也可能仅条目计数溢出，目录偏移仍为 32 位值；
+# 旧逻辑要么直接跳 ZIP64，要么把 EOCD 当作目录末尾反推，结果错开 ZIP64 记录长度。
+def _zip64_blobs():
+    import io as _io, zipfile as _zipfile
+    limit = _zipfile.ZIP_FILECOUNT_LIMIT
+    _zipfile.ZIP_FILECOUNT_LIMIT = 0  # 小归档也写出 ZIP64 EOCD 与 locator
+    try:
+        buf = _io.BytesIO()
+        with _zipfile.ZipFile(buf, "w", _zipfile.ZIP_STORED) as z:
+            z.writestr("src/a.txt", b"zip64 prefix payload")
+        classic = buf.getvalue()
+    finally:
+        _zipfile.ZIP_FILECOUNT_LIMIT = limit
+    sentinel = bytearray(classic)
+    e = sentinel.rfind(b"PK\x05\x06")
+    _struct.pack_into("<II", sentinel, e + 12, 0xFFFFFFFF, 0xFFFFFFFF)
+    return classic, bytes(sentinel)
+
+def _make_prefixed_zip64():
+    classic, sentinel = _zip64_blobs()
+    # 前缀超过 MP4 头部回退扫描上限（16 MiB），迫使走 EOCD 反推。
+    prefix = (_struct.pack(">I", 32) + b"ftypisom" + _struct.pack(">I", 0x200)
+              + b"isomiso2avc1mp41" + _struct.pack(">I", 8) + b"free")
+    prefix += b"V" * (server.MP4_ZIP_SCAN_LIMIT + 4096 - len(prefix))
+    p = write_file(ROOT + "/prefixed_zip64.mp4", prefix + classic, "wb")
+    q = write_file(ROOT + "/prefixed_zip64_sentinel.mp4", prefix + sentinel, "wb")
+    return p, q, len(prefix)
+
+Z64_PATH, Z64_SENTINEL_PATH, Z64_PREFIX = _make_prefixed_zip64()
+check("prefixed zip64 offset", lambda: server.zip_prefix_offset(Z64_PATH) == Z64_PREFIX)
+check("prefixed zip64 sentinel offset", lambda: server.zip_prefix_offset(Z64_SENTINEL_PATH) == Z64_PREFIX)
+check("prefixed zip64 detected", lambda: server.detect_format(Z64_PATH) == "zip")
+check("prefixed zip64 sentinel detected", lambda: server.detect_format(Z64_SENTINEL_PATH) == "zip")
+check("prefixed zip64 lists", lambda: any(
+    e["Path"].endswith("a.txt") for e in server.do_list(job(), {"path": Z64_SENTINEL_PATH})["entries"]))
+def _prefixed_zip64_extract():
+    d = fresh_dir(ROOT + "/out_prefixed_zip64")
+    r = server.do_extract(job(), {"path": Z64_SENTINEL_PATH, "dest": d})
+    assert r["dest"] == os.path.realpath(d + "/src"), '应直接用顶层文件夹 src: %r' % r["dest"]
+    return open(r["dest"] + "/a.txt", "rb").read() == b"zip64 prefix payload"
+check("prefixed zip64 extracts", _prefixed_zip64_extract)
