@@ -413,10 +413,56 @@ function legacyCopy(text) {
   });
 }
 
-// —— 职责：密码输入弹窗与请求排队 ——
+// —— 职责：密码输入弹窗、显示密码与请求排队 ——
 function passwordModeForEndpoint(endpoint) {
   return endpoint && String(endpoint).indexOf('archive') >= 0 ? 'archive' : 'extract';
 }
+function passwordEncodingValue(encoding) {
+  const enc = String(encoding || '').trim().toLowerCase();
+  return (!enc || enc === 'auto' || enc === 'utf8' || enc === 'utf-8') ? '' : enc;
+}
+function passwordEncodingLabel(encoding) {
+  const enc = passwordEncodingValue(encoding);
+  return enc ? enc.toUpperCase() : 'UTF-8';
+}
+
+// 密码框显示/隐藏：切到 text 后浏览器才允许输入法组词（中文密码在 password 类型下常被键盘禁用）。
+const passwordImeActive = new WeakSet();
+function trackPasswordIme(input) {
+  if (!input) return;
+  input.addEventListener('compositionstart', () => passwordImeActive.add(input));
+  input.addEventListener('compositionend', () => passwordImeActive.delete(input));
+}
+function passwordImeBlocking(event, input) {
+  return !!(event && (event.isComposing || event.keyCode === 229)) || passwordImeActive.has(input);
+}
+function syncPasswordVisibility(input, button, visible) {
+  if (!input || !button) return;
+  input.type = visible ? 'text' : 'password';
+  button.classList.toggle('active', visible);
+  button.setAttribute('aria-pressed', String(visible));
+  const label = visible ? '隐藏密码' : '显示密码';
+  button.title = label;
+  button.setAttribute('aria-label', label);
+}
+function bindPasswordVisibility(input, button) {
+  if (!input || !button) return;
+  button.onclick = () => {
+    const show = input.type === 'password';
+    syncPasswordVisibility(input, button, show);
+    try {
+      input.focus({ preventScroll: true });
+      const end = input.value.length;
+      input.setSelectionRange(end, end);
+    } catch { /* 某些 WebView 不支持 selection */ }
+  };
+}
+trackPasswordIme($('pwd-input'));
+trackPasswordIme($('vault-pass'));
+trackPasswordIme($('vault-edit-pass'));
+bindPasswordVisibility($('pwd-input'), $('pwd-show'));
+bindPasswordVisibility($('vault-pass'), $('vault-pass-show'));
+bindPasswordVisibility($('vault-edit-pass'), $('vault-edit-pass-show'));
 
 // 手输和密码库引用都可以清空。
 let pwdClearAllowed = false;
@@ -431,6 +477,121 @@ function withPassword(payload, pwd, encoding) {
     password: pwd, passwordEncoding: encoding || ''
   });
 }
+
+// 密码库选择状态：选定条目后读取密码用于改编码时的组合核对；按序守卫丢弃过期回包。
+let pwdSelected = null;
+let pwdSelectionSeq = 0;
+let pwdEncodingResolve = null;
+let pwdOkBusy = false;
+function resetPwdSelection() {
+  pwdSelectionSeq++;
+  pwdSelected = null;
+  pwdEncodingResolve = null;
+}
+function setPwdEncodingValue(encoding) {
+  const sel = $('pwd-encoding');
+  if (!sel) return;
+  const value = passwordEncodingValue(encoding);
+  sel.value = [...sel.options].some(o => o.value === value) ? value : '';
+}
+function ensurePwdSavedOption(item) {
+  const sel = $('pwd-saved');
+  if (!item || !item.id) return;
+  if ([...sel.options].some(o => o.value === item.id)) return;
+  const enc = passwordEncodingValue(item.encoding);
+  const opt = document.createElement('option');
+  opt.value = item.id;
+  opt.textContent = (item.label || '未命名') + (enc ? ' · ' + enc.toUpperCase() : '');
+  sel.appendChild(opt);
+}
+function moveSelectedToManual(password) {
+  pwdSelectionSeq++;
+  pwdSelected = null;
+  pwdEncodingResolve = null;
+  $('pwd-saved').value = '';
+  $('pwd-input').value = password || '';
+  syncPwdClear();
+}
+function selectVaultPassword(id) {
+  pwdSelectionSeq++;
+  pwdEncodingResolve = null;
+  const entry = vault.find(v => v.id === id);
+  if (!entry) {
+    pwdSelected = null;
+    syncPwdClear();
+    return;
+  }
+  setPwdEncodingValue(entry.encoding);
+  const selected = { id, encoding: passwordEncodingValue(entry.encoding), password: null };
+  selected.ready = api('/api/vault', 'POST', { action: 'reveal', id }).then(r => {
+    const pwd = typeof r.password === 'string' ? r.password : '';
+    selected.password = pwd;
+    return pwd;
+  });
+  selected.ready.catch(() => { /* 改编码需要密码时再提示 */ });
+  pwdSelected = selected;
+  syncPwdClear();
+}
+
+// 手动修改编码：组合仍在库中则切换库条目；不在库中则改为手动输入并把密码移入输入框。
+function onPwdEncodingChange() {
+  const id = $('pwd-saved').value;
+  const selected = pwdSelected && pwdSelected.id === id ? pwdSelected : null;
+  if (!selected) return;
+  const chosen = $('pwd-encoding').value;
+  const seq = ++pwdSelectionSeq;
+  const task = (async () => {
+    let pwd = selected.password;
+    if (!pwd) {
+      try { pwd = await selected.ready; }
+      catch (e) {
+        if (seq === pwdSelectionSeq && pwdSelected === selected) {
+          setPwdEncodingValue(selected.encoding);
+          toast('读取密码库条目失败: ' + e.message);
+        }
+        return;
+      }
+    }
+    if (seq !== pwdSelectionSeq || pwdSelected !== selected) return;
+    if (!pwd) {
+      setPwdEncodingValue(selected.encoding);
+      toast('读取密码库条目失败，请重新选择');
+      return;
+    }
+    selected.password = pwd;
+    if (chosen === selected.encoding) return; // 改回原编码，原条目即对应组合
+    let item = null;
+    try {
+      const r = await api('/api/vault', 'POST', { action: 'match', password: pwd, encoding: chosen });
+      item = r.item || null;
+    } catch (e) {
+      if (seq !== pwdSelectionSeq || pwdSelected !== selected) return;
+      moveSelectedToManual(pwd);
+      toast('核对密码库失败，已改为手动输入: ' + e.message);
+      return;
+    }
+    if (seq !== pwdSelectionSeq || pwdSelected !== selected) return;
+    if (item && item.id) {
+      ensurePwdSavedOption(item);
+      pwdSelected = { id: item.id, encoding: passwordEncodingValue(item.encoding || chosen),
+        password: pwd, ready: Promise.resolve(pwd) };
+      $('pwd-saved').value = item.id;
+      $('pwd-input').value = '';
+      setPwdEncodingValue(item.encoding || chosen);
+      syncPwdClear();
+    } else {
+      moveSelectedToManual(pwd);
+    }
+  })().catch(e => {
+    if (seq === pwdSelectionSeq && pwdSelected === selected) {
+      setPwdEncodingValue(selected.encoding);
+      toast('切换密码编码失败: ' + e.message);
+    }
+  });
+  pwdEncodingResolve = task;
+  task.finally(() => { if (pwdEncodingResolve === task) pwdEncodingResolve = null; });
+}
+
 // opts.prefill 预填已有密码，opts.canClear 允许清空后确定（回到无密码）
 const pwdQueue = createCallbackQueue((item) => {
   const { desc, onOk, mode, onCancel, opts } = item;
@@ -441,12 +602,14 @@ const pwdQueue = createCallbackQueue((item) => {
   const archiveMode = pending._mode === 'archive';
   // 「提前设置密码」与「包里要密码」是两件事：前者留空即不带密码，后者必须输入
   const settingPwd = archiveMode || !!(opts && opts.canClear);
+  resetPwdSelection();
+  syncPasswordVisibility($('pwd-input'), $('pwd-show'), false);
   $('pwd-title').textContent = archiveMode ? '设置压缩密码' : (settingPwd ? '设置解压密码' : '输入密码');
   $('pwd-input').placeholder = archiveMode ? '压缩密码' : '解压密码';
   $('pwd-desc').textContent = desc || (archiveMode ? '留空则不加密。'
     : (settingPwd ? '留空则不使用密码。' : '该压缩包已加密，请输入解压密码。'));
   $('pwd-ok').textContent = archiveMode ? '应用' : '确定';
-  
+
   // 复用弹窗时先收起清除键，下面按内容再决定是否显示
   const clearBtn = $('pwd-clear');
   if (clearBtn) clearBtn.hidden = true;
@@ -458,8 +621,8 @@ const pwdQueue = createCallbackQueue((item) => {
   const pwdEnc = $('pwd-encoding');
   const caps = archiveMode ? capabilities() : null;
   if (pwdEnc) {
-    
-    pwdEnc.value = archiveMode ? (archivePwdEnc || '') : (prefill ? sessionPasswordEncoding : '');
+    pwdEnc.value = archiveMode ? passwordEncodingValue(archivePwdEnc || '')
+      : (prefill ? passwordEncodingValue(sessionPasswordEncoding) : '');
     const encDisabled = archiveMode ? !caps.passwordEncoding : false;
     setMuted(pwdEnc, encDisabled,
       encDisabled ? '非 ZIP 格式的密码固定按 UTF-8 处理，无需选择编码' : '');
@@ -471,10 +634,9 @@ const pwdQueue = createCallbackQueue((item) => {
       : caps.passwordEncoding
         ? '自研 AES 写入器，密码必须使用创建压缩包时使用的编码。'
         : '非 ZIP 格式的密码固定按 UTF-8 处理，无需选择编码。';
-    
     pwdEncHint.hidden = !!(archiveMode && caps && !caps.passwordEncoding);
   }
-  
+
   const saveWrap = $('pwd-save-wrap');
   if (saveWrap) {
     saveWrap.hidden = false;
@@ -504,12 +666,14 @@ const pwdQueue = createCallbackQueue((item) => {
         const o = document.createElement('option');
         o.value = v.id;
         o.selected = retain === v.id;
-        o.textContent = v.label || '未命名';
+        const enc = passwordEncodingValue(v.encoding);
+        o.textContent = (v.label || '未命名') + (enc ? ' · ' + enc.toUpperCase() : '');
         sel.appendChild(o);
       }
       if (retain && !sel.value) sel.append(new Option('条目不可用，请重新选择',retain,true,true));
       wrap.hidden = false;
       syncPwdClear();
+      if (prefill?.vaultId) selectVaultPassword(prefill.vaultId);
     } else {
       wrap.hidden = true;
     }
@@ -519,6 +683,8 @@ function askPassword(desc, onOk, mode, onCancel, opts) {
   pwdQueue.push({ desc, onOk, mode, onCancel, opts });
 }
 function closePrompt() {
+  resetPwdSelection();
+  syncPasswordVisibility($('pwd-input'), $('pwd-show'), false);
   $('pwd-input').value = '';
   $('pwd-saved').value = '';
   closeModal('pwd-modal');
@@ -530,40 +696,68 @@ function closePrompt() {
   }
 }
 $('pwd-cancel').onclick = closePrompt;
-$('pwd-input').onkeydown = (e) => { if (e.key === 'Enter' && !e.isComposing) $('pwd-ok').click(); };
+$('pwd-input').onkeydown = (e) => {
+  if (e.key === 'Enter' && !passwordImeBlocking(e, $('pwd-input'))) $('pwd-ok').click();
+};
 $('pwd-clear').onclick = () => {
+  resetPwdSelection();
   $('pwd-input').value = '';
   $('pwd-saved').value = '';
   syncPwdClear();
   $('pwd-input').focus();
 };
-$('pwd-input').addEventListener('input', () => { $('pwd-saved').value = ''; syncPwdClear(); });
+$('pwd-input').addEventListener('input', () => {
+  pwdSelectionSeq++;
+  pwdSelected = null;
+  pwdEncodingResolve = null;
+  $('pwd-saved').value = '';
+  syncPwdClear();
+});
 $('pwd-saved').onchange = () => {
   $('pwd-input').value = '';
-  syncPwdClear();
+  const id = $('pwd-saved').value;
+  if (!id) {
+    resetPwdSelection();
+    syncPwdClear();
+    return;
+  }
+  selectVaultPassword(id);
 };
-$('pwd-ok').onclick = () => {
-  const ref = $('pwd-saved').value;
-  const pwd = ref ? { vaultId: ref } : $('pwd-input').value;
-  const canEmpty = !!pending && (pending._mode === 'archive'
-    || !!(pending._opts && pending._opts.canClear));
-  if (!pwd && !canEmpty) { toast('请输入密码'); return; }
-  const encoding = $('pwd-encoding') ? $('pwd-encoding').value : '';
-  const saveToVault = !!($('pwd-save-wrap') && !$('pwd-save-wrap').hidden && $('pwd-save').checked);
-  const fn = pending;
-  $('pwd-input').value = '';
-  $('pwd-saved').value = '';
-  closeModal('pwd-modal'); pending = null;
+$('pwd-encoding').onchange = onPwdEncodingChange;
+$('pwd-ok').onclick = async () => {
+  if (pwdOkBusy) return;
+  const current = pending;
+  if (!current) return;
+  pwdOkBusy = true;
   try {
-    if (fn) fn(pwd, encoding);
-    if (saveToVault && pwd && !ref) {
-      savePassword(pwd, vaultTimeLabel()).then((r) => {
-        if (r && r.existed) toast('该密码已在密码库中');
-        else if (r && r.ok) toast('已存入密码库');
-      });
+    if (pwdEncodingResolve) { try { await pwdEncodingResolve; } catch { /* 已在任务内提示 */ } }
+    if (pending !== current) return;
+    const ref = $('pwd-saved').value;
+    const pwd = ref ? { vaultId: ref } : $('pwd-input').value;
+    const canEmpty = current._mode === 'archive'
+      || !!(current._opts && current._opts.canClear);
+    if (!pwd && !canEmpty) { toast('请输入密码'); return; }
+    const encoding = $('pwd-encoding') ? $('pwd-encoding').value : '';
+    const saveToVault = !!($('pwd-save-wrap') && !$('pwd-save-wrap').hidden && $('pwd-save').checked);
+    const fn = current;
+    resetPwdSelection();
+    syncPasswordVisibility($('pwd-input'), $('pwd-show'), false);
+    $('pwd-input').value = '';
+    $('pwd-saved').value = '';
+    closeModal('pwd-modal'); pending = null;
+    try {
+      if (fn) fn(pwd, encoding);
+      if (saveToVault && pwd && !ref) {
+        savePassword(pwd, vaultTimeLabel(), encoding).then((r) => {
+          if (r && r.existed) toast('该密码已在密码库中');
+          else if (r && r.ok) toast('已存入密码库');
+        });
+      }
+    } finally {
+      pwdQueue.finish();
     }
   } finally {
-    pwdQueue.finish();
+    pwdOkBusy = false;
   }
 };
 
@@ -641,7 +835,16 @@ function renderVault() {
     };
     const main = document.createElement('div');
     main.className = 'vault-main';
-    main.append(name, pw);
+    const enc = passwordEncodingValue(v.encoding);
+    if (enc) {
+      const badge = document.createElement('span');
+      badge.className = 'vault-enc';
+      badge.textContent = passwordEncodingLabel(v.encoding);
+      badge.title = '密码编码 ' + passwordEncodingLabel(v.encoding);
+      main.append(name, badge, pw);
+    } else {
+      main.append(name, pw);
+    }
     const actions = document.createElement('div');
     actions.className = 'vault-actions';
     actions.append(eye, edit, del);
@@ -656,32 +859,38 @@ function vaultTimeLabel() {
   return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
     ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
 }
-async function savePassword(password, label) {
+async function savePassword(password, label, encoding = '') {
   try {
-    const r = await api('/api/vault', 'POST', { action: 'save', password, label });
+    const r = await api('/api/vault', 'POST', { action: 'save', password, label,
+      encoding: encoding || '' });
     await reloadVault();
     return r;
   } catch (e) {
-    toast('保存密码失败: ' + e.message);   
+    toast('保存密码失败: ' + e.message);
     return null;
   }
 }
 let editingVaultId = null;
 async function openVaultEdit(v) {
   editingVaultId = v.id;
+  let r;
   try {
-    const r = await api('/api/vault', 'POST', {action:'reveal', id:v.id});
+    r = await api('/api/vault', 'POST', {action:'reveal', id:v.id});
     if (editingVaultId !== v.id || activeTab !== 'settings' || document.hidden) return;
     $('vault-edit-pass').value = r.password;
   } catch (e) { toast(e.message); return; }
+  $('vault-edit-encoding').value = passwordEncodingValue(r.encoding ?? v.encoding);
   $('vault-edit-label').value = v.label || '';
+  syncPasswordVisibility($('vault-edit-pass'), $('vault-edit-pass-show'), false);
   openModal('vault-edit-modal', '#vault-edit-pass');
 }
 function closeVaultEdit() {
   closeModal('vault-edit-modal');
   editingVaultId = null;
   $('vault-edit-pass').value = '';
+  $('vault-edit-encoding').value = '';
   $('vault-edit-label').value = '';
+  syncPasswordVisibility($('vault-edit-pass'), $('vault-edit-pass-show'), false);
 }
 $('vault-edit-cancel').onclick = closeVaultEdit;
 $('vault-edit-save').onclick = async () => {
@@ -689,21 +898,27 @@ $('vault-edit-save').onclick = async () => {
   if (!password) { toast('请输入密码'); return; }
   try {
     await api('/api/vault', 'POST', { action: 'update', id: editingVaultId,
-      password, label: $('vault-edit-label').value.trim() });
+      password, label: $('vault-edit-label').value.trim(),
+      encoding: $('vault-edit-encoding').value });
     closeVaultEdit();
     await reloadVault();
     toast('已修改');
   } catch (e) { toast('修改失败: ' + e.message); }
 };
-$('vault-edit-pass').onkeydown = (e) => { if (e.key === 'Enter' && !e.isComposing) $('vault-edit-save').click(); };
+$('vault-edit-pass').onkeydown = (e) => {
+  if (e.key === 'Enter' && !passwordImeBlocking(e, $('vault-edit-pass'))) $('vault-edit-save').click();
+};
 
 $('btn-vault-add').onclick = async () => {
   const pw = $('vault-pass').value;
   if (!pw) { toast('请输入密码'); return; }
-  if (await savePassword(pw, $('vault-label').value.trim())) {
+  if (await savePassword(pw, $('vault-label').value.trim(),
+      $('vault-encoding') ? $('vault-encoding').value : '')) {
     toast('已保存到密码库');
-    
-    $('vault-pass').value = ''; $('vault-label').value = '';
+    $('vault-pass').value = '';
+    $('vault-label').value = '';
+    $('vault-encoding').value = '';
+    syncPasswordVisibility($('vault-pass'), $('vault-pass-show'), false);
   }
 };
 
@@ -736,7 +951,7 @@ async function vaultBackup(file) {
     if (file) {
       const data = await crypto.subtle.decrypt(params, key, decode(backup.data));
       const items = JSON.parse(new TextDecoder().decode(data));
-      if (!confirm('合并导入 ' + items.length + ' 条记录？相同密码保留当前备注。')) return;
+      if (!confirm('合并导入 ' + items.length + ' 条记录？相同密码与编码保留当前备注。')) return;
       await api('/api/vault','POST',{action:'import',items});
       await reloadVault();
       toast('导入完成');
@@ -744,7 +959,7 @@ async function vaultBackup(file) {
       const items = [];
       for (const v of vault) {
         const r = await api('/api/vault','POST',{action:'reveal',id:v.id});
-        items.push({label:v.label,password:r.password});
+        items.push({label:v.label,password:r.password,encoding:v.encoding});
       }
       const data = await crypto.subtle.encrypt(params,key,utf.encode(JSON.stringify(items)));
       const blob = new Blob([JSON.stringify({format:'YuZip-1',salt:encode(salt),iv:encode(iv),data:encode(data)})]);
@@ -819,6 +1034,8 @@ function applyConfig(config) {
   buildCodepages($('codepage'));
   buildCodepages($('archive-codepage'));
   buildCodepages($('pwd-encoding'));
+  buildCodepages($('vault-encoding'));
+  buildCodepages($('vault-edit-encoding'));
   if (guessed && $('codepage')) $('codepage').value = guessed;
   const fmt = $('archive-fmt'); fmt.innerHTML = '';
   for (const f of cfg.formats) {

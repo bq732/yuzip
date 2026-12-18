@@ -329,7 +329,11 @@
           <small>仅当前账号可见，点「保存」加入密码库</small>
         </div>
         <div class="vault-add">
-          <input id="vault-pass" type="password" placeholder="密码" autocomplete="new-password" aria-label="密码">
+          <span class="pwd-field vault-pass-field">
+            <input id="vault-pass" type="password" placeholder="密码" autocomplete="new-password" inputmode="text" aria-label="密码">
+            <button id="vault-pass-show" class="pwd-clear pwd-show" type="button" title="显示密码" aria-label="显示密码" aria-pressed="false">👁</button>
+          </span>
+          <select id="vault-encoding" aria-label="密码编码" title="保存到密码库时使用的编码；自动尝试密码时按此编码尝试"></select>
           <input id="vault-label" type="text" placeholder="备注（可选）" title="方便在密码弹窗里认出来" aria-label="备注">
           <button id="btn-vault-add" class="primary" type="button">保存</button>
         </div>
@@ -499,8 +503,9 @@
   <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="pwd-title">
     <h3 id="pwd-title">密码设置</h3>
     <p class="muted" id="pwd-desc">该压缩包已加密，请输入解压密码。</p>
-    <span class="pwd-field">
-      <input id="pwd-input" type="password" placeholder="解压密码" autocomplete="off" aria-label="密码">
+    <span class="pwd-field has-two-actions">
+      <input id="pwd-input" type="password" placeholder="解压密码" autocomplete="off" inputmode="text" aria-label="密码">
+      <button id="pwd-show" class="pwd-clear pwd-show" type="button" title="显示密码" aria-label="显示密码" aria-pressed="false">👁</button>
       <button id="pwd-clear" class="pwd-clear" type="button" title="清除已设置的密码" aria-label="清除密码" hidden>×</button>
     </span>
     <!-- 密码库在前：选密码比改编码常用 -->
@@ -525,7 +530,13 @@
 <div class="modal" id="vault-edit-modal" hidden>
   <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="vault-edit-title">
     <h3 id="vault-edit-title">修改密码</h3>
-    <label for="vault-edit-pass">密码<input id="vault-edit-pass" type="password" placeholder="新密码" autocomplete="new-password"></label>
+    <label for="vault-edit-pass">密码
+      <span class="pwd-field">
+        <input id="vault-edit-pass" type="password" placeholder="新密码" autocomplete="new-password" inputmode="text">
+        <button id="vault-edit-pass-show" class="pwd-clear pwd-show" type="button" title="显示密码" aria-label="显示密码" aria-pressed="false">👁</button>
+      </span>
+    </label>
+    <label for="vault-edit-encoding">密码编码<select id="vault-edit-encoding"></select></label>
     <label for="vault-edit-label">备注<input id="vault-edit-label" type="text" placeholder="备注（可选）"></label>
     <div class="modal-actions">
       <button id="vault-edit-cancel" class="ghost" type="button">取消</button>

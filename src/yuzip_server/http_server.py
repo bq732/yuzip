@@ -587,6 +587,18 @@ def _post_vault(handler, data, uid):
         existed = False
         if action == "list":
             items = _yz_vault.vault_list(uid)
+        elif action == "match":
+            pwd = data.get("password")
+            if not isinstance(pwd, str) or not pwd:
+                _yz_http_helpers.error(handler, 400, "密码必须是非空字符串")
+                return
+            enc = data.get("encoding")
+            if enc is not None and not isinstance(enc, str):
+                _yz_http_helpers.error(handler, 400, "密码编码必须是字符串")
+                return
+            item = _yz_vault.vault_match(uid, pwd, enc or "")
+            _yz_http_helpers.json_response(handler, 200, {"ok": True, "item": item})
+            return
         elif action == "import":
             incoming = data.get("items")
             if not isinstance(incoming, list) or not (0 < len(incoming) <= _yz_vault.VAULT_MAX):
@@ -594,14 +606,20 @@ def _post_vault(handler, data, uid):
             with _yz_vault.VAULT_LOCK:
                 db = _yz_vault._vault_load()
                 items = db.setdefault(_yz_vault._vault_key(uid), [])
-                seen = {it["password"] for it in items}
+                seen = {(it.get("password"), _yz_vault.vault_entry_encoding(it))
+                        for it in items if isinstance(it, dict)}
                 for row in incoming:
                     if (not isinstance(row, dict) or not isinstance(row.get("password"), str)
                             or not row["password"] or not isinstance(row.get("label"), str)):
                         raise ValueError("条目格式错误")
-                    if row["password"] not in seen:
-                        items.append(dict(id=uuid.uuid4().hex[:10], label=row["label"], password=row["password"]))
-                        seen.add(row["password"])
+                    enc_raw = row.get("encoding")
+                    if enc_raw is not None and not isinstance(enc_raw, str):
+                        raise ValueError("条目编码格式错误")
+                    enc = _yz_vault.vault_normalize_encoding(enc_raw, row["password"])
+                    if (row["password"], enc) not in seen:
+                        items.append(dict(id=uuid.uuid4().hex[:10], label=row["label"],
+                                          password=row["password"], encoding=enc))
+                        seen.add((row["password"], enc))
                 if len(items) > _yz_vault.VAULT_MAX:
                     raise ValueError("导入后超过容量，未保存")
                 _yz_vault._vault_save(db)
@@ -610,7 +628,8 @@ def _post_vault(handler, data, uid):
             if not item:
                 _yz_http_helpers.error(handler, 404, "密码条目已失效")
             else:
-                _yz_http_helpers.json_response(handler, 200, {"ok": True, "password": item["password"]})
+                _yz_http_helpers.json_response(handler, 200, {"ok": True, "password": item["password"],
+                    "encoding": _yz_vault.vault_entry_encoding(item)})
             return
         elif action == "save":
             pwd = data.get("password")
@@ -618,7 +637,11 @@ def _post_vault(handler, data, uid):
             if not isinstance(pwd, str) or not pwd:
                 _yz_http_helpers.error(handler, 400, "密码必须是非空字符串")
                 return
-            is_new = _yz_vault.vault_remember(uid, pwd, data.get("label"))
+            enc = data.get("encoding", "")
+            if enc is not None and not isinstance(enc, str):
+                _yz_http_helpers.error(handler, 400, "密码编码必须是字符串")
+                return
+            is_new = _yz_vault.vault_remember(uid, pwd, data.get("label"), encoding=enc or "")
             items = _yz_vault.vault_list(uid)
             existed = not is_new
         elif action == "update":
@@ -626,8 +649,13 @@ def _post_vault(handler, data, uid):
             if not isinstance(pwd, str) or not pwd:
                 _yz_http_helpers.error(handler, 400, "密码必须是非空字符串")
                 return
-            if not _yz_vault.vault_update(uid, data.get("id"), pwd,
-                                data.get("label"), merge=False):
+            has_enc = "encoding" in data and data.get("encoding") is not None
+            enc = data.get("encoding")
+            if has_enc and not isinstance(enc, str):
+                _yz_http_helpers.error(handler, 400, "密码编码必须是字符串")
+                return
+            if not _yz_vault.vault_update(uid, data.get("id"), pwd, data.get("label"),
+                                          merge=False, encoding=enc if has_enc else None):
                 _yz_http_helpers.error(handler, 400, "没有找到要修改的密码条目")
                 return
             items = _yz_vault.vault_list(uid)
@@ -640,7 +668,8 @@ def _post_vault(handler, data, uid):
     except Exception as exc:
         _yz_http_helpers.error(handler, 400 if isinstance(exc, ValueError) else 500, "密码库操作失败: %s" % exc)
         return
-    safe = [{"id": it.get("id"), "label": it.get("label")} for it in items]
+    safe = [{"id": it.get("id"), "label": it.get("label"),
+             "encoding": _yz_vault.vault_entry_encoding(it)} for it in items]
     _yz_http_helpers.json_response(handler, 200, {"ok": True, "items": safe, "capacity": _yz_vault.VAULT_MAX,
                               "existed": existed})
     return
@@ -971,6 +1000,7 @@ class Handler(BaseHTTPRequestHandler):
                 _yz_http_helpers.error(self, 400, "密码条目已失效，请重新选择")
                 return
             data["password"] = item["password"]
+            data["passwordEncoding"] = _yz_vault.vault_entry_encoding(item)
         data.pop("_selection_identity", None)
         if path in ("/api/extract", "/api/preview"):
             try:

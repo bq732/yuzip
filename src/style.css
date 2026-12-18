@@ -256,6 +256,7 @@ button.tab:active{transform:scale(.94)}
 
 /* 表单控件 */
 input,select,button{font:inherit;color:var(--ink);font-family:inherit}
+input[type=password]::-ms-reveal{display:none}
 input[type=text],input[type=password],input[type=number],select{
   border:1px solid var(--line-strong);border-radius:var(--r-sm);
   padding:8px 11px;background:var(--bg-elev);
@@ -301,14 +302,20 @@ label.inline-field select{min-width:88px}
 .ex-pwd,.pw-picker{display:flex;flex-direction:column;align-items:flex-start;gap:2px}
 /* 密码输入右侧清除键：只占输入框内的一小块 */
 .pwd-field{position:relative;display:block}
-.pwd-field #pwd-input{width:100%;padding-right:34px}
+.pwd-field input[type=password],.pwd-field input[type=text]{width:100%;padding-right:34px}
+.pwd-field.has-two-actions input{padding-right:62px}
 .pwd-clear{
   position:absolute;top:50%;right:6px;transform:translateY(-50%);
   width:22px;height:22px;padding:0;border:0;border-radius:50%;
   background:transparent;color:var(--muted);font-size:16px;line-height:1;
   cursor:pointer;
 }
+.pwd-field.has-two-actions .pwd-show{right:32px}
+.pwd-show.active{color:var(--accent)}
 .pwd-clear:hover{background:var(--line);color:var(--ink)}
+.vault-pass-field{flex:1 1 160px;min-width:0}
+#vault-encoding{flex:0 1 190px;min-width:0}
+.vault-enc{font-size:11px;line-height:1.5;padding:1px 5px;border:1px solid var(--line);border-radius:6px;color:var(--muted)}
 .ar-divider{grid-column:1/-1;width:100%;height:0;margin:0;border:0;border-top:1px solid var(--line)}
 
 button{
@@ -659,7 +666,8 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
   /* 只约束直接子级提示，避免影响嵌套的密码提示。 */
   /* 备注只作短标识，不必占满整行。 */
   .vault-add{display:grid;grid-template-columns:minmax(0,1fr) auto}
-  #vault-pass{grid-column:1/-1;min-width:0}
+  .vault-pass-field{grid-column:1/-1;min-width:0}
+  #vault-encoding{grid-column:1/-1;width:100%;min-width:0}
   #vault-label{min-width:0}
 
   .grid{grid-template-columns:1fr;gap:12px}

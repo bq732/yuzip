@@ -31,6 +31,31 @@ VAULT_LOCK = threading.RLock()  # 可重入：_vault_key_bytes 会在已持锁�
 VAULT_MAX = 200
 _VAULT_KEY = None
 
+
+def vault_normalize_encoding(encoding, password=None):
+    """归一化密码库条目的编码；操作密码时同时拒绝无法用该编码表示的字符。"""
+    enc = str(encoding or "").strip().lower()
+    if not enc or enc in ("auto", "utf8", "utf-8"):
+        enc = "utf-8"
+    if enc not in ("utf-8",) + tuple(_yz_codec.CODEPAGES):
+        raise ValueError("不支持的密码编码: %s" % (encoding,))
+    if password:
+        try:
+            password.encode(enc)
+        except (UnicodeEncodeError, LookupError):
+            raise ValueError("密码包含该编码无法表示的字符，请更换编码或改用 UTF-8")
+    return enc
+
+
+def vault_entry_encoding(item):
+    """条目的有效编码；旧库无 encoding 字段或值损坏时按 UTF-8 兼容读取。"""
+    if not isinstance(item, dict):
+        return "utf-8"
+    try:
+        return vault_normalize_encoding(item.get("encoding"))
+    except ValueError:
+        return "utf-8"
+
 def _vault_key_bytes():
     """0600 的随机密钥文件；密钥文件损坏（缺失/过短）时重建，避免启动崩溃。"""
     global _VAULT_KEY
@@ -154,6 +179,7 @@ def _vault_load():
         for it in items:
             if isinstance(it, dict) and "password" in it:
                 it["password"] = _vault_dec(it["password"])
+                it["encoding"] = vault_entry_encoding(it)
     for owner, items in data.items():
         if not isinstance(items, list):
             continue
@@ -201,20 +227,23 @@ def vault_list(uid):
     """某个用户已保存的密码条目（包含密码：用户自己拥有这些密码）。"""
     with VAULT_LOCK:
         items = _vault_load().get(_vault_key(uid)) or []
-    return [it for it in items if isinstance(it, dict) and it.get("password")]
+    return [dict(it, encoding=vault_entry_encoding(it))
+            for it in items if isinstance(it, dict) and it.get("password")]
 
-def vault_remember(uid, password, label=""):
-    """保存一次密码；已存在则原样保留该条目，不覆盖用户自定义的备注。"""
+def vault_remember(uid, password, label="", encoding="utf-8"):
+    """保存一次密码；密码与编码组合已存在则保留原条目及备注，不覆盖用户自定义备注。"""
     password = password if password is not None else ""
     if not password:
         return False
+    enc = vault_normalize_encoding(encoding, password)
     with VAULT_LOCK:
         data = _vault_load()
         key = _vault_key(uid)
         items = data.get(key) or []
         entry = None
         for it in items:
-            if isinstance(it, dict) and it.get("password") == password:
+            if (isinstance(it, dict) and it.get("password") == password
+                    and vault_entry_encoding(it) == enc):
                 entry = it
                 break
         is_new = entry is None
@@ -222,15 +251,17 @@ def vault_remember(uid, password, label=""):
             if len(items) >= VAULT_MAX:
                 raise ValueError("密码库已满，请先整理已有条目")
             entry = {"id": uuid.uuid4().hex[:10], "password": password,
-                     "label": (label or "未命名").strip()}
+                     "label": (label or "未命名").strip(), "encoding": enc}
             items.append(entry)
+        elif entry.get("encoding") != enc:
+            entry["encoding"] = enc
         data[key] = items
         _vault_save(data)
     # 返回是否新建，界面据此区分「已存入」与「已存在」。
     return is_new
 
-def vault_update(uid, entry_id, password, label, *, merge=True):
-    """按条目 id 修改密码或备注；密码不能为空，且改后不能与别的条目重复。"""
+def vault_update(uid, entry_id, password, label, *, merge=True, encoding=None):
+    """按条目 id 修改密码、备注或编码；密码不能为空，且改后不能与别的条目重复。"""
     password = password if password is not None else ""
     if not password:
         return False
@@ -245,18 +276,39 @@ def vault_update(uid, entry_id, password, label, *, merge=True):
                 break
         if target is None:
             return False
-        if not merge and any(it is not target and it.get("password") == password for it in items):
-            raise ValueError("该密码已存在，请保留或手动删除重复条目")
-        items = [it for it in items if it is target or it.get("password") != password]
-        if target.get("password") != password:
+        old_enc = vault_entry_encoding(target)
+        new_enc = old_enc if encoding is None else vault_normalize_encoding(encoding, password)
+        if encoding is None:
+            vault_normalize_encoding(new_enc, password)
+        if not merge and any(it is not target and it.get("password") == password
+                             and vault_entry_encoding(it) == new_enc for it in items):
+            raise ValueError("该密码与编码组合已存在，请保留或手动删除重复条目")
+        items = [it for it in items if it is target or
+                 not (it.get("password") == password and vault_entry_encoding(it) == new_enc)]
+        if target.get("password") != password or old_enc != new_enc:
             target.pop("hits", None)
             target.pop("lastHit", None)
         target["password"] = password
+        target["encoding"] = new_enc
         if label is not None:
             target["label"] = (label or "未命名").strip()
         data[key] = items
         _vault_save(data)
         return True
+
+
+def vault_match(uid, password, encoding=""):
+    """按密码与编码组合查找条目；返回不含密码明文的摘要，未命中返回 None。"""
+    if not isinstance(password, str) or not password:
+        return None
+    enc = vault_normalize_encoding(encoding)
+    with VAULT_LOCK:
+        items = _vault_load().get(_vault_key(uid)) or []
+    for it in items:
+        if (isinstance(it, dict) and it.get("password") == password
+                and vault_entry_encoding(it) == enc):
+            return {"id": it.get("id"), "label": it.get("label"), "encoding": enc}
+    return None
 
 def vault_forget(uid, entry_id):
     with VAULT_LOCK:
@@ -277,8 +329,10 @@ def _record_vault_hit(uid, cand, settings):
     try:
         with VAULT_LOCK:
             data = _vault_load()
+            cand_enc = vault_entry_encoding(cand)
             for item in data.get(_vault_key(uid), []):
-                if item.get("password") == cand["password"]:
+                if (item.get("password") == cand.get("password")
+                        and vault_entry_encoding(item) == cand_enc):
                     global _hit_timer
                     key = (_vault_key(uid), item["id"])
                     _pending_hits[key] = (_pending_hits.get(key, (0,))[0] + 1, time.time())

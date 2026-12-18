@@ -72,7 +72,16 @@ function renderVault() {
     };
     const main = document.createElement('div');
     main.className = 'vault-main';
-    main.append(name, pw);
+    const enc = passwordEncodingValue(v.encoding);
+    if (enc) {
+      const badge = document.createElement('span');
+      badge.className = 'vault-enc';
+      badge.textContent = passwordEncodingLabel(v.encoding);
+      badge.title = '密码编码 ' + passwordEncodingLabel(v.encoding);
+      main.append(name, badge, pw);
+    } else {
+      main.append(name, pw);
+    }
     const actions = document.createElement('div');
     actions.className = 'vault-actions';
     actions.append(eye, edit, del);
@@ -87,32 +96,38 @@ function vaultTimeLabel() {
   return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
     ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
 }
-async function savePassword(password, label) {
+async function savePassword(password, label, encoding = '') {
   try {
-    const r = await api('/api/vault', 'POST', { action: 'save', password, label });
+    const r = await api('/api/vault', 'POST', { action: 'save', password, label,
+      encoding: encoding || '' });
     await reloadVault();
     return r;
   } catch (e) {
-    toast('保存密码失败: ' + e.message);   
+    toast('保存密码失败: ' + e.message);
     return null;
   }
 }
 let editingVaultId = null;
 async function openVaultEdit(v) {
   editingVaultId = v.id;
+  let r;
   try {
-    const r = await api('/api/vault', 'POST', {action:'reveal', id:v.id});
+    r = await api('/api/vault', 'POST', {action:'reveal', id:v.id});
     if (editingVaultId !== v.id || activeTab !== 'settings' || document.hidden) return;
     $('vault-edit-pass').value = r.password;
   } catch (e) { toast(e.message); return; }
+  $('vault-edit-encoding').value = passwordEncodingValue(r.encoding ?? v.encoding);
   $('vault-edit-label').value = v.label || '';
+  syncPasswordVisibility($('vault-edit-pass'), $('vault-edit-pass-show'), false);
   openModal('vault-edit-modal', '#vault-edit-pass');
 }
 function closeVaultEdit() {
   closeModal('vault-edit-modal');
   editingVaultId = null;
   $('vault-edit-pass').value = '';
+  $('vault-edit-encoding').value = '';
   $('vault-edit-label').value = '';
+  syncPasswordVisibility($('vault-edit-pass'), $('vault-edit-pass-show'), false);
 }
 $('vault-edit-cancel').onclick = closeVaultEdit;
 $('vault-edit-save').onclick = async () => {
@@ -120,21 +135,27 @@ $('vault-edit-save').onclick = async () => {
   if (!password) { toast('请输入密码'); return; }
   try {
     await api('/api/vault', 'POST', { action: 'update', id: editingVaultId,
-      password, label: $('vault-edit-label').value.trim() });
+      password, label: $('vault-edit-label').value.trim(),
+      encoding: $('vault-edit-encoding').value });
     closeVaultEdit();
     await reloadVault();
     toast('已修改');
   } catch (e) { toast('修改失败: ' + e.message); }
 };
-$('vault-edit-pass').onkeydown = (e) => { if (e.key === 'Enter' && !e.isComposing) $('vault-edit-save').click(); };
+$('vault-edit-pass').onkeydown = (e) => {
+  if (e.key === 'Enter' && !passwordImeBlocking(e, $('vault-edit-pass'))) $('vault-edit-save').click();
+};
 
 $('btn-vault-add').onclick = async () => {
   const pw = $('vault-pass').value;
   if (!pw) { toast('请输入密码'); return; }
-  if (await savePassword(pw, $('vault-label').value.trim())) {
+  if (await savePassword(pw, $('vault-label').value.trim(),
+      $('vault-encoding') ? $('vault-encoding').value : '')) {
     toast('已保存到密码库');
-    
-    $('vault-pass').value = ''; $('vault-label').value = '';
+    $('vault-pass').value = '';
+    $('vault-label').value = '';
+    $('vault-encoding').value = '';
+    syncPasswordVisibility($('vault-pass'), $('vault-pass-show'), false);
   }
 };
 
@@ -167,7 +188,7 @@ async function vaultBackup(file) {
     if (file) {
       const data = await crypto.subtle.decrypt(params, key, decode(backup.data));
       const items = JSON.parse(new TextDecoder().decode(data));
-      if (!confirm('合并导入 ' + items.length + ' 条记录？相同密码保留当前备注。')) return;
+      if (!confirm('合并导入 ' + items.length + ' 条记录？相同密码与编码保留当前备注。')) return;
       await api('/api/vault','POST',{action:'import',items});
       await reloadVault();
       toast('导入完成');
@@ -175,7 +196,7 @@ async function vaultBackup(file) {
       const items = [];
       for (const v of vault) {
         const r = await api('/api/vault','POST',{action:'reveal',id:v.id});
-        items.push({label:v.label,password:r.password});
+        items.push({label:v.label,password:r.password,encoding:v.encoding});
       }
       const data = await crypto.subtle.encrypt(params,key,utf.encode(JSON.stringify(items)));
       const blob = new Blob([JSON.stringify({format:'YuZip-1',salt:encode(salt),iv:encode(iv),data:encode(data)})]);
