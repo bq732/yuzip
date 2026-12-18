@@ -1,10 +1,24 @@
 // 从仓库根目录运行。依赖 Playwright 与 Chromium，可用 YUZIP_CHANNEL=chrome 选择已安装的浏览器。
-const {chromium, webkit} = require('playwright');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 
 (async () => {
-  const browser = process.env.YUZIP_WEBKIT ? await webkit.launch() : await chromium.launch({channel:process.env.YUZIP_CHANNEL || undefined});
+  // 缺少 Playwright 或未安装浏览器时优雅跳过，不阻塞 CI。
+  const skip = msg => console.log('SKIP ' + msg);
+  let chromium, webkit;
+  try {
+    ({chromium, webkit} = require('playwright'));
+  } catch {
+    skip('未安装 Playwright，跳过浏览器测试');
+    return;
+  }
+  let browser;
+  try {
+    browser = process.env.YUZIP_WEBKIT ? await webkit.launch() : await chromium.launch({channel:process.env.YUZIP_CHANNEL || undefined});
+  } catch (e) {
+    skip('浏览器不可用，跳过浏览器测试：' + String(e.message).split('\n')[0]);
+    return;
+  }
   try {
     const page = await browser.newPage({viewport:{width:390,height:844},colorScheme:'light'});
     page.setDefaultTimeout(8000);
@@ -424,6 +438,22 @@ const path = require('node:path');
     assert.equal(submitted.options.recursiveExtract,true);
     assert.equal(submitted.options.protectResources,false);
     assert.equal(submitted.options.pairVolumes,false);
+    // 压缩摘要回归：设压缩密码后 packSummary 必须走 capabilities()，不能抛 archiveCaps ReferenceError。
+    await page.click('#tab-create');
+    await page.selectOption('#archive-fmt','7z');
+    await page.fill('#src-path','/vol1/u/摘要来源.txt');
+    await page.click('#btn-add-src');
+    await page.waitForFunction(()=>document.querySelector('#src-path').value==='');
+    assert.doesNotMatch(await page.textContent('#pack-summary'),/加密并隐藏文件名|加密内容/);
+    const errorsBeforeArchivePwd = errors.length;
+    await page.click('#btn-archive-pwd');
+    await page.fill('#pwd-input','summary-pass');
+    await page.click('#pwd-ok');
+    assert.match(await page.textContent('#pack-summary'),/加密并隐藏文件名/);
+    await page.selectOption('#archive-fmt','zip');
+    assert.match(await page.textContent('#pack-summary'),/加密内容/);
+    assert.deepEqual(errors.slice(errorsBeforeArchivePwd),[],'压缩密码与摘要不应产生页面错误（原 archiveCaps ReferenceError）');
+    console.log('PASS archive password summary for 7z and zip without ReferenceError');
     console.log('PASS direct file and folder grants, manual input, old host, shared administration, revoke, per-task options and delete preflight');
     assert.deepEqual(errors,[]);
     console.log('PASS four appearance combinations, reload, failed save, fnOS theme, cancel, vault, settings, 9 widths, keep original, 30k tree, paged search, selection, overwrite preview, recovery and mobile theme without event bus');

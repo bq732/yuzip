@@ -90,6 +90,51 @@ test('旧轮询响应不会移除刚提交任务的密码重试参数', async ()
   assert.deepEqual([...app.jobParams.keys()], ['new']);
 });
 
+test('首刷的待密码任务也弹框，不按历史任务跳过', async () => {
+  const app = setup();
+  const file = path.join(__dirname, '../src/app_modules/10-tasks.js');
+  vm.runInContext(fs.readFileSync(file, 'utf8'), app, { filename: file });
+  vm.runInContext('var SEEN_JOBS_MAX = 500;', app);   // 09-sources.js 中定义，这里只需常量值
+  app.setStatus = () => {};
+  app.drawTaskList = () => {};
+  app.passwordModeForEndpoint = () => 'extract';   // 04-password.js 中定义，此处只需返回 extract 模式
+  app.jobParams = new Map();   // 首刷没有本会话的 jobParams
+  const prompts = [];
+  app.askPassword = (message, ok, mode, cancel) => prompts.push({ message, ok, mode, cancel });
+  app.api = async () => ({ jobs: [
+    { id: 'pw-first', done: true, needPassword: true, ok: false, kind: 'extract' }
+  ] });
+  const jobs = await app.refreshTasks();
+  assert.equal(jobs.length, 1);
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0].message, /重新输入该任务的密码/);
+  assert.equal(prompts[0].mode, 'extract');
+  assert.equal(vm.runInContext('seenJobs.has("pw-first")', app), true);
+  assert.equal(vm.runInContext('firstTaskSync', app), false);
+});
+
+test('待确认任务继续后生成的新任务仍会在首刷弹密码框', async () => {
+  const app = setup();
+  const file = path.join(__dirname, '../src/app_modules/10-tasks.js');
+  vm.runInContext(fs.readFileSync(file, 'utf8'), app, { filename: file });
+  vm.runInContext('var SEEN_JOBS_MAX = 500;', app);
+  app.setStatus = () => {};
+  app.drawTaskList = () => {};
+  app.passwordModeForEndpoint = () => 'extract';
+  app.startMonitor = () => {};
+  app.jobParams = new Map();
+  const prompts = [];
+  app.askPassword = (message, ok, mode, cancel) => prompts.push({ message, ok, mode, cancel });
+  app.api = async url => {
+    if (url === '/api/resolve-confirm') return { id: 'continued-1' };
+    return { jobs: [{ id: 'continued-1', done: true, needPassword: true, ok: false, kind: 'extract' }] };
+  };
+  await app.resolveSizeConfirm('confirm-1', 'continued');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0].message, /重新输入该任务的密码/);
+});
+
 test('勾选目录后取消内层包，只提交剩余文件，重新勾选后恢复目录状态', async () => {
   const app = setup();
   const file = path.join(__dirname, '../src/app_modules/08-tree.js');

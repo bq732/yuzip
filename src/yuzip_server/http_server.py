@@ -613,6 +613,10 @@ def _post_list_page(handler, data, uid):
 @_value_error_as_400
 def _post_authorizations(handler, data, uid):
     action = data.get("action", "list")
+    # X-Trim-Isadmin 由飞牛网关在转发时统一注入：服务端只监听 0600 的
+    # unix socket（默认仅属主网关可连），客户端无法直连伪造此头。
+    # 与 _can_set_parallel 不同，这里不能用 uid==0 替代——飞牛管理员不一定是 uid 0，
+    # 否则会破坏「管理员添加/撤销共享目录」这一合法功能。
     admin = handler.headers.get("X-Trim-Isadmin", "").lower() == "true"
     if action != "list" and handler.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
         raise ValueError("请使用 JSON 请求")
