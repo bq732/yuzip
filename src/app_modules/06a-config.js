@@ -39,7 +39,12 @@ const FALLBACK_CONFIG = {
 };
 async function loadConfig() {
   try {
-    cfg = await api('/api/config');
+    // 旧版入口或静态开发页未内嵌配置时，保留原有接口。
+    const raw = $('startup-config')?.textContent;
+    if (raw) {
+      try { cfg = JSON.parse(raw); } catch { /* 回退到接口 */ }
+    }
+    if (!cfg?.ok) cfg = await api('/api/config');
     setStatus(true);
   } catch (e) {
     // 拉取失败给降级默认值，避免下拉永久空白

@@ -145,15 +145,15 @@ html[data-starting]::before {
 @keyframes startup-wait { to { visibility:visible } }
 
 *{box-sizing:border-box}
-/* 传统滚动条始终预留同一宽度，覆盖式滚动条不额外占位。 */
-html{-webkit-text-size-adjust:100%;scrollbar-gutter:stable}
+/* 在应用内部滚动，根背景铺满 iframe，包括短页面右侧预留的滚动条区域。 */
+html{-webkit-text-size-adjust:100%;height:100%;overflow:hidden;background:var(--bg)}
+body{height:100%;overflow-y:auto;scrollbar-gutter:stable}
 @supports not (scrollbar-gutter:stable){
   body{overflow-y:scroll}
 }
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 body{
   margin:0;
-  background:var(--bg);
   color:var(--ink);
   font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
   -webkit-font-smoothing:antialiased;
@@ -829,7 +829,7 @@ dialog::backdrop{background:#08112180}
   #btn-archive{min-height:52px;padding:10px 16px}
   #sel-count{font-size:13px}
   #panel-settings .fold{min-height:44px}
-  html{scroll-padding-bottom:calc(var(--nav-h) + 80px)}
+  body{scroll-padding-bottom:calc(var(--nav-h) + 80px)}
   .toast{bottom:calc(var(--nav-h) + 84px);pointer-events:none}
   .tree-tools input{flex:1 1 145px}
   .tree-tools button,.list-tools button{min-height:40px}
@@ -901,7 +901,7 @@ input[type=checkbox]{accent-color:#1869e3}
 #theme-toggle.ghost[data-style=glass]:hover{background:linear-gradient(148deg,var(--ice),transparent 68%),var(--lens)}
 #panel-settings .card-head small{font-size:13px}
 @media(min-width:641px){
-  html{scroll-padding-top:96px}
+  body{scroll-padding-top:96px}
   :root[data-nav-style=glass] .topbar::before{
     content:"";position:absolute;inset:0 min(-16px,calc(50% - 50vw + 8px));z-index:-1;pointer-events:none;
     background:linear-gradient(var(--sheet),transparent);

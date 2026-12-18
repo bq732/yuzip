@@ -2,6 +2,9 @@
 
 import collections
 import glob
+import gzip
+import hashlib
+import json
 import fcntl
 import functools
 import os
@@ -18,7 +21,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler
 from . import config as _yz_config
 
-# 静态资源按 (mtime_ns, size) 缓存内容，配 If-Modified-Since 回 304。
+# stat 仅用于服务端复用已读文件。浏览器的地址与 ETag 由内容决定，重新打包不影响命中。
 # 用有上限的 LRU，避免静态文件路径极多时缓存无限增长（其它缓存均有上限，此处补上）。
 _STATIC_CACHE = collections.OrderedDict()
 _STATIC_CACHE_MAX = 128
@@ -43,14 +46,14 @@ def _static_file(target):
         st = os.stat(target)
     except OSError:
         return None
-    key = (st.st_mtime_ns, st.st_size)
-    if cached is not None and cached[0:2] == key:
+    key = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
+    if cached is not None and cached[0] == key:
         # 多线程下 stat 期间该键可能已被淘汰，忽略 KeyError。
         try:
             _STATIC_CACHE.move_to_end(target)
         except KeyError:
             pass
-        return cached
+        return cached[1]
     ext = os.path.splitext(target)[1].lower()
     mime = {
         ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -62,10 +65,9 @@ def _static_file(target):
             data = f.read()
     except OSError:
         return None
-    # ETag 用 mtime_ns+size 拼出，足够区分版本且无需对整包算哈希。
-    etag = '"%x-%x"' % key
+    etag = _content_tag(data)
     result = (st.st_mtime_ns, st.st_size, etag, mime, data)
-    _STATIC_CACHE[target] = result
+    _STATIC_CACHE[target] = (key, result)
     try:
         _STATIC_CACHE.move_to_end(target)
     except KeyError:
@@ -73,6 +75,85 @@ def _static_file(target):
     while len(_STATIC_CACHE) > _STATIC_CACHE_MAX:
         _STATIC_CACHE.popitem(last=False)
     return result
+
+
+def _content_tag(data):
+    return '"' + hashlib.sha256(data).hexdigest() + '"'
+
+
+def _page_config(uid):
+    """首屏只需要本地设置和功能列表。目录 ACL 留给内置文件浏览器。"""
+    home = ""
+    for guess in sorted(glob.glob("/vol*/%d" % int(uid))):
+        if re.fullmatch(r"/vol\d+/%d" % int(uid), guess) and os.path.isdir(guess):
+            home = guess
+            break
+    formats = ["7z", "zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "gz", "bz2", "xz"]
+    return {
+        "ok": True, "app": _yz_config.APP_NAME,
+        "codepages": _yz_codec.codepage_choices(),
+        "formats": formats,
+        "archiveCapabilities": {f: _yz_archive.archive_format_capabilities(f) for f in formats},
+        "extractOnly": ["rar", "rar5", "arj", "lzh", "iso", "cab", "wim"],
+        "home": home, "canSetParallel": _can_set_parallel(uid),
+        "canRequestAccess": bool(os.environ.get("TRIM_API_TOKEN")),
+        "settings": _yz_settings.get_settings(uid),
+    }
+
+
+_ASSETS = ("vendor/trimjs.js", "app.js", "style.css")
+
+
+@functools.lru_cache(maxsize=2)
+def _versioned_module(data, sdk_tag):
+    # 模块的真实 import 与 HTML 中的预加载必须指向完全相同的 SDK 地址。
+    data = data.replace(b"'./vendor/trimjs.js'", b"'./vendor/trimjs.js?v=" + sdk_tag[1:-1].encode() + b"'", 1)
+    return _content_tag(data), data
+
+
+def _asset(root, name):
+    target = os.path.realpath(os.path.join(root, name))
+    if not target.startswith(root + os.sep):
+        return None
+    item = _static_file(target)
+    if not item:
+        return None
+    _, _, tag, mime, data = item
+    if name == "app.js":
+        sdk = _asset(root, "vendor/trimjs.js")
+        if sdk:
+            tag, data = _versioned_module(data, sdk[0])
+    return tag, mime, data
+
+
+def _entry_html(root, data, uid):
+    for name in _ASSETS:
+        asset = _asset(root, name)
+        if asset:
+            ref = b'"' + name.encode() + b'"'
+            data = data.replace(ref, ref[:-1] + b'?v=' + asset[0][1:-1].encode() + b'"')
+    if _yz_core.valid_uid(uid):
+        config = _page_config(uid)
+        config["deferBrowseRoots"] = True
+        config["themeScope"] = str(int(uid))
+        payload = json.dumps(config, ensure_ascii=True, separators=(",", ":")).replace("<", "\\u003c")
+        data = data.replace(b'<script type="application/json" id="startup-config"></script>',
+                            b'<script type="application/json" id="startup-config">' + payload.encode() + b'</script>', 1)
+    return data
+
+
+def _accepts_gzip(value):
+    for item in value.lower().split(","):
+        coding, *params = item.strip().split(";")
+        if coding.strip() == "gzip":
+            return not any(re.fullmatch(r"\s*q\s*=\s*0(?:\.0*)?\s*", p) for p in params)
+    return False
+
+
+@functools.lru_cache(maxsize=6)
+def _compressed_asset(data):
+    return gzip.compress(data, compresslevel=5, mtime=0)
+
 
 def _get_owned_job(jid, uid):
     """从 JOBS 取任务并校验 owner（越权视为不存在）；须持 JOBS_LOCK。"""
@@ -712,28 +793,17 @@ class Handler(BaseHTTPRequestHandler):
                 return
             _yz_http_helpers.json_response(self, 200, {"ok": True, "items": _yz_commit.recoveries(uid)})
             return
-        if path == "/api/config":
+        if path in ("/api/config", "/api/browse-roots"):
             uid = self._uid()
             if not _yz_core.valid_uid(uid):
                 _yz_http_helpers.error(self, 401, "缺少有效的网关用户身份")
                 return
-            home = ""
-            for guess in sorted(glob.glob("/vol*/%d" % int(uid))):
-                if re.fullmatch(r"/vol\d+/%d" % int(uid), guess) and os.path.isdir(guess):
-                    home = guess
-                    break
-            formats = ["7z", "zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "gz", "bz2", "xz"]
-            _yz_http_helpers.json_response(self, 200, {
-                "ok": True, "app": _yz_config.APP_NAME,
-                "codepages": _yz_codec.codepage_choices(),
-                "formats": formats,
-                "archiveCapabilities": {f: _yz_archive.archive_format_capabilities(f) for f in formats},
-                "extractOnly": ["rar", "rar5", "arj", "lzh", "iso", "cab", "wim"],
-                "home": home, "canSetParallel": _can_set_parallel(uid),
-                "canRequestAccess": bool(os.environ.get("TRIM_API_TOKEN")),
-                "browseRoots": _yz_pathutil.authorized_roots(uid),
-                "settings": _yz_settings.get_settings(uid),
-            })
+            if path == "/api/browse-roots":
+                data = {"ok": True, "browseRoots": _yz_pathutil.authorized_roots(uid)}
+            else:
+                data = _page_config(uid)
+                data["browseRoots"] = _yz_pathutil.authorized_roots(uid)
+            _yz_http_helpers.json_response(self, 200, data)
             return
         if path in ("/api/jobs", "/api/job", "/api/job/log"):
             uid = self._uid()
@@ -801,24 +871,42 @@ class Handler(BaseHTTPRequestHandler):
         if not os.path.isfile(target):
             _yz_http_helpers.error(self, 404, "not found")
             return
-        cached = _static_file(target)
-        if cached is None:
+        name = os.path.relpath(target, www_root)
+        asset = _asset(www_root, name)
+        if asset is None:
             _yz_http_helpers.error(self, 404, "not found")
             return
-        _mtime_ns, _size, etag, mime, data = cached
-        # 命中 If-None-Match：内容未变，回 304 省掉整包传输。
-        if self.headers.get("If-None-Match") == etag:
-            self.send_response(304)
-            self.send_header("ETag", etag)
-            self.send_header("Cache-Control", "no-cache")
+        etag, mime, data = asset
+        cache = "private, no-cache"
+        if name == "index.html":
+            uid = self._uid()
+            data = _entry_html(www_root, data, uid)
+            etag = _content_tag(data)
+            if not _yz_core.valid_uid(uid):
+                cache = "no-store"
+        elif name in _ASSETS:
+            # 只有与当前内容严格匹配的地址才可直接复用，旧地址和无版本地址仍需校验。
+            query = urllib.parse.urlsplit(self.path).query
+            if query == "v=" + etag[1:-1]:
+                cache = "private, max-age=31536000, immutable"
+        compress = (len(data) > 1024 and mime.startswith("text/")
+                    and _accepts_gzip(self.headers.get("Accept-Encoding", "")))
+        # 同一资源可能通过不同编码到达浏览器，使用弱验证器并按编码区分缓存。
+        validator = "W/" + etag
+        tags = {item.strip().removeprefix("W/") for item in self.headers.get("If-None-Match", "").split(",")}
+        unchanged = cache != "no-store" and (etag in tags or "*" in tags)
+        self.send_response(304 if unchanged else 200)
+        self.send_header("ETag", validator)
+        self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Cache-Control", cache)
+        if unchanged:
             self.end_headers()
             return
-        self.send_response(200)
+        if compress:
+            data = _compressed_asset(data) if name in _ASSETS else gzip.compress(data, compresslevel=3, mtime=0)
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("ETag", etag)
-        self.send_header("Last-Modified", self.date_time_string(_mtime_ns // 1_000_000_000))
-        self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         self.wfile.write(data)
 

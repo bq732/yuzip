@@ -4,15 +4,21 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
+<link rel="modulepreload" href="vendor/trimjs.js">
+<link rel="modulepreload" href="app.js">
+<script type="application/json" id="startup-config"></script>
 <script>
   (() => {
     const root = document.documentElement;
     if (window === window.top) root.dataset.starting = 'window';
-    // 仅用于启动底色。账号风格由本次配置决定，不在不同账号间复用。
+    // 账号设置由入口响应提供。只在同一账号的窗口会话内复用飞牛最近一次有效主题。
     try {
+      const raw = document.getElementById('startup-config').textContent;
+      if (raw) root.dataset.themeScope = JSON.parse(raw).themeScope;
       const mode = localStorage.getItem('com.yu.yuzip.theme');
+      const suffix = root.dataset.themeScope ? '.' + root.dataset.themeScope : '';
       const color = mode === 'dark' || mode === 'light' ? mode
-        : sessionStorage.getItem('com.yu.yuzip.hostTheme');
+        : sessionStorage.getItem('com.yu.yuzip.hostTheme' + suffix);
       if (color === 'dark' || color === 'light') root.dataset.theme = color;
     } catch {}
   })();

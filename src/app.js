@@ -114,7 +114,7 @@ function showTab(name) {
     p.setAttribute('aria-hidden', on ? 'false' : 'true');
   }
   const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  if (changed) window.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
+  if (changed) document.body.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
   if (name === 'settings') { loadVault(); loadAuthorizations(); }
   else if (changed) maskVaultPasswords();
   if (name === 'tasks') { startMonitor(); loadRecoveries(); }
@@ -179,10 +179,12 @@ const firstTheme = new Promise(resolve => { finishFirstTheme = resolve; });
 if (themeMode !== 'auto') finishFirstTheme();
 async function waitForFirstTheme() {
   // 桥接无响应时沿用本次窗口上一次有效底色，保留对晚到结果的监听。
-  const timer = setTimeout(() => finishFirstTheme('timeout'), 2000);
+  const {themeScope, theme} = document.documentElement.dataset;
+  const warm = themeScope && (theme === 'dark' || theme === 'light');
+  const timer = setTimeout(() => finishFirstTheme('timeout'), warm ? 150 : 2000);
   const result = await firstTheme;
   clearTimeout(timer);
-  if (result === 'timeout' && !hostTheme && document.documentElement.dataset.theme === 'dark') {
+  if ((result === 'timeout' || warm) && !hostTheme && document.documentElement.dataset.theme === 'dark') {
     hostTheme = 'dark';
   }
   drawTheme();
@@ -211,7 +213,10 @@ function acceptHostTheme(value) {
   ++themeSeq;
   finishFirstTheme();
   if (hostTheme !== mode) {
-    try { sessionStorage.setItem('com.yu.yuzip.hostTheme', mode); } catch {}
+    try {
+      const scope = document.documentElement.dataset.themeScope;
+      sessionStorage.setItem('com.yu.yuzip.hostTheme' + (scope ? '.' + scope : ''), mode);
+    } catch {}
     hostTheme = mode;
     drawTheme();
   }
@@ -747,7 +752,12 @@ const FALLBACK_CONFIG = {
 };
 async function loadConfig() {
   try {
-    cfg = await api('/api/config');
+    // 旧版入口或静态开发页未内嵌配置时，保留原有接口。
+    const raw = $('startup-config')?.textContent;
+    if (raw) {
+      try { cfg = JSON.parse(raw); } catch { /* 回退到接口 */ }
+    }
+    if (!cfg?.ok) cfg = await api('/api/config');
     setStatus(true);
   } catch (e) {
     // 拉取失败给降级默认值，避免下拉永久空白
@@ -3482,6 +3492,16 @@ async function openBrowser(target, startPath, multi, isDir) {
   renderPickedPaths();
   renderBrowseRoots();
   openModal('browse-modal', '#browse-path');
+  // 快捷根目录只在内置浏览器中使用。慢速 ACL 查询不阻塞首屏或当前目录。
+  if (cfg?.deferBrowseRoots) {
+    cfg.browseRoots = [];
+    const selection = browseSelection;
+    api('/api/browse-roots').then(result => {
+      if (selection !== browseSelection || !browseTarget) return;
+      cfg.browseRoots = result.browseRoots;
+      renderBrowseRoots();
+    }).catch(() => { /* 快捷入口不可用时仍可直接浏览有权访问的目录 */ });
+  }
   if (cfg?.canRequestAccess) {
     const seq = browseGuard.next();
     await loadAuthorizations();

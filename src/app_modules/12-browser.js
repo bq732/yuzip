@@ -144,6 +144,16 @@ async function openBrowser(target, startPath, multi, isDir) {
   renderPickedPaths();
   renderBrowseRoots();
   openModal('browse-modal', '#browse-path');
+  // 快捷根目录只在内置浏览器中使用。慢速 ACL 查询不阻塞首屏或当前目录。
+  if (cfg?.deferBrowseRoots) {
+    cfg.browseRoots = [];
+    const selection = browseSelection;
+    api('/api/browse-roots').then(result => {
+      if (selection !== browseSelection || !browseTarget) return;
+      cfg.browseRoots = result.browseRoots;
+      renderBrowseRoots();
+    }).catch(() => { /* 快捷入口不可用时仍可直接浏览有权访问的目录 */ });
+  }
   if (cfg?.canRequestAccess) {
     const seq = browseGuard.next();
     await loadAuthorizations();
