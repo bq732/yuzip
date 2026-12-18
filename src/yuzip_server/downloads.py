@@ -17,7 +17,6 @@ _DOWNLOAD_STATUS = {}
 _DOWNLOAD_VIEWS = {}
 _DOWNLOAD_USERS = set()
 _DOWNLOAD_GUARD = threading.Lock()
-_LIMITED_NOTICE = "当前仅连接百度网盘。使用下载中心请重新授权用户信息和下载中心权限"
 
 
 def download_snapshot(uid, revision):
@@ -31,8 +30,9 @@ def download_snapshot(uid, revision):
 def _check_provider(state, provider):
     if provider not in tuple(sources.PROVIDERS):
         raise ValueError("请选择下载器")
-    if state.get("baiduOnly") and provider != "baidu":
-        raise ValueError(_LIMITED_NOTICE)
+    error = state.get("providerErrors", {}).get(provider)
+    if error:
+        raise ValueError(error)
 
 
 def _download_store(uid):
@@ -42,7 +42,13 @@ def _download_store(uid):
 def _load_downloads(uid):
     try:
         with open(_download_store(uid), encoding="utf8") as stream:
-            return json.load(stream)
+            state = json.load(stream)
+        # 旧会话无法确认最初授予的范围，暂停使用，保留监控和去重记录。
+        state.pop("baiduOnly", None)
+        if state["connected"] and "providerErrors" not in state:
+            state["connected"] = False
+            state["loginError"] = "授权范围已收窄。请在飞牛中撤销旧的雨压缩授权，再按需授权下载器。监控记录已保留。"
+        return state
     except FileNotFoundError:
         return {"connected": False, "rules": [], "submitted": []}
 
@@ -207,10 +213,12 @@ def _download_view(uid, state):
     result = []
     for rule in state["rules"]:
         checked, error = _DOWNLOAD_STATUS.get((uid, rule["id"]), (None, ""))
+        if rule["enabled"]:
+            error = state.get("providerErrors", {}).get(rule["provider"], error)
         result.append({**{k: v for k, v in rule.items() if k != "seen"},
                        "checked": checked, "error": error})
     view = {"connected": state["connected"], "rules": result,
-            "baiduOnly": state.get("baiduOnly", False), "loginError": state.get("loginError", "")}
+            "providerErrors": dict(state.get("providerErrors", {})), "loginError": state.get("loginError", "")}
     with _DOWNLOAD_GUARD:
         previous = _DOWNLOAD_VIEWS.get(uid, {})
         if all(previous.get(k) == v for k, v in view.items()):
@@ -232,7 +240,7 @@ def download_action(uid, data):
             return {"url": sources.authorize_url(uid)}
         if action in ("connect", "disconnect"):
             state["connected"] = False
-            state["baiduOnly"] = False
+            state.pop("providerErrors", None)
             state.pop("loginError", None)
             for rule in rules:
                 _DOWNLOAD_STATUS.pop((uid, rule["id"]), None)
@@ -240,25 +248,27 @@ def download_action(uid, data):
             _download_view(uid, state)
             if action == "connect":
                 try:
-                    state["baiduOnly"] = sources.exchange_code(uid, data.get("code"))
+                    state["providerErrors"] = sources.exchange_code(uid, data.get("code"))
                 except ValueError as exc:
                     state["loginError"] = str(exc)
                     _save_downloads(uid, state)
                     _download_view(uid, state)
                     raise
                 state["connected"] = True
-                if state["baiduOnly"]:
-                    for rule in rules:
-                        if rule["enabled"] and rule["provider"] != "baidu":
-                            _DOWNLOAD_STATUS[uid, rule["id"]] = (None, _LIMITED_NOTICE)
             else:
                 sources.disconnect(uid)
         elif action == "probe":
             if not state["connected"]:
                 raise ValueError("请先连接当前飞牛账号")
             provider = data.get("provider")
-            _check_provider(state, provider)
+            if provider not in tuple(sources.PROVIDERS):
+                raise ValueError("请选择下载器")
             count = sources.probe(uid, provider)
+            if state["providerErrors"].pop(provider, None):
+                for rule in rules:
+                    if rule["provider"] == provider:
+                        _DOWNLOAD_STATUS.pop((uid, rule["id"]), None)
+                _save_downloads(uid, state)
             return {**_download_view(uid, state), "probeCount": count}
         else:
             rid = data.get("id")

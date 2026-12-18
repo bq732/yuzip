@@ -12,6 +12,7 @@ const path = require('node:path');
     let paged = false, recovered = false, taskRows = [];
     let submitted, browsed = 0, rejectStyle = false;
     let connected = false, monitors = [], downloadSnapshot;
+    let loginURL = '/signin?scope=trim.user.all';
     let configGate, failConfig = false;
     const settings = {deleteOriginal:true,defaultFormat:'7z',protectResources:true,pairVolumes:true};
     const grants = new Set(), files = new Set(), shared = new Set(['/vol1/shared']), asked = [];
@@ -52,7 +53,7 @@ const path = require('node:path');
         }
         if (name === 'api/downloads') {
           const arg = r.request().postDataJSON();
-          if (arg.action === 'authorize') return r.fulfill({json:{ok:true,url:'/signin?test'}});
+          if (arg.action === 'authorize') return r.fulfill({json:{ok:true,url:loginURL}});
           if (arg.action === 'connect') connected = true;
           if (arg.action === 'probe') {
             assert.equal(arg.provider, 'baidu');
@@ -559,8 +560,13 @@ const path = require('node:path');
     console.log('PASS direct file and folder grants, manual input, old host, shared administration, revoke, per-task options and delete preflight');
     await page.click('#tab-tasks');
     await page.click('#download-auth');
+    await page.waitForFunction(() => document.querySelector('#download-notice').textContent.includes('授权范围异常'));
+    assert.equal(await page.getAttribute('#download-url','href'),null);
+    loginURL = '/signin?scope=trim.download.all%20trim.baidu_netdisk.all';
+    await page.click('#download-auth');
     await page.waitForSelector('#download-url:visible');
-    assert.equal(await page.getAttribute('#download-url','href'),'http://yuzip.test/signin?test');
+    assert.equal(await page.getAttribute('#download-url','href'),'http://yuzip.test' + loginURL);
+    assert.match(await page.innerText('#download-consent'),/飞牛 AI Agent.*按需勾选.*无需授予其他权限/);
     await page.fill('#download-code','test-code');
     await page.click('#download-connect');
     await page.click('#download-test-baidu');
@@ -590,13 +596,17 @@ const path = require('node:path');
     await page.waitForFunction(() => document.querySelectorAll('#download-list article').length === 1);
     await page.click('#download-new');
     await page.fill('#download-source','/vol1/草稿');
-    downloadSnapshot = {revision:'expired',connected:true,baiduOnly:true,
+    downloadSnapshot = {revision:'expired',connected:true,providerErrors:{fnos:'下载中心未授权'},
       rules:monitors.map(m => ({...m,error:'飞牛授权失效，请重新授权'}))};
     await page.waitForSelector('#download-alert:visible');
     assert.match(await page.textContent('#download-alert'),/百度网盘.*飞牛授权失效/);
     assert.match(await page.textContent('#download-summary'),/1 项异常/);
     assert.equal(await page.inputValue('#download-source'),'/vol1/草稿');
-    assert.equal(await page.isVisible('#download-test-fnos'),false);
+    assert.match(await page.textContent('#download-available'),/百度网盘/);
+    assert.equal(await page.locator('#download-provider option[value=fnos]').evaluate(option => option.disabled),true);
+    await page.click('#download-cancel');
+    await page.click('#download-new');
+    assert.equal(await page.inputValue('#download-provider'),'baidu');
     downloadSnapshot = {revision:'ok',connected:true,rules:monitors};
     await page.waitForSelector('#download-alert',{state:'hidden'});
     await page.click('#download-cancel');

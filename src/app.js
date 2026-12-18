@@ -2068,7 +2068,8 @@ const downloadNames = {fnos:'飞牛下载中心', baidu:'百度网盘'};
 
 function editDownload(rule) {
   editingDownload = rule?.id || '';
-  $('download-provider').value = rule?.provider || ($('download-provider').options[0].disabled ? 'baidu' : 'fnos');
+  const provider = $('download-provider');
+  provider.value = rule?.provider || [...provider.options].find(option => !option.disabled)?.value || '';
   $('download-source').value = rule?.source || '';
   $('download-dest').value = rule?.dest || '';
   $('download-recursive').checked = rule?.recursive ?? true;
@@ -2082,14 +2083,21 @@ function hideDownloadLogin() {
   $('download-url').removeAttribute('href');
 }
 
-function renderDownloads({connected, rules = [], baiduOnly, revision, loginError}) {
+function renderDownloads({connected, rules = [], providerErrors = {}, revision, loginError}) {
   downloadRevision = revision || 'initial';
   $('download-test-baidu').hidden = !connected;
-  $('download-test-fnos').hidden = !connected || !!baiduOnly;
-  $('download-limited').hidden = !baiduOnly;
-  $('download-provider').options[0].disabled = !!baiduOnly;
+  $('download-test-fnos').hidden = !connected;
+  const available = [];
+  for (const option of $('download-provider').options) {
+    option.disabled = !!providerErrors[option.value];
+    if (!option.disabled) available.push(downloadNames[option.value]);
+  }
+  $('download-limited').hidden = !connected || !Object.keys(providerErrors).length;
+  $('download-available').textContent = '当前可用 · ' + available.join('、') + '（查看其他下载器状态）';
+  $('download-unavailable').textContent = Object.entries(providerErrors)
+    .map(([key, error]) => downloadNames[key] + ' · ' + error).join('\n');
   $('download-new').hidden = $('download-logout').hidden = !connected;
-  $('download-auth').textContent = connected ? '重新授权' : '连接飞牛账号';
+  $('download-auth').textContent = connected || loginError ? '重新授权' : '连接飞牛账号';
   const failures = rules.filter(r => r.enabled && r.error);
   const warnings = new Set(failures.map(r => downloadNames[r.provider] + ' · ' + r.error));
   const alert = loginError || [...warnings].join('\n');
@@ -2149,6 +2157,7 @@ async function refreshDownloads(request = {action:'list'}) {
       const dest = output ? grantPath(output) : '';
       const recursive = $('download-recursive').checked;
       const provider = $('download-provider').value;
+      if (!provider || $('download-provider').selectedOptions[0]?.disabled) throw Error('请先授权或检测所选下载器');
       if (!await ensureAccess({dirs:dest ? [source,dest] : [source]})) return;
       if (source !== grantPath($('download-source').value.trim()) || output !== $('download-dest').value.trim() ||
           recursive !== $('download-recursive').checked || provider !== $('download-provider').value ||
@@ -2162,6 +2171,11 @@ async function refreshDownloads(request = {action:'list'}) {
     if (action === 'authorize') {
       const url = new URL(result.url, location.origin);
       if (url.origin !== location.origin || url.pathname !== '/signin') throw Error('授权地址无效');
+      const scopes = url.searchParams.getAll('scope');
+      if (scopes.length !== 1 || scopes[0] !== 'trim.download.all trim.baidu_netdisk.all') {
+        hideDownloadLogin();
+        throw Error('授权范围异常，请刷新页面后重试');
+      }
       $('download-url').href = url.href;
       $('download-login').hidden = false;
       return;

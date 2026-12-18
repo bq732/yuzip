@@ -6,6 +6,7 @@ import tarfile
 import time
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 import zipfile
 
 import testlib
@@ -193,6 +194,57 @@ class DownloadTest(unittest.TestCase):
                 self.action("connect", code="dummy")
         self.assertFalse(self.action("list")["connected"])
 
+    def test_download_scopes_only(self):
+        prefix = "http://127.0.0.1:5666/signin?client_id=test&code_challenge=abc%2Btest&"
+        scopes = "trim.user.all+trim.download.all+trim.file.read+trim.baidu_netdisk.all+trim.docker.all"
+        response = dict(authorization_pending=True, authorization_url=prefix + "scope=" + scopes)
+        with patch.object(api, "fncli", return_value=response):
+            url = self.action("authorize")["url"]
+            self.assertTrue(url.startswith("/signin?client_id=test&code_challenge=abc%2Btest&"))
+            self.assertEqual(parse_qs(urlsplit(url).query)["scope"], ["trim.download.all trim.baidu_netdisk.all"])
+            for query in ("", "scope=trim.user.all", "scope=" + scopes + "&%73cope=trim.file.write"):
+                response["authorization_url"] = prefix + query
+                with self.assertRaises(ValueError):
+                    self.action("authorize")
+
+    def test_legacy_session_requires_new_consent(self):
+        rid = self.add()
+        state = dl._load_downloads(self.uid)
+        del state["providerErrors"]
+        state["baiduOnly"] = False
+        dl._save_downloads(self.uid, state)
+        with patch.object(api, "fncli", side_effect=AssertionError("不能使用旧授权")):
+            legacy = self.action("list")
+            self.assertFalse(legacy["connected"])
+            self.assertIn("旧", legacy["loginError"])
+            with self.assertRaisesRegex(ValueError, "连接"):
+                self.action("check", id=rid)
+        self.assertEqual(self.action("connect", code="new")["rules"][0]["id"], rid)
+
+    def test_download_only_without_user_scope(self):
+        rid = self.add()
+        login = dict(token_persisted=True, refresh_token_persisted=True)
+        with patch.object(api, "fncli", side_effect=[login, {"tasks":[]}, ValueError(api.BAIDU_ROUTE)]):
+            state = self.action("connect", code="download-only")
+        self.assertTrue(state["connected"])
+        self.assertEqual(list(state["providerErrors"]), ["baidu"])
+        path = self.archive(self.source)
+        self.report(path)
+        with patch.object(acl, "acl_denied", return_value=True) as denied, patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            denied.assert_called_once_with(str(path), self.uid)
+            submit.assert_not_called()
+        with patch.object(api, "fncli", side_effect=[{"authorized": True}, {"list": []}]):
+            self.assertFalse(self.action("probe", provider="baidu")["providerErrors"])
+
+    def test_both_without_user_scope(self):
+        login = dict(uid=None, token_persisted=True, refresh_token_persisted=True)
+        with patch.object(api, "fncli", side_effect=[login, {"tasks":[]}, {"list":[]}]) as calls:
+            state = self.action("connect", code="both")
+            self.assertTrue(state["connected"])
+            self.assertFalse(state["providerErrors"])
+            self.assertEqual([c.args[1] for c in calls.call_args_list], ["login", "download", "baidu-netdisk"])
+
     def test_baidu_only_and_reconnect(self):
         rid = self.add("baidu", True)
         other = self.add()
@@ -200,24 +252,27 @@ class DownloadTest(unittest.TestCase):
         def limited(uid, *args):
             if args[0] == "login":
                 return login
+            if args[0] == "download":
+                raise ValueError("下载中心未授权")
             self.assertEqual(args[0], "baidu-netdisk")
             return self.request(uid, *args)
         path = self.archive(self.sub)
         self.cloud.append(dict(id="1", status=5, name=path.name, savePath=str(self.sub), size=path.stat().st_size))
         with patch.object(api, "fncli", side_effect=limited), patch.object(jobs, "submit_job") as submit:
             state = self.action("connect", code="limited")
-            self.assertTrue(state["baiduOnly"])
+            self.assertEqual(list(state["providerErrors"]), ["fnos"])
             self.assertIn("下载中心", self.action("check", id=other)["rules"][1]["error"])
             with self.assertRaisesRegex(ValueError, "下载中心"):
                 self.action("probe", provider="fnos")
             self.action("check", id=rid)
             self.action("check", id=rid)
             submit.assert_called_once()
-        self.assertFalse(self.action("connect", code="full")["baiduOnly"])
+        self.assertFalse(self.action("connect", code="full")["providerErrors"])
 
     def test_baidu_only_rejected_route(self):
         login = dict(uid=None, token_persisted=True, refresh_token_persisted=True)
-        with patch.object(api, "fncli", side_effect=[login, ValueError(api.BAIDU_ROUTE), None]) as calls:
+        replies = [login, ValueError("下载中心未授权"), ValueError(api.BAIDU_ROUTE), None]
+        with patch.object(api, "fncli", side_effect=replies) as calls:
             with self.assertRaisesRegex(ValueError, "403"):
                 self.action("connect", code="limited")
             self.assertEqual(calls.call_args.args, (self.uid, "logout"))

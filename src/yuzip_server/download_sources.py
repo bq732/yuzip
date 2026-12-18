@@ -4,11 +4,12 @@ import json
 import os
 import re
 import subprocess
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, quote, urlsplit
 
 from . import config, nested, settings
 
 PROVIDERS = {"fnos": "飞牛下载中心", "baidu": "百度网盘"}
+DOWNLOAD_SCOPES = ("trim.download.all", "trim.baidu_netdisk.all")
 CLI_PATH = os.path.join(config.APPDEST, "bin", "fnos-cli")
 DOWNLOAD_VAR = os.path.dirname(settings.SETTINGS_FILE) or "."
 BAIDU_LOGIN = "百度账号授权失效，请在飞牛的百度网盘应用中重新登录，再检查连接"
@@ -70,8 +71,16 @@ def authorize_url(uid):
     url = urlsplit(data.get("authorization_url", ""))
     if not data.get("authorization_pending") or url.path != "/signin" or not url.query:
         raise ValueError("无法生成飞牛授权链接")
-    # CLI 在 NAS 上连接本机。浏览器通过当前飞牛站点访问同一授权页。
-    return "/signin?" + url.query
+    # CLI 0.8 固定请求多项权限。只缩小 scope，原样保留 PKCE、设备和客户端参数。
+    # 遇到未知格式时拒绝打开，不能回退到包含额外权限的原链接。
+    scopes = [value.split() for key, value in parse_qsl(url.query, keep_blank_values=True)
+              if key.lower() == "scope"]
+    parts = url.query.split("&")
+    if (len(scopes) != 1 or not set(DOWNLOAD_SCOPES).issubset(scopes[0])
+            or not any(part.startswith("scope=") for part in parts)):
+        raise ValueError("无法限定飞牛下载器授权范围，请检查 CLI 版本")
+    scope = "scope=" + quote(" ".join(DOWNLOAD_SCOPES))
+    return "/signin?" + "&".join(scope if part.startswith("scope=") else part for part in parts)
 
 
 def exchange_code(uid, code):
@@ -81,16 +90,24 @@ def exchange_code(uid, code):
     data = fncli(uid, "login", "--code", code)
     try:
         if (not isinstance(data, dict) or data.get("token_persisted") is not True
-                or data.get("refresh_token_persisted") is not True or "uid" not in data):
+                or data.get("refresh_token_persisted") is not True):
             raise ValueError("飞牛会话保存失败，请重新授权")
-        if data["uid"] is None:
-            # 未授予 user.info 时 CLI 返回 null。只接受经实际任务查询验证的百度连接。
-            # 它不能用于下载中心，也不能替代网关 UID 或目录 ACL。
-            next(_baidu_tasks(uid), None)
-            return True
-        if str(data["uid"]) != uid:
+        if data.get("uid") is not None and str(data["uid"]) != uid:
             raise ValueError("飞牛账号不一致，请使用当前登录雨压缩的账号重新授权")
-        return False
+        # 无需 user.info。两个任务接口各自验证，一个被拒绝不影响另一个。
+        errors = {}
+        for provider in PROVIDERS:
+            try:
+                if provider == "baidu":
+                    next(_baidu_tasks(uid), None)
+                else:
+                    _fnos_tasks(uid)
+            except ValueError as exc:
+                errors[provider] = str(exc)
+        if len(errors) == len(PROVIDERS):
+            raise ValueError("请至少授权一个可用的下载器。\n" + "\n".join(
+                PROVIDERS[key] + " · " + error for key, error in errors.items()))
+        return errors
     except ValueError:
         disconnect(uid)
         raise
@@ -151,12 +168,16 @@ def _baidu_tasks(uid, task_id=None):
     raise ValueError("百度网盘历史任务过多，请先清理已完成记录")
 
 
+def _fnos_tasks(uid):
+    return _task_list(fncli(uid, "download", "ls"), ("tasks",))
+
+
 def completed_tasks(uid, provider):
     """只接受成功终态。返回稳定的任务指纹，绝不将链接或账号资料写入历史。"""
     if provider == "baidu":
         rows = _baidu_tasks(uid)
     elif provider == "fnos":
-        rows = _task_list(fncli(uid, "download", "ls"), ("tasks",))
+        rows = _fnos_tasks(uid)
     else:
         raise ValueError("未知下载器")
     result = {}
