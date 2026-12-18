@@ -372,8 +372,17 @@ const path = require('node:path');
             <iframe name="app" src="index.html?startup&slowHost${width < 640 ? '&mobileHost=1' : ''}"></iframe>
           </div></div>
         </div>`;
-      await page.goto('http://yuzip.test/fnos.html');
+      let releaseFn;
+      moduleGate = new Promise(resolve => { releaseFn = resolve; });
+      await page.goto('http://yuzip.test/fnos.html',{waitUntil:'commit'});
+      await page.waitForFunction(() => document.querySelector('iframe')?.contentDocument?.documentElement?.dataset.starting === 'frame');
       const app = page.frame({name:'app'});
+      // 模块与外部样式未就绪时，透明 iframe 保持 normal，不跟随系统深色补黑底或跟随系统浅色补白底。
+      await app.waitForFunction(() => !!document.querySelector('link[rel=stylesheet]')?.sheet);
+      assert.equal(await app.evaluate(() => getComputedStyle(document.documentElement).colorScheme),'normal',
+        [width,mode,plate,'启动画布'].join(' '));
+      releaseFn();
+      moduleGate = null;
       await app.waitForFunction(() => !!window.firstFrame && window.reads?.length);
       assert.equal(await app.evaluate(() => window.firstFrame[0]),expected,[width,mode,plate].join(' '));
       assert.equal(await app.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme')),other);
