@@ -196,17 +196,14 @@ async function ensureAccess({files = [], sources = [], dirs = [], picked = false
       const parent = parentPath(p);
       if (legacy || remove || looksLikeSplitVolume(p) || /\.(r|z)\d{2,}$/i.test(p)) roots.add(parent);
     }
-    // 文件统一直接申请所在目录：不再单独申请单文件权限，避免检查后马上再补申请父目录。
-    const isFileInput = p => {
-      if (fileInputs.has(p)) return true;
-      if (!sourceInputs.has(p)) return false;
-      const stat = typeof sourceStats !== 'undefined' ? sourceStats[p] : null;
-      // 未知来源可能是带点目录或无扩展名文件，先申请精确路径。
-      return !!stat && !stat.error && stat.dir === false;
-    };
+    // 手输压缩来源可能是文件，也可能是带点的目录。默认输出位于首个来源的父目录，
+    // 先把来源与输出的授权合并，避免先申请单文件又补申请其父目录。
     const inputTarget = p => {
-      if (!isFileInput(p)) return p;
       const parent = parentPath(p);
+      if (sourceInputs.has(p) && !fileInputs.has(p)) {
+        const stat = sourceStats[p];
+        if (/^\/vol\d+$/.test(parent) || (stat?.dir && !stat.error)) return p;
+      }
       if (!parent || /^\/vol\d+$/.test(parent))
         throw Error('不能自动申请整个存储卷，请先在设置中管理目录授权');
       return parent;
@@ -226,27 +223,20 @@ async function ensureAccess({files = [], sources = [], dirs = [], picked = false
       if (changed) { changed = false; await readAuthorizations(); }
     };
     try {
+      const missing = inputs.filter(p => !covered(p) && ![...roots].some(r => coversDirectory(r,p)));
+      const verified = await verifyPaths(missing, picked ? 'verify' : 'check-files');
+      const pending = missing.filter(p => !verified.has(p));
+      const targets = [...new Set([...roots, ...pending.map(inputTarget)])].sort((a,b)=>a.length-b.length);
       const requested = [];
-      for (const path of [...roots].sort((a,b)=>a.length-b.length)) {
+      for (const path of targets) {
         if (covered(path) || requested.some(root => coversDirectory(root,path))) continue;
         if (picked && dirs.includes(path)) throw Error('飞牛未确认目录授权，请刷新列表核对');
-        await obtain(path, dirs.includes(path) || !!output);
+        await obtain(path, roots.has(path) && (dirs.includes(path) || !!output));
         requested.push(path);
       }
       await sync();
       if (![...roots].every(covered)) throw Error('未确认目标目录授权，请在设置中核对');
-      const missing = inputs.filter(p => !covered(p));
-      const verified = await verifyPaths(missing, picked ? 'verify' : 'check-files');
-      const pending = missing.filter(p => !verified.has(p));
-      const targets = [...new Set(pending.map(inputTarget))].sort((a,b)=>a.length-b.length);
-      const requestedInputs = [];
-      for (const path of targets) {
-        if (covered(path) || requestedInputs.some(root => coversDirectory(root, path))) continue;
-        await obtain(path);
-        requestedInputs.push(path);
-      }
-      await sync();
-      const exact = pending.filter(p => !covered(p) && sourceInputs.has(p) && !isFileInput(p));
+      const exact = pending.filter(p => !covered(p) && sourceInputs.has(p) && inputTarget(p) === p);
       const confirmed = await verifyPaths(exact);
       if (!pending.every(p => covered(p) || confirmed.has(p)))
         throw Error('未确认文件或所在目录授权，请在设置中核对');
