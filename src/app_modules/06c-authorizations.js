@@ -201,9 +201,8 @@ async function ensureAccess({files = [], sources = [], dirs = [], picked = false
       if (fileInputs.has(p)) return true;
       if (!sourceInputs.has(p)) return false;
       const stat = typeof sourceStats !== 'undefined' ? sourceStats[p] : null;
-      if (stat && typeof stat.dir === 'boolean') return !stat.dir;
-      const name = p.slice(p.lastIndexOf('/') + 1);
-      return /\.[^./]+$/.test(name);
+      // 未知来源可能是带点目录或无扩展名文件，先申请精确路径。
+      return !!stat && !stat.error && stat.dir === false;
     };
     const inputTarget = p => {
       if (!isFileInput(p)) return p;
@@ -247,8 +246,10 @@ async function ensureAccess({files = [], sources = [], dirs = [], picked = false
         requestedInputs.push(path);
       }
       await sync();
-      if (!pending.every(covered) || !requestedInputs.every(covered))
-        throw Error('未确认所在目录授权，请在设置中核对');
+      const exact = pending.filter(p => !covered(p) && sourceInputs.has(p) && !isFileInput(p));
+      const confirmed = await verifyPaths(exact);
+      if (!pending.every(p => covered(p) || confirmed.has(p)))
+        throw Error('未确认文件或所在目录授权，请在设置中核对');
       if (remove) await verifyPaths(files, 'check-delete');
       return true;
     } finally { await sync(); }

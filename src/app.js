@@ -1023,7 +1023,7 @@ async function resumeBackgroundJobs() {
   try {
     const jobs = await refreshTasks();
     if (!jobs) return;
-    const active = jobs.filter(j => !j.done);
+    const active = jobs.filter(j => !j.done || j.state === 'settling');
     if (!active.length) return;
     startMonitor(true);
     const openedPath = currentExtractPath();
@@ -1243,9 +1243,8 @@ async function ensureAccess({files = [], sources = [], dirs = [], picked = false
       if (fileInputs.has(p)) return true;
       if (!sourceInputs.has(p)) return false;
       const stat = typeof sourceStats !== 'undefined' ? sourceStats[p] : null;
-      if (stat && typeof stat.dir === 'boolean') return !stat.dir;
-      const name = p.slice(p.lastIndexOf('/') + 1);
-      return /\.[^./]+$/.test(name);
+      // 未知来源可能是带点目录或无扩展名文件，先申请精确路径。
+      return !!stat && !stat.error && stat.dir === false;
     };
     const inputTarget = p => {
       if (!isFileInput(p)) return p;
@@ -1289,8 +1288,10 @@ async function ensureAccess({files = [], sources = [], dirs = [], picked = false
         requestedInputs.push(path);
       }
       await sync();
-      if (!pending.every(covered) || !requestedInputs.every(covered))
-        throw Error('未确认所在目录授权，请在设置中核对');
+      const exact = pending.filter(p => !covered(p) && sourceInputs.has(p) && !isFileInput(p));
+      const confirmed = await verifyPaths(exact);
+      if (!pending.every(p => covered(p) || confirmed.has(p)))
+        throw Error('未确认文件或所在目录授权，请在设置中核对');
       if (remove) await verifyPaths(files, 'check-delete');
       return true;
     } finally { await sync(); }
@@ -2115,6 +2116,7 @@ function describe(j) {
 }
 
 function jobStatus(j) {
+  if (j.state === 'settling') return { text: '等待批次收尾', cls: 'queued' };
   if (j.state === 'interrupted') return { text: '已中断', cls: 'failed' };
   if (j.state === 'committing') return { text: '提交中', cls: 'running' };
   if (j.queued && !j.done) return { text: '排队中', cls: 'queued' };
@@ -2390,6 +2392,7 @@ let historyLimit = 40;
 let batchTotals = {};
 const collapsedBatches = new Set();
 function category(j) {
+  if (j.state === 'settling') return 'running';
   if (j.passwordPrompt || j.needPassword || j.needConfirm || j.state === 'partial' || j.result?.originalDeleteError || j.result?.nestedPartial ||
       j.result?.partial || j.result?.skipped || (j.done && !j.ok && !j.cancelled && !j.confirmResolved)) return 'attention';
   return j.done ? 'ended' : 'running';
@@ -2453,7 +2456,7 @@ function drawTaskList(list, jobs) {
     for (const j of rows) {
       let row = elements.get(j.id);
       if (!row) row = taskRow(j,false);
-      else if (row.dataset.done !== String(j.done)) {
+      else if (row.dataset.done !== String(j.done) || (row.dataset.state === 'settling' && j.state !== 'settling')) {
         const fresh = taskRow(j,row.classList.contains('expanded'));
         row.replaceWith(fresh);
         if (anchor === row) anchor = fresh;
@@ -2461,6 +2464,7 @@ function drawTaskList(list, jobs) {
         if (row.classList.contains('expanded')) loadTaskLog(row,j.id);
       } else if (!j.clearable) updateTaskRow(row,j);
       row.dataset.done = String(j.done);
+      row.dataset.state = j.state || '';
       place(row,j.id);
     }
   }
@@ -2485,7 +2489,7 @@ async function refreshTasks() {
     historyRows.clear();
     for (const j of jobs) if (j.clearable) historyRows.set(j.id,j);
     $('task-more').hidden = !r.more;
-    const active = jobs.filter(j => !j.done).length;
+    const active = jobs.filter(j => !j.done || j.state === 'settling').length;
     const badge = $('task-badge');
     badge.hidden = active === 0;
     badge.textContent = active;
@@ -2525,7 +2529,7 @@ async function refreshTasks() {
 
     for (const j of jobs) {
       if (!j.done) handleActiveJobPrompt(j);
-      if (j.done && !seenJobs.has(j.id)) {
+      if (j.done && j.state !== 'settling' && !seenJobs.has(j.id)) {
         // jobParams 仅内存，本会话其中的任务非历史，避免首刷前完成被误吞提示
         
         if (firstTaskSync && !jobParams.has(j.id)) { rememberJob(j.id); continue; }
@@ -2616,7 +2620,7 @@ function retrySizeConfirm(id, message) {
 
 function anyActiveJobs(jobs) {
   if (!jobs) return true;   
-  return jobs.some(j => !j.done);
+  return jobs.some(j => !j.done || j.state === 'settling');
 }
 function stopMonitor() {
   monitorRunning = false;

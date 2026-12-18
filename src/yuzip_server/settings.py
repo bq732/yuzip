@@ -351,18 +351,17 @@ def auto_password_cache_put(uid, path, cand, settings=None, job=None):
         cache[key] = dict(cand)
         while len(cache) > _AUTO_PWD_CACHE_MAX:
             cache.pop(next(iter(cache)))
-    if settings is None:
-        try:
-            settings = get_settings(uid)
-        except Exception:
-            settings = None
-    if not _auto_pwd_cache_enabled(settings):
+    if settings is not None and not _auto_pwd_cache_enabled(settings):
         return
-    with _AUTO_PWD_CACHE_LOCK:
-        _AUTO_PWD_CACHE[key] = (time.monotonic(), dict(cand))
-        _AUTO_PWD_CACHE.move_to_end(key)
-        while len(_AUTO_PWD_CACHE) > _AUTO_PWD_CACHE_MAX:
-            _AUTO_PWD_CACHE.popitem(last=False)
+    # 账号撤销优先于任务快照。和 update_settings 按相同顺序加锁，避免清空后又写回。
+    with SETTINGS_LOCK:
+        if not _auto_pwd_cache_enabled(get_settings(uid)):
+            return
+        with _AUTO_PWD_CACHE_LOCK:
+            _AUTO_PWD_CACHE[key] = (time.monotonic(), dict(cand))
+            _AUTO_PWD_CACHE.move_to_end(key)
+            while len(_AUTO_PWD_CACHE) > _AUTO_PWD_CACHE_MAX:
+                _AUTO_PWD_CACHE.popitem(last=False)
 
 
 def remember_verified_password(uid, path, password, encoding, settings=None, job=None,

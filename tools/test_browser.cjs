@@ -18,7 +18,8 @@ const path = require('node:path');
       if (!explicit) asked.push(p);
       if (p.includes('/拒绝')) return false;
       if (!p.includes('/未确认')) {
-        const target = kind === 'shared' ? shared : kind === 'file' || (!kind && /\.(zip|7z|txt)$/.test(p)) ? files : grants;
+        const isFile = kind === 'file' || (!kind && /(\.(zip|7z|txt)|\/LICENSE)$/.test(p));
+        const target = kind === 'shared' ? shared : isFile ? files : grants;
         target.add(p);
       }
       return true;
@@ -343,8 +344,15 @@ const path = require('node:path');
     await page.fill('#src-path','/vol1/u/手输目录\n/vol1/u/文件.txt');
     await page.click('#btn-add-src');
     await page.waitForFunction(()=>document.querySelector('#src-path').value==='');
-    assert(grants.has('/vol1/u') && !files.has('/vol1/u/文件.txt'));
-    assert(!grants.has('/vol1/u/手输目录') && !files.has('/vol1/u/手输目录'));
+    assert(!grants.has('/vol1/u') && files.has('/vol1/u/文件.txt'));
+    assert(grants.has('/vol1/u/手输目录') && !files.has('/vol1/u/手输目录'));
+    const exact = ['/vol1/team/Project.2026','/vol1/Backups.2026','/vol1/other/LICENSE'];
+    const start = asked.length;
+    await page.fill('#src-path',exact.join('\n'));
+    await page.click('#btn-add-src');
+    await page.waitForFunction(()=>document.querySelector('#src-path').value==='');
+    assert.deepEqual(asked.slice(start).sort(),[...exact].sort());
+    assert(grants.has(exact[0]) && grants.has(exact[1]) && files.has(exact[2]));
     await page.click('#tab-settings');
     assert.equal(await page.locator('#panel-settings .card h2').nth(1).textContent(),'授权管理');
     assert(await page.evaluate(() => {

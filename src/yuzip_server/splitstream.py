@@ -96,6 +96,58 @@ def _zip_prefix_offset_uncached(path):
     except Exception:
         return -1
 
+def _zip_uses_entire_stream(stream):
+    # EOCD 必须精确结束在末卷，且中央目录偏移从首卷起算。拼接的第二个完整 ZIP
+    # 也有合法 EOCD，但它的目录偏移不包括前一个 ZIP 的长度。
+    start = max(0, stream.total - 65557)
+    stream.seek(start)
+    tail = stream.read()
+    pos = tail.rfind(b"PK\x05\x06")
+    if pos < 0 or len(tail) - pos < 22:
+        return False
+    disk, cd_disk, here, count, size, offset, comment = struct.unpack_from("<4H2IH", tail, pos + 4)
+    if disk or cd_disk or here != count or not count or pos + 22 + comment != len(tail):
+        return False
+    end = start + pos
+    if count == 0xffff or size == 0xffffffff or offset == 0xffffffff:
+        # ZIP64 locator 与扩展结束记录同样必须连续，不接受跨磁盘或带前缀的归档。
+        if end < 76:
+            return False
+        stream.seek(end - 20)
+        sig, disk, record, disks = struct.unpack("<4sIQI", stream.read(20))
+        if sig != b"PK\x06\x07" or disk or disks != 1 or record > end - 76:
+            return False
+        stream.seek(record)
+        sig, length, disk, cd_disk, here, count, size, offset = struct.unpack(
+            "<4sQ4xII4Q", stream.read(56))
+        if (sig != b"PK\x06\x06" or record + 12 + length != end - 20
+                or disk or cd_disk or not count or here != count):
+            return False
+        end = record
+    if size < 46 * count or offset + size != end:
+        return False
+    stream.seek(offset)
+    return stream.read(4) == b"PK\x01\x02"
+
+
+def verified_volume_span(paths):
+    """只核对隔离暂存的数字分卷。解压成功不能证明末尾所有卷都属于该归档。"""
+    import zlib
+    try:
+        with contextlib.closing(SplitReader(paths)) as stream:
+            if not all(stream.sizes) or not paths[0].endswith(".001"):
+                return False
+            head = stream.read(32)
+            if head.startswith(b"PK\x03\x04"):
+                return _zip_uses_entire_stream(stream)
+            if len(head) == 32 and head.startswith(b"7z\xbc\xaf\x27\x1c"):
+                crc, offset, size = struct.unpack_from("<IQQ", head, 8)
+                return zlib.crc32(head[12:]) == crc and size > 0 and 32 + offset + size == stream.total
+    except (OSError, ValueError, struct.error):
+        return False
+    return False
+
+
 def split_volume_parts(path):
     """返回 .001/.002… 分卷的有序路径；非数字分卷返回 None，缺号抛错。"""
     if not re.search(r"\.\d{3}$", path):
