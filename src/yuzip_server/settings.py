@@ -149,7 +149,7 @@ def update_settings(patch, uid=None):
         return updated
 
 
-# ---------- 密码候选（仅当前输入 + 密码库，统一 UTF-8） ----------
+# ---------- 密码候选（当前输入 + 密码库，均按各自编码尝试） ----------
 MAX_PASSWORD_CANDIDATES = 240
 
 _AUTO_PWD_CACHE = collections.OrderedDict()

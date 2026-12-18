@@ -1023,12 +1023,12 @@ input[type=checkbox]{accent-color:#1869e3}
   :root:not([data-nav-style=glass]) .topbar{
     background:var(--bg);padding:14px 0;margin-bottom:18px;
   }
+  /* 玻璃整体+扁平导航：顶栏完全透明，不再铺半透明渐变框；导航自身保持扁平实底。 */
   :root[data-ui-style=glass]:not([data-nav-style=glass]) .topbar{
     background:transparent;
   }
   :root[data-ui-style=glass]:not([data-nav-style=glass]) .topbar::before{
-    content:"";position:absolute;inset:0;z-index:-1;
-    background:linear-gradient(var(--sheet),transparent);pointer-events:none;
+    content:none;
   }
   :root:not([data-nav-style=glass]) .tabs{width:min(360px,50vw)}
   :root:not([data-nav-style=glass]) .tab-ico{width:16px;height:16px}

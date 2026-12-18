@@ -595,6 +595,9 @@ const path = require('node:path');
     assert.equal(await page.locator('.appearance select').count(),0);
     assert.equal(await page.getAttribute('#pref-navStyle button[data-value="flat"]','aria-pressed'),'true');
     assert.equal(await page.getAttribute('#pref-uiStyle button[data-value="flat"]','aria-pressed'),'true');
+    // 自动尝试密码提示不再写死密码库按 UTF-8 尝试。
+    assert.doesNotMatch(await page.innerText('#panel-settings'),/密码库里的密码按 UTF-8 尝试/);
+    assert.match(await page.innerText('#panel-settings'),/密码库里的密码按各自保存的编码尝试/);
     // 浅色扁平风格主按钮悬浮保持蓝底白字，不能变白。
     await page.hover('#btn-vault-add');
     const primaryHover = await page.locator('#btn-vault-add').evaluate(el => {
@@ -616,6 +619,18 @@ const path = require('node:path');
           await page.setViewportSize({width,height:800});
           await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
           assert.deepEqual(await appearance(),[nav === 'glass',ui === 'glass']);
+          const topbarFrame = await page.evaluate(() => {
+            const tb = document.querySelector('.topbar');
+            const pseudo = getComputedStyle(tb, '::before');
+            const cs = getComputedStyle(tb);
+            return {content: pseudo.content, image: pseudo.backgroundImage,
+              bg: cs.backgroundColor, filter: cs.backdropFilter || cs.webkitBackdropFilter};
+          });
+          if (nav === 'flat' && ui === 'glass') {
+            assert.equal(topbarFrame.content,'none','玻璃整体+扁平导航不应有顶栏伪元素背景框');
+            assert.equal(topbarFrame.bg,'rgba(0, 0, 0, 0)','玻璃整体+扁平导航顶栏应透明');
+            assert(!topbarFrame.filter || topbarFrame.filter === 'none','顶栏不应有模糊滤镜');
+          }
           const button = await page.evaluate(() => {
             const style = getComputedStyle(document.querySelector('#theme-toggle'));
             return [style.borderRadius,style.color,style.backgroundColor,style.backgroundImage,
