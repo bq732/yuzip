@@ -85,7 +85,7 @@ fnpack cert status                  # 确认 Key/Cert
 
 ```bash
 YUZIP_DEV_NO_ACL=1 YUZIP_7Z=/path/to/7zz python3 tools/tests-regress.py
-# YUZIP_TMP 换测试目录；期望 217 pass, 0 fail（无 libzstd 且无 zstd 命令时跳 3 项）
+# YUZIP_TMP 换测试目录；期望 219 pass, 0 fail（无 rar 命令跳 1 项，无 libzstd 且无 zstd 命令时再跳 3 项）
 ```
 
 体积上限默认 64 GiB，超限弹窗询问；确认仅绕过上限，压缩比异常与不安全路径仍拦截。阈值 `YUZIP_EXTRACT_MAX_BYTES` 可调；解压前查剩余空间，不足即中止，预留量 `YUZIP_EXTRACT_FREE_MARGIN`（默认 512 MiB）。

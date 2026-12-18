@@ -89,7 +89,7 @@ jobs:
       - name: 回归测试
         env:
           YUZIP_DEV_NO_ACL: '1'
-          EXPECTED_REGRESS: '217'
+          EXPECTED_REGRESS: '219'
           YUZIP_TMP: /tmp/yuzip-ci
         run: |
           set -euo pipefail
