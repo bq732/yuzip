@@ -2101,7 +2101,7 @@ def _file_grants():
             patch.object(acl, "_trim_file", return_value={"paths":[]}), \
             patch.object(acl, "check_acl", return_value=True) as user_acl, \
             patch.object(os, "geteuid", return_value=12345), \
-            patch.object(os, "getxattr", return_value=b"") as attrs:
+            patch.object(os, "getxattr", return_value=b"", create=True) as attrs:
         def verify():
             return _new_api("authorizations", dict(action="verify", paths=[arc], uid=8023))["files"]
         assert not verify() and acl.acl_denied(arc, 8022)
