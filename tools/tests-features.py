@@ -271,89 +271,6 @@ def _candidate_encoding():
 check("password candidates: input encoding + vault (UTF-8)", _candidate_encoding)
 
 
-def _vault_encoding_contract():
-    uid = 3301
-    assert server.vault_remember(uid, "中文密码", "GBK条目", encoding="gbk") is True
-    assert server.vault_remember(uid, "中文密码", "UTF8条目", encoding="") is True
-    assert server.vault_remember(uid, "中文密码", "重复GBK", encoding="GBK") is False
-    items = server.vault_list(uid)
-    assert [(it["label"], it["encoding"]) for it in items] == [
-        ("GBK条目", "gbk"), ("UTF8条目", "utf-8")], items
-    s = settings(uid, autoPassword=True)
-    cands = server.password_candidates(uid, "", "", s)
-    assert [(c["password"], c["encoding"], c["source"]) for c in cands] == [
-        ("中文密码", "gbk", "vault"), ("中文密码", "utf-8", "vault")], cands
-    cands2 = server.password_candidates(uid, "中文密码", "gbk", s)
-    assert [(c["encoding"], c["source"]) for c in cands2] == [
-        ("gbk", "input"), ("utf-8", "vault")], cands2
-    gbk = server.vault_match(uid, "中文密码", "gbk")
-    utf = server.vault_match(uid, "中文密码", "")
-    assert gbk and gbk["encoding"] == "gbk" and utf and utf["encoding"] == "utf-8" and gbk["id"] != utf["id"]
-    assert server.vault_match(uid, "中文密码", "big5") is None
-    raises(ValueError, lambda: server.vault_remember(uid, "abc", encoding="bogus"))
-    raises(ValueError, lambda: server.vault_remember(uid, "😀", encoding="gbk"))
-    assert server.vault_remember(uid, "改密码", "待改", encoding="gbk")
-    target = [it for it in server.vault_list(uid) if it["label"] == "待改"][0]
-    assert server.vault_update(uid, target["id"], "改密码", "改后", encoding="utf-8")
-    assert server.vault_match(uid, "改密码", "gbk") is None
-    matched = server.vault_match(uid, "改密码", "utf-8")
-    assert matched and matched["id"] == target["id"]
-    # /api/vault：列表带编码不带密码、按组合匹配、保存/修改/导入/查看携带编码
-    h = _FakeHandler("/api/vault", dict(action="list"), str(uid))
-    server.Handler.do_POST(h)
-    data = h.response_json()
-    assert data["ok"] and all("encoding" in it and "password" not in it for it in data["items"]), data
-    h = _FakeHandler("/api/vault", dict(action="match", password="中文密码", encoding="gbk"), str(uid))
-    server.Handler.do_POST(h)
-    assert h.response_json()["item"]["encoding"] == "gbk"
-    h = _FakeHandler("/api/vault", dict(action="save", password="api-big5", label="API", encoding="big5"), str(uid))
-    server.Handler.do_POST(h)
-    assert h.code == 200 and any(it["encoding"] == "big5" for it in server.vault_list(uid))
-    h = _FakeHandler("/api/vault", dict(action="save", password="x", encoding="bogus"), str(uid))
-    server.Handler.do_POST(h)
-    assert h.code == 400
-    imported = [{"label": "导入GBK", "password": "导入密码", "encoding": "gbk"},
-                {"label": "导入默认", "password": "导入默认"}]
-    h = _FakeHandler("/api/vault", dict(action="import", items=imported), str(uid))
-    server.Handler.do_POST(h)
-    assert h.code == 200
-    got = {it["label"]: it["encoding"] for it in server.vault_list(uid)}
-    assert got.get("导入GBK") == "gbk" and got.get("导入默认") == "utf-8", got
-    api_item = [it for it in server.vault_list(uid) if it["label"] == "API"][0]
-    h = _FakeHandler("/api/vault", dict(action="update", id=api_item["id"], password="api-big5",
-                                       label="API改", encoding="gb18030"), str(uid))
-    server.Handler.do_POST(h)
-    assert h.code == 200
-    h = _FakeHandler("/api/vault", dict(action="reveal", id=api_item["id"]), str(uid))
-    server.Handler.do_POST(h)
-    rev = h.response_json()
-    assert rev["password"] == "api-big5" and rev["encoding"] == "gb18030", rev
-    return "per-entry encoding, combo dedupe, match/API encoding and raw-byte candidates"
-
-
-def _auto_vault_gbk_and_vaultid():
-    uid = 3302
-    settings(uid, autoPassword=True, autoPasswordCache=False, recursiveExtract=False, deleteOriginal=False)
-    d = fresh_dir(ROOT + "/vault_gbk_auto")
-    os.makedirs(d)
-    path = d + "/gbk_pwd.zip"
-    server.do_archive(job(), {"sources": [ROOT + "/src/hello.txt"], "output": path,
-                              "fmt": "zip", "password": "中文密码", "passwordEncoding": "gbk"})
-    server.vault_remember(uid, "中文密码", "GBK库", encoding="gbk")
-    server._AUTO_PWD_CACHE.clear()
-    out = fresh_dir(ROOT + "/out_vault_gbk_auto")
-    result = server.do_extract(job(), {"path": path, "dest": out, "uid": uid})
-    assert result["files"] >= 1 and result["autoPassword"]["source"] == "密码库" \
-        and result["autoPassword"]["encoding"] == "gbk", result
-    assert any(f.endswith("hello.txt") for f in list_files(out)), list_files(out)
-    item = [it for it in server.vault_list(uid) if it["encoding"] == "gbk"][0]
-    h = _FakeHandler("/api/list", {"path": path, "uid": uid, "password": {"vaultId": item["id"]}}, str(uid))
-    server.Handler.do_POST(h)
-    body = h.response_json()
-    assert h.code == 200 and body.get("ok") and body.get("entries"), (h.code, body)
-    return "GBK vault entry auto-extracts; vaultId applies stored encoding"
-check("vault per-entry encoding API and candidates", _vault_encoding_contract)
-check("auto extract with GBK vault entry and vaultId encoding", _auto_vault_gbk_and_vaultid)
 
 
 def _retry_extra_auto_off():
@@ -2392,6 +2309,91 @@ check("original write and delete permissions before extraction and before remova
 check("fnOS socket, grant ownership, app roots, symlinks, revoke and browse", _grant_gateway)
 check("invalid grants, unconfirmed revoke, gateway failure and folds", _grant_failures)
 
+
+
+def _vault_encoding_contract():
+    uid = 3301
+    assert server.vault_remember(uid, "中文密码", "GBK条目", encoding="gbk") is True
+    assert server.vault_remember(uid, "中文密码", "UTF8条目", encoding="") is True
+    assert server.vault_remember(uid, "中文密码", "重复GBK", encoding="GBK") is False
+    items = server.vault_list(uid)
+    assert [(it["label"], it["encoding"]) for it in items] == [
+        ("GBK条目", "gbk"), ("UTF8条目", "utf-8")], items
+    s = settings(uid, autoPassword=True)
+    cands = server.password_candidates(uid, "", "", s)
+    assert [(c["password"], c["encoding"], c["source"]) for c in cands] == [
+        ("中文密码", "gbk", "vault"), ("中文密码", "utf-8", "vault")], cands
+    cands2 = server.password_candidates(uid, "中文密码", "gbk", s)
+    assert [(c["encoding"], c["source"]) for c in cands2] == [
+        ("gbk", "input"), ("utf-8", "vault")], cands2
+    gbk = server.vault_match(uid, "中文密码", "gbk")
+    utf = server.vault_match(uid, "中文密码", "")
+    assert gbk and gbk["encoding"] == "gbk" and utf and utf["encoding"] == "utf-8" and gbk["id"] != utf["id"]
+    assert server.vault_match(uid, "中文密码", "big5") is None
+    raises(ValueError, lambda: server.vault_remember(uid, "abc", encoding="bogus"))
+    raises(ValueError, lambda: server.vault_remember(uid, "😀", encoding="gbk"))
+    assert server.vault_remember(uid, "改密码", "待改", encoding="gbk")
+    target = [it for it in server.vault_list(uid) if it["label"] == "待改"][0]
+    assert server.vault_update(uid, target["id"], "改密码", "改后", encoding="utf-8")
+    assert server.vault_match(uid, "改密码", "gbk") is None
+    matched = server.vault_match(uid, "改密码", "utf-8")
+    assert matched and matched["id"] == target["id"]
+    # /api/vault：列表带编码不带密码、按组合匹配、保存/修改/导入/查看携带编码
+    h = _FakeHandler("/api/vault", dict(action="list"), str(uid))
+    server.Handler.do_POST(h)
+    data = h.response_json()
+    assert data["ok"] and all("encoding" in it and "password" not in it for it in data["items"]), data
+    h = _FakeHandler("/api/vault", dict(action="match", password="中文密码", encoding="gbk"), str(uid))
+    server.Handler.do_POST(h)
+    assert h.response_json()["item"]["encoding"] == "gbk"
+    h = _FakeHandler("/api/vault", dict(action="save", password="api-big5", label="API", encoding="big5"), str(uid))
+    server.Handler.do_POST(h)
+    assert h.code == 200 and any(it["encoding"] == "big5" for it in server.vault_list(uid))
+    h = _FakeHandler("/api/vault", dict(action="save", password="x", encoding="bogus"), str(uid))
+    server.Handler.do_POST(h)
+    assert h.code == 400
+    imported = [{"label": "导入GBK", "password": "导入密码", "encoding": "gbk"},
+                {"label": "导入默认", "password": "导入默认"}]
+    h = _FakeHandler("/api/vault", dict(action="import", items=imported), str(uid))
+    server.Handler.do_POST(h)
+    assert h.code == 200
+    got = {it["label"]: it["encoding"] for it in server.vault_list(uid)}
+    assert got.get("导入GBK") == "gbk" and got.get("导入默认") == "utf-8", got
+    api_item = [it for it in server.vault_list(uid) if it["label"] == "API"][0]
+    h = _FakeHandler("/api/vault", dict(action="update", id=api_item["id"], password="api-big5",
+                                       label="API改", encoding="gb18030"), str(uid))
+    server.Handler.do_POST(h)
+    assert h.code == 200
+    h = _FakeHandler("/api/vault", dict(action="reveal", id=api_item["id"]), str(uid))
+    server.Handler.do_POST(h)
+    rev = h.response_json()
+    assert rev["password"] == "api-big5" and rev["encoding"] == "gb18030", rev
+    return "per-entry encoding, combo dedupe, match/API encoding and raw-byte candidates"
+
+
+def _auto_vault_gbk_and_vaultid():
+    uid = 3302
+    settings(uid, autoPassword=True, autoPasswordCache=False, recursiveExtract=False, deleteOriginal=False)
+    d = fresh_dir(ROOT + "/vault_gbk_auto")
+    os.makedirs(d)
+    path = d + "/gbk_pwd.zip"
+    server.do_archive(job(), {"sources": [ROOT + "/src/hello.txt"], "output": path,
+                              "fmt": "zip", "password": "中文密码", "passwordEncoding": "gbk"})
+    server.vault_remember(uid, "中文密码", "GBK库", encoding="gbk")
+    server._AUTO_PWD_CACHE.clear()
+    out = fresh_dir(ROOT + "/out_vault_gbk_auto")
+    result = server.do_extract(job(), {"path": path, "dest": out, "uid": uid})
+    assert result["files"] >= 1 and result["autoPassword"]["source"] == "密码库" \
+        and result["autoPassword"]["encoding"] == "gbk", result
+    assert any(f.endswith("hello.txt") for f in list_files(out)), list_files(out)
+    item = [it for it in server.vault_list(uid) if it["encoding"] == "gbk"][0]
+    h = _FakeHandler("/api/list", {"path": path, "uid": uid, "password": {"vaultId": item["id"]}}, str(uid))
+    server.Handler.do_POST(h)
+    body = h.response_json()
+    assert h.code == 200 and body.get("ok") and body.get("entries"), (h.code, body)
+    return "GBK vault entry auto-extracts; vaultId applies stored encoding"
+check("vault per-entry encoding API and candidates", _vault_encoding_contract)
+check("auto extract with GBK vault entry and vaultId encoding", _auto_vault_gbk_and_vaultid)
 
 print("\n%d pass, %d fail" % (len(ok), len(fail)))
 if fail:
