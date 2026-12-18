@@ -76,7 +76,7 @@ async function initializeAccount(request) {
   }
   // 文件关联优先，避免恢复后台任务抢走焦点、打断仍在等待授权的打开操作。
   initFromUrl();
-  if (activeTab === 'tasks') startMonitor();
+  if (activeTab === 'tasks') { startMonitor(); refreshDownloads(); }
   else resumeBackgroundJobs();
 }
 

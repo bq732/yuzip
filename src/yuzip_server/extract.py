@@ -2072,6 +2072,12 @@ def do_extract(job, params):
         settings["deleteOriginal"] = False
         if job.get("_retry_identity"):
             _yz_nested._validate_retry_file(job["_retry_identity"], params["uid"])
+    if params.get("_download"):
+        from .downloads import verify_download
+        identity = verify_download(params["path"], params["dest"], params["uid"],
+                                   params.get("_downloadSize"), settings.get("deleteOriginal"))
+        if identity != params.get("_selection_identity"):
+            raise ValueError("下载文件已变化，请手动检查")
     if settings.get("recursiveExtract") and settings.get("nestedBudgetMiB"):
         job["_budget"] = settings["nestedBudgetMiB"] * 1024 ** 2
         job["_expanded"] = 0

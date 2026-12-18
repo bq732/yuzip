@@ -46,7 +46,7 @@ EXPECTED_MODULES = sorted((
     "core.py", "http_helpers.py", "pathutil.py", "codec.py", "acl.py",
     "vault.py", "settings.py", "runner.py", "zipwrite.py", "format.py",
     "listing.py", "jobs.py", "splitstream.py", "extract.py", "nested.py",
-    "archive.py", "http_server.py", "batch.py", "commit.py",
+    "archive.py", "http_server.py", "batch.py", "commit.py", "downloads.py", "download_sources.py",
 ))
 
 

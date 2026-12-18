@@ -164,10 +164,15 @@ def _zip_uses_entire_stream(stream):
 
 def verified_volume_span(paths):
     """只核对隔离暂存的数字分卷。解压成功不能证明末尾所有卷都属于该归档。"""
+    return bool(paths and paths[0].endswith(".001") and verified_archive_span(paths))
+
+
+def verified_archive_span(paths):
+    """校验 ZIP 或 7z 的头尾边界，支持单文件和已排序的分卷。"""
     import zlib
     try:
         with contextlib.closing(SplitReader(paths)) as stream:
-            if not all(stream.sizes) or not paths[0].endswith(".001"):
+            if not all(stream.sizes):
                 return False
             head = stream.read(32)
             if head.startswith(b"PK\x03\x04"):

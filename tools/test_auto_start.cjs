@@ -74,10 +74,18 @@ test('密码弹窗后仍遵守兜底规则，自动命中时清除先前的错�
   assert.equal(app.jobs.length, 0);
 });
 
-test('旧轮询响应不会移除刚提交任务的密码重试参数', async () => {
+function setupTasks() {
   const app = setup();
-  const file = path.join(__dirname, '../src/app_modules/10-tasks.js');
-  vm.runInContext(fs.readFileSync(file, 'utf8'), app, { filename: file });
+  app.activeTab = 'tasks';
+  for (const mod of ['10-downloads', '10-tasks']) {
+    const file = path.join(__dirname, '../src/app_modules', mod + '.js');
+    vm.runInContext(fs.readFileSync(file, 'utf8'), app, { filename: file });
+  }
+  return app;
+}
+
+test('旧轮询响应不会移除刚提交任务的密码重试参数', async () => {
+  const app = setupTasks();
   app.jobParams = new Map([['old', {}]]);
   app.$('task-list').children = [];
   app.setStatus = () => {};
@@ -91,9 +99,7 @@ test('旧轮询响应不会移除刚提交任务的密码重试参数', async ()
 });
 
 test('首刷的待密码任务也弹框，不按历史任务跳过', async () => {
-  const app = setup();
-  const file = path.join(__dirname, '../src/app_modules/10-tasks.js');
-  vm.runInContext(fs.readFileSync(file, 'utf8'), app, { filename: file });
+  const app = setupTasks();
   vm.runInContext('var SEEN_JOBS_MAX = 500;', app);   // 09-sources.js 中定义，这里只需常量值
   app.setStatus = () => {};
   app.drawTaskList = () => {};
@@ -114,9 +120,7 @@ test('首刷的待密码任务也弹框，不按历史任务跳过', async () =>
 });
 
 test('待确认任务继续后生成的新任务仍会在首刷弹密码框', async () => {
-  const app = setup();
-  const file = path.join(__dirname, '../src/app_modules/10-tasks.js');
-  vm.runInContext(fs.readFileSync(file, 'utf8'), app, { filename: file });
+  const app = setupTasks();
   vm.runInContext('var SEEN_JOBS_MAX = 500;', app);
   app.setStatus = () => {};
   app.drawTaskList = () => {};
@@ -263,9 +267,7 @@ test('批次复用启用后由后台逐包验密，默认仍在预检时询问',
 });
 
 test('任务列表区分等待密码、部分完成和完成', () => {
-  const ctx = setup();
-  const file = path.join(__dirname, '../src/app_modules/10-tasks.js');
-  vm.runInContext(fs.readFileSync(file, 'utf8'), ctx, { filename: file });
+  const ctx = setupTasks();
   assert.equal(ctx.jobStatus({ passwordPrompt: {} }).text, '等待密码');
   assert.equal(ctx.jobStatus({ done: true, ok: true, result: { nestedPartial: true } }).text, '部分完成');
   assert.equal(ctx.jobStatus({ done: true, ok: true }).text, '完成');

@@ -126,6 +126,9 @@ jobs:
             [ "$skip" -le "$SKIP_MAX" ] || { echo "跳过 ${skip} 项超过上限 ${SKIP_MAX}"; exit 1; }
           fi
 
+      - name: 下载联动回归
+        run: python3 tools/test_downloads.py
+
       - name: 可选功能与自解压包回归
         env:
           YUZIP_DEV_NO_ACL: '1'

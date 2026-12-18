@@ -24,6 +24,9 @@ const path = require('node:path');
     page.setDefaultTimeout(8000);
     const errors = [];
     let paged = false, recovered = false, taskRows = [];
+    let connected = false, monitors = [], downloadSnapshot, checks = [];
+    let loginURL = '/signin?scope=trim.user.all';
+    let downloadLists = 0;
     let submitted, browsed = 0, failConfirmOnce = false;
     const checkConfirmation = async (title, action, sizeLimit = false) => {
       await page.waitForSelector('#size-confirm-modal:visible');
@@ -85,7 +88,42 @@ const path = require('node:path');
           Object.assign(obj,{available:true,admin,sharedAvailable:true,
             items:[...[...grants].map(path=>({path,personal:true})),...[...shared].map(path=>({path,personal:false}))]});
         }
-        if (name === 'api/jobs') obj.jobs = taskRows;
+        if (name === 'api/downloads') {
+          const arg = r.request().postDataJSON();
+          if (arg.action === 'list') downloadLists++;
+          if (arg.action === 'validate') {
+            checks.push(arg);
+            if (arg.dest === '/vol2/只读') return r.fulfill({status:400,json:{ok:false,error:'输出目录不可写'}});
+            return r.fulfill({json:{ok:true,verified:true}});
+          }
+          if (arg.action === 'diagnose') {
+            return r.fulfill({json:{ok:true, report:arg.provider === 'baidu' ?
+              '百度网盘 · 只读诊断\n完成列表 · 1 条' : '下载中心 · 只读诊断\n任务列表共 2 条'}});
+          }
+          if (arg.action === 'authorize') return r.fulfill({json:{ok:true,url:loginURL}});
+          if (arg.action === 'connect') {
+            obj.sessionSaved = true;
+            obj.providerErrors = {fnos:'任务列表格式无法识别',baidu:'网关拒绝访问（403）'};
+          }
+          if (arg.action === 'probe') {
+            assert.equal(arg.provider, 'baidu');
+            connected = true;
+            obj.probeCount = 7;
+            obj.probeSummary = '百度下载完成列表返回 7 条，去重后确认完成 5 条。已跳过 重复任务 2 条';
+          }
+          if (arg.action === 'save') {
+            if (arg.id) monitors = monitors.filter(m => m.id !== arg.id);
+            monitors.push({...arg,id:arg.id || 'task' + monitors.length,enabled:true});
+          }
+          if (arg.action === 'pause') monitors.find(m => m.id === arg.id).enabled = false;
+          if (arg.action === 'remove') monitors = monitors.filter(m => m.id !== arg.id);
+          Object.assign(obj,{connected,rules:monitors});
+        }
+        if (name === 'api/jobs') {
+          obj.jobs = taskRows;
+          if (downloadSnapshot && url.searchParams.has('downloads') &&
+              url.searchParams.get('downloads') !== downloadSnapshot.revision) obj.downloads = downloadSnapshot;
+        }
         if (name === 'api/resolve-confirm') {
           if (failConfirmOnce) {
             failConfirmOnce = false;
@@ -231,6 +269,7 @@ const path = require('node:path');
             if (window.pickResult) return window.pickResult;
             if (!window.pick) throw {msg:'Cancelled'};
             window.options = opts;
+            if (window.noPickGrant) return {code:0,data:window.pick};
             for (const p of window.pick) {
               if (!await window.authorize(p,true,opts.directory ? 'dir':'file')) return {code:1,msg:'拒绝'};
             }
@@ -484,6 +523,19 @@ const path = require('node:path');
     await page.goto('http://yuzip.test/index.html?startup&standalone&noHost');
     await page.waitForFunction(() => !!window.firstFrame);
     assert.equal(await page.evaluate(() => !!window.subscribed),false,'独立网页不能订阅宿主事件');
+    // 在配置加载中点进任务页，账号就绪前不能拉取监控，之后无需切页即可看到列表。
+    const previousLists = downloadLists;
+    configGate = new Promise(resolve => { releaseConfig = resolve; });
+    await page.goto('http://yuzip.test/index.html?startup&mobileHost=1&slowHost');
+    await page.click('#tab-tasks');
+    assert.equal(await page.locator('#panel-tasks[inert]').count(),1);
+    assert.equal(downloadLists,previousLists);
+    const listed = page.waitForResponse('**/api/downloads');
+    releaseConfig();
+    configGate = null;
+    await listed;
+    assert.equal(downloadLists,previousLists+1);
+    assert.equal(await page.locator('#panel-tasks[inert]').count(),0);
     // 外层为红色，只用于首帧；飞牛返回浅色时以飞牛为准。
     await page.goto('http://yuzip.test/host.html');
     const frame = page.frame({name:'app'});
@@ -556,7 +608,7 @@ const path = require('node:path');
     await page.click('#pwd-ok');
     // 保留 Chromium 的传统滚动条，比较短任务页和长设置页的布局。
     for (const width of [1366,960,641,390]) {
-      await page.setViewportSize({width,height:800});
+      await page.setViewportSize({width,height:940});
       // WebKit 改窗口后可能在两个动画帧之后仍沿用旧的 vw。等扁平导航适配新视口，
       // 然后在同一次 evaluate 内连续切页，仍逐项精确比较每次切页后的几何位置。
       await page.waitForFunction(w => innerWidth === w &&
@@ -999,6 +1051,114 @@ const path = require('node:path');
     assert.deepEqual(errors.slice(errorsBeforeArchivePwd),[],'压缩密码与摘要不应产生页面错误（原 archiveCaps ReferenceError）');
     console.log('PASS archive password summary for 7z and zip without ReferenceError');
     console.log('PASS direct file and folder grants, manual input, old host, shared administration, revoke, per-task options and delete preflight');
+    await page.click('#tab-tasks');
+    await page.click('#download-auth');
+    await page.waitForFunction(() => document.querySelector('#download-notice').textContent.includes('授权范围异常'));
+    assert.equal(await page.getAttribute('#download-url','href'),null);
+    loginURL = '/signin?scope=trim.download.all%20trim.baidu_netdisk.all';
+    await page.click('#download-auth');
+    await page.waitForSelector('#download-url:visible');
+    assert.equal(await page.getAttribute('#download-url','href'),'http://yuzip.test' + loginURL);
+    assert.match(await page.innerText('#download-consent'),/飞牛 AI Agent.*按需勾选.*无需授予其他权限/);
+    await page.fill('#download-code','test-code');
+    await page.click('#download-connect');
+    await page.waitForSelector('#download-alert:visible');
+    assert.match(await page.textContent('#download-alert'),/会话已保存[\s\S]*任务列表格式[\s\S]*403/);
+    assert.equal(await page.isVisible('#download-new'),false);
+    assert.equal(await page.isVisible('#download-logout'),true);
+    await page.click('#download-logout');
+    await checkConfirmation('断开下载联动','断开');
+    await page.click('#size-confirm-cancel');
+    await page.click('#download-test-baidu');
+    await page.waitForFunction(() => document.querySelector('#download-notice').textContent.includes('返回 7 条'));
+    assert.match(await page.textContent('#download-notice'), /确认完成 5 条.*重复任务 2 条.*不会触发解压/);
+    assert.equal(await page.isVisible('#download-alert'),false);
+    await page.click('#download-diagnostics summary');
+    await page.click('#download-diagnose-baidu');
+    await page.waitForFunction(() => document.querySelector('#download-report').textContent.includes('完成列表'));
+    await page.click('#download-diagnose-fnos');
+    await page.waitForFunction(() => document.querySelector('#download-report').textContent.includes('任务列表共 2 条'));
+    assert.equal(monitors.length,0);
+    await page.click('#download-diagnostics summary');
+    await page.click('#download-new');
+    assert.equal(await page.isChecked('#download-follow'),false);
+    assert.equal(await page.isChecked('#download-delete'),false);
+    await page.evaluate(() => { window.noPickGrant = true; });
+    await pick('#download-pick-source',['/vol1/收件']);
+    assert.equal(asked.at(-1),'/vol1/收件');
+    assert.equal(checks.at(-1).field,'source');
+    await page.evaluate(() => { window.noPickGrant = false; });
+    await pick('#download-pick-dest',['/vol2/只读']);
+    assert.match(await page.innerText('#download-dest-status'),/不可写/);
+    assert.equal(await page.inputValue('#download-dest'),'');
+    await page.check('#download-follow');
+    assert.equal(await page.isVisible('#download-custom'),false);
+    const beforeSave = asked.length;
+    await page.click('#download-save');
+    await page.waitForSelector('#download-list article');
+    assert.equal(monitors[0].followGlobal,true);
+    assert.equal(checks.at(-1).dest,'');
+    assert.equal(asked.length,beforeSave);
+    assert.equal(monitors[0].dest,'');
+    assert.equal(monitors[0].recursive,true);
+    await page.click('#download-new');
+    await page.selectOption('#download-provider','baidu');
+    await page.fill('#download-source','/vol1/网盘');
+    await page.fill('#download-dest','/vol2/只读');
+    await page.click('#download-save');
+    await page.waitForSelector('#download-form-error:visible');
+    assert.equal(monitors.length,1);
+    await page.fill('#download-dest','/vol2/解包');
+    await page.uncheck('#download-recursive');
+    await page.check('#download-password');
+    await page.check('#download-delete');
+    await page.check('#download-nested');
+    await page.check('#download-hidden');
+    await page.check('[data-dl=keepHiddenCarriers]');
+    await page.fill('[data-dl=recursiveLimit]','36');
+    await page.selectOption('#download-threads','2');
+    assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    await page.click('#download-save');
+    await page.waitForFunction(() => document.querySelectorAll('#download-list article').length === 2);
+    assert.deepEqual(asked.slice(beforeSave).sort(),['/vol1/网盘','/vol2/解包']);
+    assert.equal(monitors[1].provider,'baidu');
+    assert.equal(monitors[1].recursive,false);
+    assert.equal(monitors[1].options.recursiveLimit,36);
+    assert.equal(monitors[1].options.keepHiddenCarriers,true);
+    assert.equal(monitors[1].options.defaultThreads,'2');
+    assert.equal(monitors[1].options.autoPassword,true);
+    assert.equal(checks.at(-1).deleteOriginal,true);
+    await page.locator('#download-list article').last().getByText('编辑').click();
+    assert.equal(await page.inputValue('[data-dl=recursiveLimit]'),'36');
+    assert(await page.isChecked('#download-delete'));
+    await page.click('#download-cancel');
+    await page.locator('#download-list article').first().getByText('补查历史').click();
+    await checkConfirmation('补查历史下载','开始补查');
+    await page.click('#size-confirm-cancel');
+    await page.locator('#download-list article').first().getByText('暂停').click();
+    await page.waitForSelector('#download-list button:text("启用")');
+    await page.locator('#download-list article').first().getByText('移除').click();
+    await checkConfirmation('移除监控','移除');
+    await page.click('#size-confirm-ok');
+    await page.waitForFunction(() => document.querySelectorAll('#download-list article').length === 1);
+    await page.click('#download-new');
+    await page.fill('#download-source','/vol1/草稿');
+    downloadSnapshot = {revision:'expired',connected:true,providerErrors:{fnos:'下载中心未授权'},
+      rules:monitors.map(m => ({...m,error:'飞牛授权失效，请重新授权'}))};
+    await page.waitForSelector('#download-alert:visible');
+    assert.match(await page.textContent('#download-alert'),/百度网盘.*飞牛授权失效/);
+    assert.match(await page.textContent('#download-summary'),/1 项异常/);
+    assert.equal(await page.inputValue('#download-source'),'/vol1/草稿');
+    assert.match(await page.textContent('#download-available'),/百度网盘/);
+    assert.equal(await page.locator('#download-provider option[value=fnos]').evaluate(option => option.disabled),true);
+    await page.click('#download-cancel');
+    await page.click('#download-new');
+    assert.equal(await page.inputValue('#download-provider'),'baidu');
+    downloadSnapshot = {revision:'ok',connected:true,rules:monitors};
+    await page.waitForSelector('#download-alert',{state:'hidden'});
+    await page.click('#download-cancel');
+    assert.equal(monitors[0].dest,'/vol2/解包');
+    console.log('PASS download authorization, picker, manual paths, separate rules and pause/remove');
     const complete = {done:true,ok:true,progress:100,state:'success',clearable:true};
     const dest = '/vol1/解压 结果/资料.2026';
     const archiveDir = '/vol2/归档 #1';

@@ -318,6 +318,106 @@
         <div class="tree-tools"><select id="task-filter" aria-label="任务筛选"><option value="">全部任务</option><option value="attention">待处理</option><option value="retryable">可重试</option><option value="running">运行中与排队</option><option value="ended">已结束</option></select><span class="hint" id="task-totals"></span></div>
         <div id="task-list" class="task-list"></div><button class="ghost" id="task-more" hidden>更多历史任务</button>
       </section>
+      <section class="card" id="download-panel" aria-labelledby="download-heading">
+        <div class="card-head">
+          <div class="head-main"><h2 id="download-heading">下载联动</h2><span class="hint" id="download-summary"></span></div>
+          <div class="path-row">
+            <button class="ghost" id="download-refresh">刷新</button>
+            <button class="primary" id="download-new" hidden>添加监控</button>
+          </div>
+        </div>
+        <p class="hint">通过飞牛 AI Agent 接口查询下载进度，约每 30 秒检查一次。自动处理启用后新完成的独立压缩包。</p>
+        <p id="download-alert" class="hint" role="alert"></p>
+        <details id="download-limited" hidden>
+          <summary id="download-available"></summary>
+          <p class="hint" id="download-unavailable"></p>
+        </details>
+        <div class="path-row">
+          <button class="ghost" id="download-auth">连接飞牛账号</button>
+          <button class="ghost" id="download-logout" hidden>断开连接</button>
+          <button class="ghost" id="download-test-baidu" hidden>检测百度网盘</button>
+          <button class="ghost" id="download-test-fnos" hidden>检测下载中心</button>
+        </div>
+        <div id="download-login" hidden>
+          <p id="download-consent">雨压缩通过飞牛 AI Agent 接口查询下载进度。<strong>请按需勾选「下载中心」「百度网盘」，可只选一项，无需授予其他权限。</strong></p>
+          <p class="hint">请使用当前飞牛账号。重新授权会替换原选择，授权码 5 分钟内有效。文件读写仍按当前用户的目录授权和文件权限校验。</p>
+          <a id="download-url" target="_blank" rel="noopener noreferrer" aria-describedby="download-consent">打开飞牛授权页 ↗</a>
+          <div class="path-row">
+            <input type="password" aria-label="一次性授权码" id="download-code" autocomplete="off" placeholder="粘贴一次性授权码">
+            <button class="primary" id="download-connect">完成授权</button>
+            <button class="ghost" id="download-cancel-auth">取消</button>
+          </div>
+        </div>
+        <details id="download-diagnostics" hidden>
+          <summary>只读诊断</summary>
+          <p class="hint">查询列表和一条任务的明细。只显示统计和字段关系，不展示账号、文件名或路径。不会读写下载文件、触发解压或修改检查进度。</p>
+          <div class="path-row">
+            <button class="ghost" id="download-diagnose-baidu">诊断百度网盘</button>
+            <button class="ghost" id="download-diagnose-fnos">诊断下载中心</button>
+          </div>
+          <p class="hint" id="download-report" role="status"></p>
+        </details>
+        <p id="download-notice" role="status" class="hint"></p>
+        <div id="download-form" hidden>
+          <h3 id="download-form-title">添加监控</h3>
+          <div class="path-row">
+            <label class="inline-field">下载器
+              <select id="download-provider"><option value="fnos">飞牛下载中心</option><option value="baidu">百度网盘</option></select>
+            </label>
+            <label class="check"><input id="download-recursive" type="checkbox" checked> 包含所有子目录</label>
+          </div>
+          <div class="field"><label for="download-source">监控目录</label>
+            <div class="path-row"><input type="text" id="download-source" placeholder="选择或输入下载保存目录"><button class="ghost" id="download-pick-source">选择目录</button></div>
+            <small id="download-source-status" role="status"></small>
+          </div>
+          <div class="field"><label for="download-dest">输出目录（可选）</label>
+            <div class="path-row"><input type="text" id="download-dest" placeholder="留空则解压到各压缩包所在目录"><button class="ghost" id="download-pick-dest">选择目录</button></div>
+            <small id="download-dest-status" role="status"></small>
+          </div>
+          <div class="download-options">
+            <div class="path-row">
+              <strong>解压设置</strong>
+              <label class="check"><input type="checkbox" id="download-follow"> 跟随全局设置</label>
+            </div>
+            <p class="hint" id="download-follow-hint" hidden>每次入队时读取全局同名处理、线程、密码和嵌套设置。删除原包单独设置。</p>
+            <div id="download-custom">
+              <div class="download-grid">
+                <label>同名处理<select data-dl="defaultPolicy" id="download-policy">
+                  <option value="rename">自动重命名</option><option value="skip">跳过已有文件</option><option value="overwrite">覆盖已有文件</option>
+                </select></label>
+                <label>解压线程<select data-dl="defaultThreads" id="download-threads">
+                  <option value="0">自动</option><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option>
+                </select></label>
+              </div>
+              <label class="check"><input type="checkbox" id="download-password" data-dl="autoPassword"> 自动尝试密码库</label>
+              <label class="inline-field" id="download-order-row">尝试顺序
+                <select data-dl="passwordOrder" id="download-order">
+                  <option value="smart">智能排序</option><option value="saved">保存顺序</option>
+                  <option value="recent">最近成功优先</option><option value="frequent">成功次数优先</option>
+                </select>
+              </label>
+              <label class="check"><input type="checkbox" id="download-nested" data-dl="recursiveExtract"> 自动解压内层压缩包</label>
+              <div id="download-nested-options" hidden>
+                <div class="download-grid">
+                  <label>最多层数<input data-dl="recursiveDepth" type="number" min="1" max="8" required></label>
+                  <label>最多内层包数<input data-dl="recursiveLimit" type="number" min="1" max="10000" required></label>
+                  <label>总上限（MiB，0 不限）<input data-dl="nestedBudgetMiB" type="number" min="0" max="1048576" required></label>
+                </div>
+                <label class="check"><input type="checkbox" data-dl="protectResources"> 跳过程序资源目录</label>
+                <label class="check"><input type="checkbox" data-dl="detectHiddenArchives" id="download-hidden"> 识别并解压内层隐写包</label>
+                <label class="check"><input type="checkbox" data-dl="cleanupNested" id="download-clean"> 成功后清理中间压缩包</label>
+                <label class="check" id="download-carriers-row"><input type="checkbox" data-dl="keepHiddenCarriers"> 保留隐写载体</label>
+              </div>
+            </div>
+            <label class="check"><input type="checkbox" id="download-delete"> 全部解压成功后删除原始压缩包</label>
+            <p class="hint" id="download-risk" hidden></p>
+          </div>
+          <p class="hint">新建、切换监控范围或重新启用时登记历史记录。仅修改解压设置或输出目录会保留待处理记录。</p>
+          <p class="hint download-error" role="alert" id="download-form-error"></p>
+          <div class="path-row"><button class="primary" id="download-save">保存并启用</button><button class="ghost" id="download-cancel">取消</button></div>
+        </div>
+        <div id="download-list"></div>
+      </section>
     </section>
 
     <!-- ================= 设置 ================= -->

@@ -19,7 +19,7 @@ import time
 import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler
-from . import config as _yz_config
+from . import config as _yz_config, downloads
 
 # stat 仅用于服务端复用已读文件。浏览器的地址与 ETag 由内容决定，重新打包不影响命中。
 # 用有上限的 LRU，避免静态文件路径极多时缓存无限增长（其它缓存均有上限，此处补上）。
@@ -279,6 +279,24 @@ def _reserve(uid, count):
             return False
         _admissions[uid] = _admissions.get(uid, 0) + count
         return True
+
+def _release_admission(uid, count):
+    with _admission_lock:
+        _admissions[uid] -= count
+        if not _admissions[uid]:
+            del _admissions[uid]
+
+
+@_value_error_as_400
+def _post_downloads(handler, data, uid):
+    if handler.headers.get_content_type() != "application/json":
+        raise ValueError("下载联动只接受 JSON 请求")
+    try:
+        result = downloads.download_action(str(int(uid)), data)
+    except (OSError, TypeError, KeyError):
+        raise ValueError("无法读取下载器或保存配置，请检查应用状态") from None
+    _yz_http_helpers.json_response(handler, 200, {"ok": True, **result})
+
 
 @_value_error_as_400
 def _post_settings(handler, data, uid):
@@ -781,6 +799,7 @@ _POST_ROUTES = {
     "/api/prioritize": _post_prioritize,
     "/api/cancel-precheck": _post_cancel_precheck,
     "/api/recover": _post_recover,
+    "/api/downloads": _post_downloads,
     "/api/settings": _post_settings,
     "/api/job-password": _post_job_password,
     "/api/jobs/clear": _post_jobs_clear,
@@ -878,6 +897,10 @@ class Handler(BaseHTTPRequestHandler):
                     r["jobs"] = [j for j in r["jobs"] if not j["clearable"]
                                  or j["id"] not in query["since"][0].split(",")]
             r.update(_yz_jobs.job_queue_info())
+            if "downloads" in query:
+                snapshot = downloads.download_snapshot(uid, query["downloads"][0])
+                if snapshot:
+                    r["downloads"] = snapshot
             _yz_http_helpers.json_response(self, 200, r)
             return
         if path == "/api/job":
@@ -989,10 +1012,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             return Handler._dispatch(self, path, data, uid)
         finally:
-            with _admission_lock:
-                _admissions[uid] -= count
-                if not _admissions[uid]:
-                    del _admissions[uid]
+            _release_admission(uid, count)
 
     def _dispatch(self, path, data, uid):
         if isinstance(data.get("password"), dict):
@@ -1004,6 +1024,8 @@ class Handler(BaseHTTPRequestHandler):
             data["password"] = item["password"]
             data["passwordEncoding"] = _yz_vault.vault_entry_encoding(item)
         data.pop("_selection_identity", None)
+        data.pop("_download", None)
+        data.pop("_downloadSize", None)
         if path in ("/api/extract", "/api/preview"):
             try:
                 _yz_listing._resolve_selection(data, uid)
@@ -1153,10 +1175,12 @@ def main():
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, _on_sigterm)
     try:
+        downloads.start_downloads()
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        downloads.stop_downloads()
         _yz_jobs._checkpoint()
         _yz_vault._flush_vault_hits()
         _terminate_job_procs()
