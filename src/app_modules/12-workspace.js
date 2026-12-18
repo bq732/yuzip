@@ -62,13 +62,22 @@ function packSummary() {
   const size = sources.reduce((s,p) => s + (sourceStats[p]?.size || 0),0);
   const known = !typed && sources.every(p => sourceStats[p] && !sourceStats[p].error);
   const dest = $('archive-out').value.trim() || defaultOut();
-  const encrypted = archivePwd && archiveCaps().password;
+  const encrypted = archivePwd && capabilities().password;
   $('pack-summary').textContent = (sources.length || typed ? (known ? humanSize(size) : '大小未知') +
     ' · ' + dest + (selectedVolumeValue() ? '.001 …' : '') : '请先选择来源') +
     (encrypted ? ($('archive-fmt').value === '7z' ? ' · 加密并隐藏文件名' : ' · 加密内容') : ' · 未加密');
 }
 $('panel-create').addEventListener('input',packSummary);
 $('panel-create').addEventListener('change',packSummary);
+// 桌面按钮在顶栏内，手机导航移到底部后，按钮留在内容区。
+const mobileNavigation = window.matchMedia?.('(max-width:640px)');
+function syncThemeButtonStyle() {
+  const styles = document.documentElement.dataset;
+  $('theme-toggle').dataset.style = (mobileNavigation?.matches ? styles.uiStyle : styles.navStyle) || 'flat';
+}
+if (mobileNavigation?.addEventListener) mobileNavigation.addEventListener('change', syncThemeButtonStyle);
+else mobileNavigation?.addListener?.(syncThemeButtonStyle);
+
 // 两项风格独立保存。连选时立即预览，过期的响应不能回滚后一次选择。
 function loadAppearance() {
   const state = $('appearance-state');
@@ -79,6 +88,7 @@ function loadAppearance() {
     const apply = value => {
       control.value = value === 'glass' ? 'glass' : 'flat';
       document.documentElement.dataset[key] = control.value;
+      syncThemeButtonStyle();
     };
     apply(currentSettings()[key]);
     control.disabled = false;

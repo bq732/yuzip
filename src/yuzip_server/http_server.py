@@ -350,7 +350,8 @@ def _post_cancel(handler, data, uid):
     with _yz_core.JOBS_LOCK:
         job = _get_owned_job(jid, uid)
         terminal = bool(job and job.get("done"))
-        if not job or terminal:
+        committing = bool(job and (job.get("_cleanup_committing") or job.get("_batch_accounted")))
+        if not job or terminal or committing:
             procs, proc, wait = [], None, None
         else:
             # 状态与 wait/procs 快照在同一把锁下读取，避免错过任务线程刚登记的等待或进程。
@@ -368,6 +369,9 @@ def _post_cancel(handler, data, uid):
         return
     if terminal:
         _yz_http_helpers.json_response(handler, 200, {"ok": True, "cancelled": False, "done": True, "stopped": False})
+        return
+    if committing:
+        _yz_http_helpers.error(handler, 409, "任务已进入最终提交阶段，无法停止")
         return
     # 排队中直接摘除，并同步收尾状态，避免永久留在队列中无法回收。
     with _yz_core.PARALLEL_LOCK:
@@ -745,7 +749,7 @@ class Handler(BaseHTTPRequestHandler):
                 if j.get("batchId"):
                     b = batches.setdefault(j["batchId"], {"total": 0, "done": 0})
                     b["total"] += 1
-                    b["done"] += int(bool(j["done"]))
+                    b["done"] += int(j["done"] and j["state"] != "settling")
             r = {"ok": True, "jobs": rows, "batches": batches}
             if compact:
                 limit = min(200, int(query.get("limit", ["40"])[0][:3])) if query.get("limit", [""])[0].isdigit() else 40

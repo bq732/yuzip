@@ -5,6 +5,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 
 class ExtractionBatch:
     def __init__(self, uid, ids, settings):
@@ -36,12 +37,17 @@ class ExtractionBatch:
             if job["id"] not in self.pending:
                 return
             self.pending.remove(job["id"])
+            # 非收尾任务一旦计入批次就不能再被标为取消。最后一个任务在删除前仍可取消。
+            with _yz_core.JOBS_LOCK:
+                if self.pending or (self.parent is None and self.groups):
+                    job["_batch_accounted"] = True
             result = job.get("result") or {}
             bad = (job.get("cancelled") or not job.get("ok") or result.get("partial")
                    or result.get("skipped"))
             if bad:
                 self.incomplete = True
-            if bad or result.get("nestedPartial") or result.get("originalDeleteError"):
+            if (bad or result.get("nestedPartial") or result.get("originalDeleteError")
+                    or ((self.delete_original or self.parent is not None) and not result.get("files"))):
                 self.cleanup_blocked = True
             if self.pending:
                 return
@@ -52,11 +58,11 @@ class ExtractionBatch:
             self.parent = None
         if parent is not None:
             # 配对任务全部结束：由父批次统一结算延迟删除的外包原包。
-            parent._finish_pairing(self)
+            parent._finish_pairing(self, job)
             return
         if not had_groups:
             if self.deferred_sources:
-                self._finish_pairing(None)
+                self._finish_pairing(None, job)
             return
         children = [(_yz_jobs.new_job("extract", "分卷配对 " + name, self.owner), parts)
                     for name, parts in groups.items()]
@@ -92,7 +98,7 @@ class ExtractionBatch:
             self.deferred_sources[job_id] = identity
         return True
 
-    def _finish_pairing(self, session):
+    def _finish_pairing(self, session, job):
         with self.lock:
             sources = dict(self.deferred_sources)
             self.deferred_sources = {}
@@ -107,7 +113,11 @@ class ExtractionBatch:
             self._update_deferred_results(
                 sources, (), "批次或分卷配对未全部完整成功，已保留原始压缩包")
             return
-        removed, error = _cleanup_original_sources(sources, int(self.owner))
+        try:
+            removed, error = _cleanup_original_sources(sources, int(self.owner), job)
+        except Exception:
+            self._update_deferred_results(sources, (), "原包清理异常，请核对来源文件")
+            raise
         self._update_deferred_results(sources, {jid for jid, _ in removed}, error)
 
     def _update_deferred_results(self, sources, removed_ids, error):
@@ -118,6 +128,8 @@ class ExtractionBatch:
                 if not isinstance(result, dict):
                     continue
                 result.pop("originalDeferred", None)
+                if job.get("done"):
+                    job["finished"] = time.time()
                 if jid in removed_ids:
                     result["originalDeleted"] = True
                     result.pop("originalDeleteError", None)
@@ -136,7 +148,10 @@ def _finish_batch_job(job):
         try:
             batch.finish(job)
         except Exception as exc:
-            # 即使调度失败也必须让 worker 释放目录认领并收尾。
+            # 调度失败不能留下永远等待收尾的记录。
+            with batch.lock:
+                sources, batch.deferred_sources = batch.deferred_sources, {}
+            batch._update_deferred_results(sources, (), "分卷配对未完成，已保留原始压缩包")
             _yz_core._job_log(job, "分卷配对未完成，已保留来源：" + _yz_nested._nested_short_error(exc))
 
 
@@ -266,7 +281,18 @@ def _defer_original_cleanup(job, original):
     return batch.defer_original(job.get("id"), original)
 
 
-def _cleanup_original_sources(sources, uid):
+def _begin_cleanup(job):
+    """与取消入口共用锁，核验期间可取消，开始不可逆删除后拒绝取消。"""
+    if job is None:
+        return True
+    with _yz_core.JOBS_LOCK:
+        if job.get("cancelled"):
+            return False
+        job["_cleanup_committing"] = True
+        return True
+
+
+def _cleanup_original_sources(sources, uid, job=None):
     """批次收尾统一清理外包原压缩包：先整批校验身份与删除权限，任一异常全部保留。"""
     items = list(sources.items())
     if not items:
@@ -280,6 +306,8 @@ def _cleanup_original_sources(sources, uid):
                 return [], "原始压缩包已改变或没有删除权限，已保留"
         except (OSError, ValueError):
             return [], "原始压缩包已改变或没有删除权限，已保留"
+    if not _begin_cleanup(job):
+        return [], "已取消清理，已保留原始压缩包"
     removed = []
     for jid, identity in items:
         path = identity[0]
@@ -293,7 +321,7 @@ def _cleanup_original_sources(sources, uid):
     return removed, ""
 
 
-def _cleanup_volume_set(parts, uid):
+def _cleanup_volume_set(parts, uid, job):
     """删除已配对的原分卷：整组身份未变且可删除时才执行，入口卷最后删。"""
     ordered = sorted(parts)
     try:
@@ -309,6 +337,8 @@ def _cleanup_volume_set(parts, uid):
                 return False, 0
         except (OSError, ValueError):
             return False, 0
+    if not _begin_cleanup(job):
+        return False, 0
     removed = 0
     for _, identity in reversed(ordered):
         path = identity[0]
@@ -359,19 +389,25 @@ def do_volume_set(job, params):
                         break
                     dest.write(block)
         _check_volume_set(parts, uid)
-        first = os.path.join(stage, os.path.basename(paths[0]))
+        staged = [os.path.join(stage, os.path.basename(p)) for p in paths]
+        first = staged[0]
         if not _yz_format.detect_format(first):
             raise ValueError("首卷内容未识别，已保留所有分卷")
+        verified = _yz_splitstream.verified_volume_span(staged)
         params = dict(params, path=first, dest=folder, autoRename=True)
         job["_retry_nested"] = True
         _yz_acl._release_space(job)
         result = _yz_extract.do_extract(job, params)
         count = len(paths)
         cleanup = bool(job.get("_volume_cleanup"))
-        if cleanup and not job.get("cancelled") and isinstance(result, dict) and result.get("files") \
+        if not verified:
+            result["partial"] = True
+            result["sourceVolumesDeleted"] = 0
+            note = "无法确认全部 %d 卷属于同一归档，已保留来源文件" % count
+        elif cleanup and not job.get("cancelled") and isinstance(result, dict) and result.get("files") \
                 and not result.get("partial") and not result.get("skipped") \
                 and not result.get("nestedPartial"):
-            cleaned, removed = _cleanup_volume_set(parts, uid)
+            cleaned, removed = _cleanup_volume_set(parts, uid, job)
             result["sourceVolumesDeleted"] = removed
             if cleaned:
                 note = "已配对 %d 卷，已删除原分卷" % count

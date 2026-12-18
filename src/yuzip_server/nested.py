@@ -467,12 +467,12 @@ def _apply_post_extract_options(job, params, result, new_files, settings, origin
     if stats["depth_limited"]:
         notes.append("有 %d 个内层压缩包超过最大嵌套层数，保持原样" % len(stats["depth_limited"]))
         result["nestedDepthLimited"] = [os.path.basename(p) for p in stats["depth_limited"][:100]]
-    complete = (not held and result.get("files") and not params.get("members") and not job.get("cancelled")
+    complete = (result.get("files") and not params.get("members") and not job.get("cancelled")
                 and not result.get("partial") and not result.get("skipped")
                 and not stats["failed"] and not stats["skipped"]
                 and not stats["depth_limited"] and not stats.get("capped"))
     deferred = False
-    if settings.get("deleteOriginal") and original:
+    if complete and settings.get("deleteOriginal") and original:
         deferred = _yz_batch._defer_original_cleanup(job, original)
         if deferred:
             result["originalDeferred"] = True
@@ -481,14 +481,15 @@ def _apply_post_extract_options(job, params, result, new_files, settings, origin
         try:
             identity = _original_identity(orig)
             orig_real = identity[0]
-            if (not complete or identity != original or os.path.islink(orig)
+            if (not complete or (held and not deferred) or identity != original or os.path.islink(orig)
                     or (not deferred and (not _yz_acl.may_remove_original(orig_real, params.get("uid"))
                                           or _original_identity(orig) != original))):
                 complete = False
         except Exception:
             orig_real = ""
             complete = False
-        if complete and not deferred and orig_real and os.path.isfile(orig_real):
+        if (complete and not deferred and orig_real and os.path.isfile(orig_real)
+                and _yz_batch._begin_cleanup(job)):
             try:
                 os.unlink(orig_real)
                 result["originalDeleted"] = True
@@ -500,9 +501,7 @@ def _apply_post_extract_options(job, params, result, new_files, settings, origin
                 notes.append("删除原始压缩包失败：%s" % exc)
         else:
             result["originalDeleted"] = False
-            if deferred:
-                notes.append("原始压缩包将在批次收尾时清理")
-            elif not complete:
+            if not deferred:
                 notes.append("未满足完整解压和安全删除条件，已保留原始压缩包")
     if notes:
         extra = "；".join(notes)

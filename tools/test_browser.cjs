@@ -9,7 +9,7 @@ const path = require('node:path');
     const page = await browser.newPage({viewport:{width:390,height:844},colorScheme:'light'});
     page.setDefaultTimeout(8000);
     const errors = [];
-    let paged = false, recovered = false;
+    let paged = false, recovered = false, taskRows = [];
     let submitted, browsed = 0, rejectStyle = false;
     const settings = {deleteOriginal:true,defaultFormat:'7z',protectResources:true,pairVolumes:true};
     const grants = new Set(), files = new Set(), shared = new Set(['/vol1/shared']), asked = [];
@@ -18,7 +18,8 @@ const path = require('node:path');
       if (!explicit) asked.push(p);
       if (p.includes('/拒绝')) return false;
       if (!p.includes('/未确认')) {
-        const target = kind === 'shared' ? shared : kind === 'file' || (!kind && /\.(zip|7z|txt)$/.test(p)) ? files : grants;
+        const isFile = kind === 'file' || (!kind && /(\.(zip|7z|txt)|\/LICENSE)$/.test(p));
+        const target = kind === 'shared' ? shared : isFile ? files : grants;
         target.add(p);
       }
       return true;
@@ -45,7 +46,11 @@ const path = require('node:path');
           Object.assign(obj,{available:true,admin,sharedAvailable:true,
             items:[...[...grants].map(path=>({path,personal:true})),...[...shared].map(path=>({path,personal:false}))]});
         }
-        if (name === 'api/jobs') obj.jobs = [];
+        if (name === 'api/jobs') obj.jobs = taskRows;
+        if (name === 'api/resolve-confirm') {
+          obj.id = 'continued';
+          taskRows = [{id:obj.id,kind:'extract',done:true,ok:false,needPassword:true,state:'waiting'}];
+        }
         if (name === 'api/browse') browsed++;
         if (name === 'api/vault') obj.items = [{id:'ref',label:'常用'}];
         if (name === 'api/settings') {
@@ -85,6 +90,11 @@ const path = require('node:path');
           isWeb = !location.search.includes('mobileHost');
           getPlatformConfig(){ window.themeReads = (window.themeReads || 0)+1; return {theme:window.mode||'dark'} }
           $on(e,f){ if(!this.isWeb) throw Error('mobile'); if(e==='os/theme') window.change=f }
+          async openFileManager(path){
+            (window.openedFolders ||= []).push(path);
+            if (window.refuseFolder) return {code:1,msg:'目录已移动'};
+            return {code:0};
+          }
           async pickFile(opts){
             if (!window.pick) throw {msg:'Cancelled'};
             window.options = opts;
@@ -170,11 +180,13 @@ const path = require('node:path');
             return [style.borderRadius,style.color,style.backgroundColor,style.backgroundImage,
               getComputedStyle(document.querySelector('#theme-toggle svg')).color];
           });
-          const key = ui + theme + width;
-          if (themeButton.has(key)) assert.deepEqual(button,themeButton.get(key),'导航风格不应改变主题按钮');
+          const buttonStyle = width <= 640 ? ui : nav;
+          const key = buttonStyle + theme + width;
+          if (themeButton.has(key)) assert.deepEqual(button,themeButton.get(key),'主题按钮不应混入另一项风格');
           themeButton.set(key,button);
-          assert.equal(button[0],ui === 'glass' ? '28px' : '8px');
-          if (theme === 'dark' && ui === 'glass') {
+          assert.equal(button[0],buttonStyle === 'glass' ? '28px' : '8px');
+          assert.equal(button[3] !== 'none',buttonStyle === 'glass');
+          if (theme === 'dark' && buttonStyle === 'glass') {
             assert.equal(button[1],'rgb(240, 246, 255)');
             assert.equal(button[4],'rgb(179, 215, 255)');
           }
@@ -343,8 +355,25 @@ const path = require('node:path');
     await page.fill('#src-path','/vol1/u/手输目录\n/vol1/u/文件.txt');
     await page.click('#btn-add-src');
     await page.waitForFunction(()=>document.querySelector('#src-path').value==='');
+    assert.deepEqual(asked.slice(3),['/vol1/u']);
     assert(grants.has('/vol1/u') && !files.has('/vol1/u/文件.txt'));
-    assert(!grants.has('/vol1/u/手输目录') && !files.has('/vol1/u/手输目录'));
+    const manual = ['/vol1/team/Project.2026','/vol1/Backups.2026','/vol1/team/LICENSE','/vol1/LICENSE'];
+    const start = asked.length;
+    await page.fill('#src-path',manual.join('\n'));
+    await page.click('#btn-add-src');
+    await page.waitForFunction(()=>document.querySelector('#src-path').value==='');
+    assert.deepEqual(asked.slice(start).sort(),['/vol1/team','/vol1/Backups.2026','/vol1/LICENSE'].sort());
+    assert(grants.has('/vol1/team') && grants.has(manual[1]) && files.has(manual[3]));
+    assert(!asked.includes('/vol1'));
+    // 直接开始压缩时，先合并来源与输出目录，不应先弹子目录再补弹父目录。
+    const beforeArchive = asked.length;
+    await page.fill('#src-path','/vol1/combined/LICENSE\n/vol1/combined/project.2026');
+    await page.fill('#archive-out','/vol1/combined/out/archive.zip');
+    await Promise.all([page.waitForResponse('**/api/archive'),page.click('#btn-archive')]);
+    assert.deepEqual(asked.slice(beforeArchive),['/vol1/combined']);
+    await page.waitForSelector('#btn-archive:enabled');
+    await Promise.all([page.waitForResponse('**/api/archive'),page.click('#btn-archive')]);
+    assert.equal(asked.length,beforeArchive + 1);
     await page.click('#tab-settings');
     assert.equal(await page.locator('#panel-settings .card h2').nth(1).textContent(),'授权管理');
     assert(await page.evaluate(() => {
@@ -425,6 +454,59 @@ const path = require('node:path');
     assert.equal(submitted.options.protectResources,false);
     assert.equal(submitted.options.pairVolumes,false);
     console.log('PASS direct file and folder grants, manual input, old host, shared administration, revoke, per-task options and delete preflight');
+    const complete = {done:true,ok:true,progress:100,state:'success',clearable:true};
+    const dest = '/vol1/解压 结果/资料.2026';
+    const archiveDir = '/vol2/归档 #1';
+    taskRows = [
+      {...complete,id:'unpack',kind:'extract',result:{dest,files:1}},
+      {...complete,id:'pack',kind:'archive',result:{output:archiveDir+'/test.7z.001',volumes:2}},
+      {...complete,id:'test',kind:'test',result:{output:'7z log'}},
+    ];
+    for (const mobile of [false,true]) {
+      await page.setViewportSize({width:mobile ? 390 : 1366,height:820});
+      await page.goto('http://yuzip.test/index.html' + (mobile ? '?mobileHost=1' : ''),{waitUntil:'networkidle'});
+      await page.click('#tab-tasks');
+      const unpack = page.locator('[data-id=unpack] .open-folder');
+      const pack = page.locator('[data-id=pack] .open-folder');
+      await unpack.waitFor({state:'visible'});
+      assert.equal(await page.getByRole('button',{name:'打开文件夹'}).count(),2);
+      assert.equal(await page.getByRole('button',{name:'复制路径'}).count(),0);
+      await unpack.click();
+      await pack.click();
+      assert.deepEqual(await page.evaluate(()=>window.openedFolders),[dest,archiveDir]);
+      await page.evaluate(()=>{window.refuseFolder=true});
+      await unpack.click();
+      await page.waitForFunction(()=>document.querySelector('#toast').textContent.includes('目录已移动'));
+      assert(await unpack.isEnabled());
+    }
+    console.log('PASS desktop and mobile file manager, extract folder, archive parent and host refusal');
+
+    // 首刷无 jobParams 也要提示待处理任务，等待批次收尾的外包不能提前记为完成。
+    const pending = {id:'outer',kind:'extract',title:'外包',done:true,ok:true,clearable:false,state:'settling'};
+    const waiting = {kind:'extract',done:true,ok:false,state:'waiting'};
+    taskRows = [pending,{...waiting,id:'password',needPassword:true}];
+    await page.goto('http://yuzip.test/index.html',{waitUntil:'networkidle'});
+    await page.waitForSelector('#pwd-modal:visible');
+    await page.click('#pwd-cancel');
+    const outer = page.locator('[data-id=outer] .task-status');
+    assert.equal(await outer.textContent(),'等待批次收尾');
+    taskRows = [{...pending,state:'success',clearable:true}];
+    await page.waitForFunction(()=>document.querySelector('[data-id=outer] .task-status')?.textContent==='完成');
+    assert.match(await page.textContent('#toast'),/任务完成.*外包/);
+    taskRows = [{...waiting,id:'size',needConfirm:true,error:'体积超限'}];
+    await page.reload({waitUntil:'networkidle'});
+    await page.click('#size-confirm-ok');
+    await page.waitForSelector('#pwd-modal:visible');
+    await page.click('#pwd-cancel');
+    await page.click('#tab-create');
+    await page.selectOption('#archive-fmt','zip');
+    await page.click('#btn-archive-pwd');
+    await page.fill('#pwd-input','test-only');
+    await page.click('#pwd-ok');
+    assert.match(await page.textContent('#pack-summary'),/加密内容/);
+    await page.selectOption('#archive-fmt','7z');
+    assert.match(await page.textContent('#pack-summary'),/加密并隐藏文件名/);
+    console.log('PASS first-sync prompts, batch settlement, password after confirmation and encrypted summary');
     assert.deepEqual(errors,[]);
     console.log('PASS four appearance combinations, reload, failed save, fnOS theme, cancel, vault, settings, 9 widths, keep original, 30k tree, paged search, selection, overwrite preview, recovery and mobile theme without event bus');
   } finally {

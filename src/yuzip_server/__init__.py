@@ -66,7 +66,7 @@ _DEPS = {
     'nested': ('acl', 'batch', 'commit', 'core', 'extract', 'format', 'http_helpers', 'jobs', 'pathutil', 'settings'),
     'archive': ('codec', 'acl', 'core', 'extract', 'http_helpers', 'pathutil', 'runner', 'settings', 'splitstream', 'vault', 'zipwrite'),
     'http_server': ('acl', 'archive', 'batch', 'codec', 'commit', 'core', 'extract', 'http_helpers', 'jobs', 'listing', 'nested', 'pathutil', 'settings', 'vault'),
-    'batch': ('acl', 'commit', 'core', 'extract', 'format', 'jobs', 'nested', 'pathutil', 'settings', 'vault'),
+    'batch': ('acl', 'commit', 'core', 'extract', 'format', 'jobs', 'nested', 'pathutil', 'settings', 'splitstream', 'vault'),
     'commit': ('acl', 'batch', 'core', 'extract', 'http_helpers', 'pathutil', 'vault'),
 }
 

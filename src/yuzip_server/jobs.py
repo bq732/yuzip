@@ -16,7 +16,7 @@ def _clearable(job):
     return (job.get("done") and job.get("ok") and not job.get("cancelled")
             and not result.get("partial") and not result.get("nestedPartial")
             and not result.get("skipped") and not result.get("originalDeleteError")
-            and not job.get("_nested_retry"))
+            and not result.get("originalDeferred") and not job.get("_nested_retry"))
 
 
 def sweep_jobs():
@@ -24,7 +24,7 @@ def sweep_jobs():
     with _yz_core.JOBS_LOCK:
         users = collections.defaultdict(list)
         for jid, job in list(_yz_core.JOBS.items()):
-            if not job.get("done"):
+            if not job.get("done") or (job.get("result") or {}).get("originalDeferred"):
                 continue
             finished = job.get("finished") or now
             if now - finished > _yz_core.JOB_KEEP_SECONDS:
@@ -104,6 +104,8 @@ def _job_state(job):
     if job.get("needConfirm") or job.get("needPassword"):
         return "waiting"
     if job.get("ok"):
+        if (job.get("result") or {}).get("originalDeferred"):
+            return "settling"
         return "success" if _clearable(job) else "partial"
     return "continued" if job.get("confirmResolved") else "failed"
 
@@ -124,7 +126,8 @@ def _job_summary(job):
             "retryable": bool(job.get("needPassword") or job.get("needConfirm") or job.get("_nested_retry")),
             "errorCode": job.get("errorCode"),
             "state": _job_state(job), "errorType": job.get("errorType"),
-            "expiresAt": (job.get("finished") or 0) + _yz_core.JOB_KEEP_SECONDS if job.get("done") else None,
+            "expiresAt": ((job.get("finished") or 0) + _yz_core.JOB_KEEP_SECONDS
+                          if job.get("done") and not (result or {}).get("originalDeferred") else None),
             "batchId": job.get("batchId"), "clearable": bool(_clearable(job)),
             "nestedTotal": (result or {}).get("nestedTotal", 0)}
 

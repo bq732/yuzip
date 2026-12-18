@@ -10,6 +10,7 @@
 """
 import ast
 import os
+import re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, os.pardir)
@@ -103,6 +104,17 @@ def main():
     for n in js_names:
         head = open(os.path.join(mod_dir, n), encoding="utf-8").read()[:len("// —— 职责：")]
         check("分片职责注释：" + n, head == "// —— 职责：")
+
+    # 3.1) ZIP_LIKE 清单：后端 config 是权威，前端降级清单须与之逐项一致。
+    cfg_src = open(os.path.join(SRC, "yuzip_server", "config.py"), encoding="utf-8").read()
+    m_cfg = re.search(r"ZIP_LIKE_FORMATS\s*=\s*\(([^)]*)\)", cfg_src)
+    check("后端 ZIP_LIKE_FORMATS 可解析", bool(m_cfg))
+    backend_zip = tuple(re.findall(r"['\"]([^'\"]+)['\"]", m_cfg.group(1))) if m_cfg else ()
+    fe_src = open(os.path.join(mod_dir, "06a-config.js"), encoding="utf-8").read()
+    m_fe = re.search(r"FALLBACK_ZIP_LIKE\s*=\s*\[([^\]]*)\]", fe_src)
+    check("前端 FALLBACK_ZIP_LIKE 可解析", bool(m_fe))
+    frontend_zip = tuple(re.findall(r"['\"]([^'\"]+)['\"]", m_fe.group(1))) if m_fe else ()
+    check("ZIP_LIKE 清单前后端一致", backend_zip == frontend_zip, (backend_zip, frontend_zip))
 
     # 4) build.sh 须安装 yuzip_server/。
     build = open(os.path.join(ROOT, "build.sh"), encoding="utf-8").read()
