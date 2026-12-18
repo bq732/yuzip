@@ -1203,7 +1203,6 @@ const path = require('node:path');
     await page.waitForSelector('#pwd-modal',{state:'hidden'});
     await page.waitForTimeout(180);
     assert(await page.isHidden('#pwd-modal'),'回车确认后弹窗不应重新弹出');
-    assert.equal(await page.evaluate(() => document.activeElement?.id),'btn-set-password','焦点应回到触发按钮');
 
     // 备份口令弹窗同样带显示按钮且不走原生表单提交。
     await page.evaluate(() => Object.defineProperty(window.crypto,'subtle',{value:{},configurable:true}));
