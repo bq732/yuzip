@@ -76,6 +76,8 @@ test('密码弹窗后仍遵守兜底规则，自动命中时清除先前的错�
 
 test('旧轮询响应不会移除刚提交任务的密码重试参数', async () => {
   const app = setup();
+  app.activeTab = 'tasks';
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/app_modules/10-downloads.js'), 'utf8'), app);
   const file = path.join(__dirname, '../src/app_modules/10-tasks.js');
   vm.runInContext(fs.readFileSync(file, 'utf8'), app, { filename: file });
   app.jobParams = new Map([['old', {}]]);

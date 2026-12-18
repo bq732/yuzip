@@ -11,7 +11,7 @@ const path = require('node:path');
     const errors = [];
     let paged = false, recovered = false, taskRows = [];
     let submitted, browsed = 0, rejectStyle = false;
-    let connected = false, monitors = [];
+    let connected = false, monitors = [], downloadSnapshot;
     let configGate, failConfig = false;
     const settings = {deleteOriginal:true,defaultFormat:'7z',protectResources:true,pairVolumes:true};
     const grants = new Set(), files = new Set(), shared = new Set(['/vol1/shared']), asked = [];
@@ -54,6 +54,10 @@ const path = require('node:path');
           const arg = r.request().postDataJSON();
           if (arg.action === 'authorize') return r.fulfill({json:{ok:true,url:'/signin?test'}});
           if (arg.action === 'connect') connected = true;
+          if (arg.action === 'probe') {
+            assert.equal(arg.provider, 'baidu');
+            obj.probeCount = 7;
+          }
           if (arg.action === 'save') {
             if (arg.id) monitors = monitors.filter(m => m.id !== arg.id);
             monitors.push({...arg,id:arg.id || 'task' + monitors.length,enabled:true});
@@ -62,7 +66,11 @@ const path = require('node:path');
           if (arg.action === 'remove') monitors = monitors.filter(m => m.id !== arg.id);
           Object.assign(obj,{connected,rules:monitors});
         }
-        if (name === 'api/jobs') obj.jobs = taskRows;
+        if (name === 'api/jobs') {
+          obj.jobs = taskRows;
+          if (downloadSnapshot && url.searchParams.has('downloads') &&
+              url.searchParams.get('downloads') !== downloadSnapshot.revision) obj.downloads = downloadSnapshot;
+        }
         if (name === 'api/resolve-confirm') {
           obj.id = 'continued';
           taskRows = [{id:obj.id,kind:'extract',done:true,ok:false,needPassword:true,state:'waiting'}];
@@ -555,6 +563,8 @@ const path = require('node:path');
     assert.equal(await page.getAttribute('#download-url','href'),'http://yuzip.test/signin?test');
     await page.fill('#download-code','test-code');
     await page.click('#download-connect');
+    await page.click('#download-test-baidu');
+    await page.waitForFunction(() => document.querySelector('#download-notice').textContent.includes('7 条已完成'));
     await page.click('#download-new');
     await pick('#download-pick-source',['/vol1/收件']);
     const beforeSave = asked.length;
@@ -578,6 +588,18 @@ const path = require('node:path');
     await page.locator('#download-list article').first().getByText('移除').click();
     await page.click('#size-confirm-ok');
     await page.waitForFunction(() => document.querySelectorAll('#download-list article').length === 1);
+    await page.click('#download-new');
+    await page.fill('#download-source','/vol1/草稿');
+    downloadSnapshot = {revision:'expired',connected:true,baiduOnly:true,
+      rules:monitors.map(m => ({...m,error:'飞牛授权失效，请重新授权'}))};
+    await page.waitForSelector('#download-alert:visible');
+    assert.match(await page.textContent('#download-alert'),/百度网盘.*飞牛授权失效/);
+    assert.match(await page.textContent('#download-summary'),/1 项异常/);
+    assert.equal(await page.inputValue('#download-source'),'/vol1/草稿');
+    assert.equal(await page.isVisible('#download-test-fnos'),false);
+    downloadSnapshot = {revision:'ok',connected:true,rules:monitors};
+    await page.waitForSelector('#download-alert',{state:'hidden'});
+    await page.click('#download-cancel');
     assert.equal(monitors[0].dest,'/vol2/解包');
     console.log('PASS download authorization, picker, manual paths, separate rules and pause/remove');
     const complete = {done:true,ok:true,progress:100,state:'success',clearable:true};

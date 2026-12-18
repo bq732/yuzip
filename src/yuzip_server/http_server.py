@@ -780,6 +780,10 @@ class Handler(BaseHTTPRequestHandler):
                     r["jobs"] = [j for j in r["jobs"] if not j["clearable"]
                                  or j["id"] not in query["since"][0].split(",")]
             r.update(_yz_jobs.job_queue_info())
+            if "downloads" in query:
+                snapshot = downloads.download_snapshot(uid, query["downloads"][0])
+                if snapshot:
+                    r["downloads"] = snapshot
             _yz_http_helpers.json_response(self, 200, r)
             return
         if path == "/api/job":

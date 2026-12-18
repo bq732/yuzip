@@ -14,8 +14,25 @@ from . import acl, core, download_sources as sources, extract, format as formats
 _DOWNLOAD_STOP = threading.Event()
 _DOWNLOAD_LOCKS = [threading.Lock() for _ in range(64)]
 _DOWNLOAD_STATUS = {}
+_DOWNLOAD_VIEWS = {}
 _DOWNLOAD_USERS = set()
 _DOWNLOAD_GUARD = threading.Lock()
+_LIMITED_NOTICE = "当前仅连接百度网盘。使用下载中心请重新授权用户信息和下载中心权限"
+
+
+def download_snapshot(uid, revision):
+    # 任务页轮询只读内存快照，不等待下载器网络请求。
+    with _DOWNLOAD_GUARD:
+        view = _DOWNLOAD_VIEWS.get(str(int(uid)))
+        if view and view["revision"] != revision:
+            return view
+
+
+def _check_provider(state, provider):
+    if provider not in tuple(sources.PROVIDERS):
+        raise ValueError("请选择下载器")
+    if state.get("baiduOnly") and provider != "baidu":
+        raise ValueError(_LIMITED_NOTICE)
 
 
 def _download_store(uid):
@@ -144,12 +161,13 @@ def _download_check(uid, state, rules):
         if not group or _DOWNLOAD_STOP.is_set():
             continue
         try:
+            _check_provider(state, provider)
             rows = sources.completed_tasks(uid, provider)
             files = {}
             for rule in group:
                 known = set(rule["seen"])
                 new = [key for key in rows if key not in known]
-                added = skipped = 0
+                added = skipped = matched = 0
                 reason = ""
                 for key in new:
                     if _DOWNLOAD_STOP.is_set():
@@ -159,6 +177,7 @@ def _download_check(uid, state, rules):
                     for path, size in files[key]:
                         if not _download_matches(rule, os.path.dirname(path)):
                             continue
+                        matched += 1
                         try:
                             if _DOWNLOAD_STOP.is_set():
                                 return
@@ -172,12 +191,16 @@ def _download_check(uid, state, rules):
                     rule["last"] = "新增 %d 条完成记录，提交 %d 个压缩包" % (len(new), added)
                     if skipped:
                         rule["last"] += "，跳过 %d 个（%s）" % (skipped, reason)
+                    elif not matched:
+                        rule["last"] += "，未匹配到监控范围内有完整路径和大小的独立压缩包"
                     _save_downloads(uid, state)
                 _DOWNLOAD_STATUS[uid, rule["id"]] = (time.time(), "")
-        except (ValueError, RuntimeError, OSError) as exc:
+        except Exception as exc:
+            message = (str(exc) if isinstance(exc, (ValueError, RuntimeError))
+                       else "未能保存监控状态" if isinstance(exc, OSError) else "下载器返回异常，请检查连接")
             for rule in group:
-                _DOWNLOAD_STATUS[uid, rule["id"]] = (time.time(), str(exc) if not isinstance(exc, OSError)
-                                                     else "未能保存监控状态")
+                _DOWNLOAD_STATUS[uid, rule["id"]] = (time.time(), message)
+        _download_view(uid, state)
 
 
 def _download_view(uid, state):
@@ -186,7 +209,15 @@ def _download_view(uid, state):
         checked, error = _DOWNLOAD_STATUS.get((uid, rule["id"]), (None, ""))
         result.append({**{k: v for k, v in rule.items() if k != "seen"},
                        "checked": checked, "error": error})
-    return {"connected": state["connected"], "rules": result}
+    view = {"connected": state["connected"], "rules": result,
+            "baiduOnly": state.get("baiduOnly", False), "loginError": state.get("loginError", "")}
+    with _DOWNLOAD_GUARD:
+        previous = _DOWNLOAD_VIEWS.get(uid, {})
+        if all(previous.get(k) == v for k, v in view.items()):
+            return previous
+        view["revision"] = uuid.uuid4().hex
+        _DOWNLOAD_VIEWS[uid] = view
+    return view
 
 
 def download_action(uid, data):
@@ -201,12 +232,34 @@ def download_action(uid, data):
             return {"url": sources.authorize_url(uid)}
         if action in ("connect", "disconnect"):
             state["connected"] = False
+            state["baiduOnly"] = False
+            state.pop("loginError", None)
+            for rule in rules:
+                _DOWNLOAD_STATUS.pop((uid, rule["id"]), None)
             _save_downloads(uid, state)
+            _download_view(uid, state)
             if action == "connect":
-                sources.exchange_code(uid, data.get("code"))
+                try:
+                    state["baiduOnly"] = sources.exchange_code(uid, data.get("code"))
+                except ValueError as exc:
+                    state["loginError"] = str(exc)
+                    _save_downloads(uid, state)
+                    _download_view(uid, state)
+                    raise
                 state["connected"] = True
+                if state["baiduOnly"]:
+                    for rule in rules:
+                        if rule["enabled"] and rule["provider"] != "baidu":
+                            _DOWNLOAD_STATUS[uid, rule["id"]] = (None, _LIMITED_NOTICE)
             else:
                 sources.disconnect(uid)
+        elif action == "probe":
+            if not state["connected"]:
+                raise ValueError("请先连接当前飞牛账号")
+            provider = data.get("provider")
+            _check_provider(state, provider)
+            count = sources.probe(uid, provider)
+            return {**_download_view(uid, state), "probeCount": count}
         else:
             rid = data.get("id")
             old = next((r for r in rules if r["id"] == rid), None)
@@ -227,6 +280,7 @@ def download_action(uid, data):
                 if not old and len(rules) >= 32:
                     raise ValueError("每个账号最多添加 32 项监控")
                 rule = _download_rule(old if action == "resume" else data, uid, rules)
+                _check_provider(state, rule["provider"])
                 rule["seen"] = list(sources.completed_tasks(uid, rule["provider"]))
                 rule["last"] = "已忽略此前完成的 %d 条下载记录" % len(rule["seen"])
                 _DOWNLOAD_STATUS[uid, rule["id"]] = (time.time(), "")

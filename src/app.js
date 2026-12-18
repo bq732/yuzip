@@ -2063,10 +2063,12 @@ const SEEN_JOBS_MAX = 500;
 // —— 职责：任务页的下载器连接和按目录配置的监控任务 ——
 let downloadBusy = false;
 let editingDownload = '';
+let downloadRevision = 'initial';
+const downloadNames = {fnos:'飞牛下载中心', baidu:'百度网盘'};
 
 function editDownload(rule) {
   editingDownload = rule?.id || '';
-  $('download-provider').value = rule?.provider || 'fnos';
+  $('download-provider').value = rule?.provider || ($('download-provider').options[0].disabled ? 'baidu' : 'fnos');
   $('download-source').value = rule?.source || '';
   $('download-dest').value = rule?.dest || '';
   $('download-recursive').checked = rule?.recursive ?? true;
@@ -2080,24 +2082,35 @@ function hideDownloadLogin() {
   $('download-url').removeAttribute('href');
 }
 
-function renderDownloads({connected, rules = []}) {
+function renderDownloads({connected, rules = [], baiduOnly, revision, loginError}) {
+  downloadRevision = revision || 'initial';
+  $('download-test-baidu').hidden = !connected;
+  $('download-test-fnos').hidden = !connected || !!baiduOnly;
+  $('download-limited').hidden = !baiduOnly;
+  $('download-provider').options[0].disabled = !!baiduOnly;
   $('download-new').hidden = $('download-logout').hidden = !connected;
   $('download-auth').textContent = connected ? '重新授权' : '连接飞牛账号';
-  $('download-summary').textContent = connected ? rules.filter(r => r.enabled).length + ' 项已启用' : '未连接';
+  const failures = rules.filter(r => r.enabled && r.error);
+  const warnings = new Set(failures.map(r => downloadNames[r.provider] + ' · ' + r.error));
+  const alert = loginError || [...warnings].join('\n');
+  if ($('download-alert').textContent !== alert) $('download-alert').textContent = alert;
+  $('download-summary').textContent = connected
+    ? rules.filter(r => r.enabled && !r.error).length + ' 项已启用' + (failures.length ? ' · ' + failures.length + ' 项异常' : '')
+    : loginError ? '请重新授权' : '未连接';
   if (!connected) $('download-form').hidden = true;
   const list = $('download-list');
   list.replaceChildren();
   for (const rule of rules) {
     const row = document.createElement('article');
     const title = document.createElement('strong');
-    const name = rule.provider === 'baidu' ? '百度网盘' : '飞牛下载中心';
+    const name = downloadNames[rule.provider];
     title.textContent = [name, rule.recursive ? '含子目录' : '仅本层',
-      rule.enabled ? (connected ? '已启用' : '等待授权') : '已暂停'].join(' · ');
+      rule.enabled ? (!connected ? '等待授权' : rule.error ? '检查失败' : '已启用') : '已暂停'].join(' · ');
     const paths = document.createElement('p');
     paths.className = 'download-path';
     paths.textContent = rule.source + '\n→ ' + (rule.dest || '各压缩包所在目录');
     const details = document.createElement('p');
-    details.className = 'hint';
+    details.className = rule.error ? 'hint download-error' : 'hint';
     details.textContent = (rule.checked ? '最近检查 ' + new Date(rule.checked * 1000).toLocaleString() + ' · ' : '') +
       (rule.error || rule.last || '');
     const actions = document.createElement('div');
@@ -2127,6 +2140,7 @@ async function refreshDownloads(request = {action:'list'}) {
   panel.setAttribute('aria-busy','true');
   const notice = $('download-notice');
   notice.textContent = '';
+  notice.classList.remove('download-error');
   const action = request.action;
   try {
     if (action === 'save') {
@@ -2158,13 +2172,19 @@ async function refreshDownloads(request = {action:'list'}) {
       editingDownload = '';
     }
     renderDownloads(result);
+    if (action === 'probe') notice.textContent = downloadNames[request.provider] + '连接正常，读取到 ' +
+      result.probeCount + ' 条已完成记录。检测不会触发解压。';
     if (action === 'check') startMonitor(true);
   } catch (e) {
     notice.textContent = e.message;
+    notice.classList.add('download-error');
     if (action === 'connect') {
       hideDownloadLogin();
-      $('download-new').hidden = true;
-      $('download-summary').textContent = '请重新授权';
+      try {
+        const state = await api('/api/downloads', 'POST', {action:'list'});
+        renderDownloads(state);
+        if (state.loginError === e.message) notice.textContent = '';
+      } catch (_) { $('download-summary').textContent = '请刷新连接状态'; }
     }
   } finally {
     downloadBusy = false;
@@ -2176,6 +2196,9 @@ async function refreshDownloads(request = {action:'list'}) {
 $('download-new').onclick = () => editDownload();
 $('download-cancel').onclick = () => { $('download-form').hidden = true; editingDownload = ''; };
 $('download-refresh').onclick = () => refreshDownloads();
+for (const provider of Object.keys(downloadNames)) {
+  $('download-test-' + provider).onclick = () => refreshDownloads({action:'probe',provider});
+}
 $('download-save').onclick = () => refreshDownloads({action:'save', id:editingDownload});
 $('download-auth').onclick = () => refreshDownloads({action:'authorize'});
 $('download-cancel-auth').onclick = hideDownloadLogin;
@@ -2647,7 +2670,10 @@ async function refreshTasks() {
     // 请求发出后才提交的新任务可能不在本次响应中，必须保留其密码重试参数。
     const tracked = [...jobParams.keys()];
     const since = [...historyRows.keys()].join(',');
-    const r = await api('/api/jobs?compact=1&limit=' + historyLimit + '&since=' + since, 'GET', null, 20000);
+    const revision = downloadRevision;
+    const snapshot = activeTab === 'tasks' ? '&downloads=' + encodeURIComponent(revision) : '';
+    const r = await api('/api/jobs?compact=1&limit=' + historyLimit + '&since=' + since + snapshot, 'GET', null, 20000);
+    if (r.downloads && !downloadBusy && revision === downloadRevision) renderDownloads(r.downloads);
     batchTotals = r.batches || {};
     setStatus(true, '', 'jobs');
     const changed = new Map((r.jobs || []).map(j => [j.id,j]));

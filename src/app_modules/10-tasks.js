@@ -457,7 +457,10 @@ async function refreshTasks() {
     // 请求发出后才提交的新任务可能不在本次响应中，必须保留其密码重试参数。
     const tracked = [...jobParams.keys()];
     const since = [...historyRows.keys()].join(',');
-    const r = await api('/api/jobs?compact=1&limit=' + historyLimit + '&since=' + since, 'GET', null, 20000);
+    const revision = downloadRevision;
+    const snapshot = activeTab === 'tasks' ? '&downloads=' + encodeURIComponent(revision) : '';
+    const r = await api('/api/jobs?compact=1&limit=' + historyLimit + '&since=' + since + snapshot, 'GET', null, 20000);
+    if (r.downloads && !downloadBusy && revision === downloadRevision) renderDownloads(r.downloads);
     batchTotals = r.batches || {};
     setStatus(true, '', 'jobs');
     const changed = new Map((r.jobs || []).map(j => [j.id,j]));

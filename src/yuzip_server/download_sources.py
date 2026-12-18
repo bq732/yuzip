@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import subprocess
 from urllib.parse import urlsplit
 
@@ -10,6 +11,34 @@ from . import config, nested, settings
 PROVIDERS = {"fnos": "飞牛下载中心", "baidu": "百度网盘"}
 CLI_PATH = os.path.join(config.APPDEST, "bin", "fnos-cli")
 DOWNLOAD_VAR = os.path.dirname(settings.SETTINGS_FILE) or "."
+BAIDU_LOGIN = "百度账号授权失效，请在飞牛的百度网盘应用中重新登录，再检查连接"
+BAIDU_ROUTE = ("飞牛网关拒绝百度网盘请求（403）。请重新授权百度网盘权限，"
+               "若已勾选，请检查系统版本是否已开放 /app-baidu-netdisk 路由")
+
+
+def _cli_failure(command, stderr):
+    # CLI 原文可能带有授权参数和远端响应，只允许返回固定文案。
+    msg = stderr.decode("utf-8", "replace").lower()
+    if "saved session is required" in msg or "invalid_grant" in msg or "refresh token expired" in msg:
+        return "飞牛会话缺失或授权失效，请在下载联动中重新授权"
+    if "refresh failed" in msg or "/oauthapi/refresh" in msg:
+        if re.search(r"\b(400|401|403)\b", msg):
+            return "飞牛授权失效，无法刷新会话，请在下载联动中重新授权"
+        return "飞牛会话刷新失败，请检查网络和本机服务后重试"
+    if command == "login":
+        return "飞牛授权失败，请检查本机 5666 端口，重新打开授权页并使用最新的一次性授权码"
+    if re.search(r"\b502\b", msg):
+        return "下载服务不可用（502），请检查对应应用是否已安装并运行"
+    if command == "baidu-netdisk":
+        if "gateway denied" in msg or re.search(r"\b403\b", msg):
+            return BAIDU_ROUTE
+        if "not authorized" in msg or re.search(r"\b401\b", msg):
+            return BAIDU_LOGIN
+    if re.search(r"\b403\b", msg):
+        return "飞牛拒绝访问（403），请重新授权并勾选下载中心权限"
+    if re.search(r"\b401\b", msg):
+        return "飞牛授权失效（401），请在下载联动中重新授权"
+    return "飞牛请求失败，请检查授权、应用状态和本机 5666 端口"
 
 
 def fncli(uid, *args):
@@ -21,13 +50,13 @@ def fncli(uid, *args):
     try:
         proc = subprocess.run([CLI_PATH, "--host", "127.0.0.1", *args],
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, env=env, timeout=18, umask=0o077)
+                              stderr=subprocess.PIPE, env=env, timeout=18, umask=0o077)
     except FileNotFoundError:
         raise ValueError("安装包缺少 fnos-cli，请重新打包")
     except (OSError, subprocess.TimeoutExpired):
         raise ValueError("飞牛接口不可用或超时，请检查本机下载服务") from None
     if proc.returncode:
-        raise ValueError("飞牛请求失败，请检查授权、应用状态和本机 5666 端口")
+        raise ValueError(_cli_failure(args[0], proc.stderr))
     if args == ("logout",):
         return None
     try:
@@ -50,10 +79,21 @@ def exchange_code(uid, code):
             or code.startswith("-") or not code.isprintable() or code.strip() != code):
         raise ValueError("请输入有效的一次性授权码")
     data = fncli(uid, "login", "--code", code)
-    if (not data.get("token_persisted") or not data.get("refresh_token_persisted")
-            or str(data.get("uid")) != uid):
+    try:
+        if (not isinstance(data, dict) or data.get("token_persisted") is not True
+                or data.get("refresh_token_persisted") is not True or "uid" not in data):
+            raise ValueError("飞牛会话保存失败，请重新授权")
+        if data["uid"] is None:
+            # 未授予 user.info 时 CLI 返回 null。只接受经实际任务查询验证的百度连接。
+            # 它不能用于下载中心，也不能替代网关 UID 或目录 ACL。
+            next(_baidu_tasks(uid), None)
+            return True
+        if str(data["uid"]) != uid:
+            raise ValueError("飞牛账号不一致，请使用当前登录雨压缩的账号重新授权")
+        return False
+    except ValueError:
         disconnect(uid)
-        raise ValueError("无法确认当前飞牛账号，请用相同账号重新授权并允许读取用户信息")
+        raise
 
 
 def disconnect(uid):
@@ -79,12 +119,31 @@ def _task_list(value, keys):
     return value
 
 
+def _baidu_error(data):
+    if isinstance(data, dict):
+        if str(data.get("code")) in ("401", "2000") or str(data.get("errno")) == "-6":
+            raise ValueError(BAIDU_LOGIN)
+        if str(data.get("code")) == "403":
+            raise ValueError(BAIDU_ROUTE)
+
+
+def probe(uid, provider):
+    """手动检测，不改变监控基线或触发解压。"""
+    if provider == "baidu":
+        status = fncli(uid, "baidu-netdisk", "status")
+        _baidu_error(status)
+        if not isinstance(status, dict) or status.get("authorized") is not True:
+            raise ValueError(BAIDU_LOGIN)
+    return len(completed_tasks(uid, provider))
+
+
 def _baidu_tasks(uid, task_id=None):
     for page in range(1, 52):
         op = ("info", task_id) if task_id else ("list", "--transfer", "download")
         data = fncli(uid, "baidu-netdisk", "task", *op,
                      "--state", "completed", "--page", str(page), "--page-size", "200")
-        rows = _task_list(data, ("list", "tasks", "items", "records", "files", "children"))
+        _baidu_error(data)
+        rows = _task_list(data, ("list", "tasks", "items", "records", "files", "children", "taskList", "rows"))
         yield from rows
         if len(rows) < 200 or (isinstance(data, dict) and
                                0 < _download_number(data.get("total")) <= page * 200):
@@ -161,6 +220,8 @@ def completed_files(uid, provider, row):
 
 def _baidu_file(row):
     name, folder = row.get("name"), row.get("savePath")
+    if not folder and isinstance(row.get("targetPath"), str) and re.match(r"^/vol[0-9]+/", row["targetPath"]):
+        folder = row["targetPath"]
     if not isinstance(folder, str) or not isinstance(name, str) or "/" in name:
         return
     if row.get("currentSize") is not None and _download_number(row["currentSize"]) != _download_number(row.get("size")):

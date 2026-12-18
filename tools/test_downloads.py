@@ -193,6 +193,72 @@ class DownloadTest(unittest.TestCase):
                 self.action("connect", code="dummy")
         self.assertFalse(self.action("list")["connected"])
 
+    def test_baidu_only_and_reconnect(self):
+        rid = self.add("baidu", True)
+        other = self.add()
+        login = dict(uid=None, token_persisted=True, refresh_token_persisted=True)
+        def limited(uid, *args):
+            if args[0] == "login":
+                return login
+            self.assertEqual(args[0], "baidu-netdisk")
+            return self.request(uid, *args)
+        path = self.archive(self.sub)
+        self.cloud.append(dict(id="1", status=5, name=path.name, savePath=str(self.sub), size=path.stat().st_size))
+        with patch.object(api, "fncli", side_effect=limited), patch.object(jobs, "submit_job") as submit:
+            state = self.action("connect", code="limited")
+            self.assertTrue(state["baiduOnly"])
+            self.assertIn("下载中心", self.action("check", id=other)["rules"][1]["error"])
+            with self.assertRaisesRegex(ValueError, "下载中心"):
+                self.action("probe", provider="fnos")
+            self.action("check", id=rid)
+            self.action("check", id=rid)
+            submit.assert_called_once()
+        self.assertFalse(self.action("connect", code="full")["baiduOnly"])
+
+    def test_baidu_only_rejected_route(self):
+        login = dict(uid=None, token_persisted=True, refresh_token_persisted=True)
+        with patch.object(api, "fncli", side_effect=[login, ValueError(api.BAIDU_ROUTE), None]) as calls:
+            with self.assertRaisesRegex(ValueError, "403"):
+                self.action("connect", code="limited")
+            self.assertEqual(calls.call_args.args, (self.uid, "logout"))
+        view = self.action("list")
+        self.assertFalse(view["connected"])
+        self.assertIn("403", view["loginError"])
+
+    def test_probe_does_not_consume_tasks(self):
+        rid = self.add("baidu")
+        before = Path(dl._download_store(self.uid)).read_bytes()
+        with patch.object(api, "fncli", side_effect=[{"authorized": True}, {"list": [{"id":1, "status":5}]}]):
+            self.assertEqual(self.action("probe", provider="baidu")["probeCount"], 1)
+        for reply in ({"authorized": False}, {"code": 2000}, {"errno": -6}):
+            with patch.object(api, "fncli", return_value=reply), self.assertRaisesRegex(ValueError, "重新登录"):
+                self.action("probe", provider="baidu")
+        self.assertEqual(before, Path(dl._download_store(self.uid)).read_bytes())
+        self.assertEqual(rid, self.action("list")["rules"][0]["id"])
+
+    def test_expired_snapshot_and_recovery(self):
+        rid = self.add("baidu")
+        rev = self.action("list")["revision"]
+        self.assertIsNone(dl.download_snapshot(int(self.uid), rev))
+        with patch.object(api, "fncli", return_value={"code":401}):
+            state = dl._load_downloads(self.uid)
+            dl._download_check(self.uid, state, state["rules"])
+        bad = dl.download_snapshot(self.uid, rev)
+        self.assertEqual(bad["rules"][0]["error"], api.BAIDU_LOGIN)
+        self.assertIsNone(dl.download_snapshot("900001", rev))
+        self.action("check", id=rid)
+        self.assertFalse(dl.download_snapshot(self.uid, bad["revision"])["rules"][0]["error"])
+
+    def test_cli_messages_are_sanitized(self):
+        for msg, hint in [(b"refresh failed: HTTP 401 Unauthorized", "飞牛授权失效"),
+                          (b"gateway denied the Baidu Netdisk route", "403"),
+                          (b"Baidu Netdisk is not authorized", "百度账号"),
+                          (b"saved session is required", "重新授权"),
+                          (b"HTTP 502", "502"), (b"unknown error", "5666")]:
+            error = api._cli_failure("baidu-netdisk", msg + b" secret-token")
+            self.assertIn(hint, error)
+            self.assertNotIn("secret-token", error)
+
     def test_folder_task_children(self):
         rid = self.add("baidu", True)
         path = self.archive(self.sub)
