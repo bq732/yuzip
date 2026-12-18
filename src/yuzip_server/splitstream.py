@@ -447,6 +447,12 @@ def _rar_prefix_offset_uncached(path):
     except OSError:
         return -1
 
+# 7-Zip 的 ZIP 处理器只接受不超过 8 MiB 的归档起始偏移（实测 8 MiB 可读、+1 字节失败）。
+# 更大的媒体前缀改用通配扫描模式（-t*:s{上限}b），上限留出一段余量覆盖已定位的起点。
+ZIP_NATIVE_PREFIX_LIMIT = 8 * 1024 * 1024
+ZIP_PREFIX_SCAN_MARGIN = 1024 * 1024
+
+
 def sfx_archive_path(path, job):
     """统一处理 7z/ZIP/RAR 自解压包：返回 7-Zip 可识别的归档路径和类型，不复制整包。"""
     fmt = _yz_format.detect_format(path)
@@ -454,7 +460,15 @@ def sfx_archive_path(path, job):
         # 显式选择内层 7z，避免 PE 资源被列作成员。扫描上限与探测保持一致。
         return path, "7z:s%d" % _yz_format.SEVENZ_PREFIX_LIMIT
     if fmt == "zip":
-        if zip_prefix_offset(path) > 0:
+        offset = zip_prefix_offset(path)
+        if offset > ZIP_NATIVE_PREFIX_LIMIT:
+            # -tzip 直接打开会报 Is not archive；媒体前缀超过 8 MiB 时用通配模式扫描。
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                size = offset + ZIP_PREFIX_SCAN_MARGIN
+            return path, "*:s%db" % min(size, offset + ZIP_PREFIX_SCAN_MARGIN)
+        if offset > 0:
             return path, "zip"
         return path, ""
     if fmt in ("rar", "rar5"):
