@@ -166,7 +166,7 @@ const TASK_ACTIONS = {
   },
   confirm: {
     cls: 'ghost task-confirm', text: '查看并确认',
-    onclick: j => () => retrySizeConfirm(j.id, j.error),
+    onclick: j => () => showSizeConfirm(j.id, j.error),
   },
   stop: {
     cls: 'ghost danger task-stop', text: '停止任务',
@@ -512,9 +512,7 @@ async function refreshTasks() {
           retryPasswordJob(j.id, j.kind);
         } else if (j.needConfirm && !j.ok) {
           rememberJob(j.id);
-          showConfirm(j.error,
-            () => resolveSizeConfirm(j.id, 'continued'),
-            () => resolveSizeConfirm(j.id, 'cancelled'));
+          showSizeConfirm(j.id, j.error);
         } else if (firstTaskSync && !jobParams.has(j.id)) {
           // 仅跳过首刷时的普通历史任务提示
           rememberJob(j.id);
@@ -587,11 +585,13 @@ async function resolveSizeConfirm(id, action) {
     toast('处理失败: ' + e.message);
   }
 }
-function retrySizeConfirm(id, message) {
-  
+function showSizeConfirm(id, message) {
   showConfirm(message || '该任务解压体积超过上限，是否继续解压？',
-    () => resolveSizeConfirm(id, 'continued'),
-    () => resolveSizeConfirm(id, 'cancelled'));
+    () => resolveSizeConfirm(id, 'continued'), {
+      title: '体积超限提醒', action: '继续解压', cancel: '取消解压',
+      hint: '继续解压将绕过体积上限，但压缩比异常与不安全路径仍会被拦截。超大文件可能占满磁盘，请确认空间充足。',
+      onCancel: () => resolveSizeConfirm(id, 'cancelled')
+    });
 }
 
 function anyActiveJobs(jobs) {
@@ -695,7 +695,7 @@ async function loadRecoveries(notify = false) {
             showAlert('已恢复 ' + r.paths.length + ' 个旧文件',r.paths.slice(0,100).join('\n'));
           } catch (e) { showAlert('恢复未完成', e.message); }
           finally { loadRecoveries(); }
-        },null,'核对恢复清单','恢复旧文件');
+        }, { title: '核对恢复清单', action: '恢复旧文件' });
       list.appendChild(btn);
     }
     if (items.length && notify) toast('发现待恢复的旧文件，请在任务页核对');
