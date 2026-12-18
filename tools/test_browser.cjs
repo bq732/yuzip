@@ -39,6 +39,12 @@ const path = require('node:path');
     const settings = {deleteOriginal:true,defaultFormat:'7z',protectResources:true,pairVolumes:true};
     const grants = new Set(), files = new Set(), shared = new Set(['/vol1/shared']), asked = [];
     let admin = false, denyDelete = false, deleteChecks = 0, grantLists = 0;
+    const vaultDb = [{id:'ref', label:'常用', password:'库密码', encoding:'utf-8'}];
+    const vaultCalls = [];
+    const vaultEnc = value => {
+      const v = String(value || '').trim().toLowerCase();
+      return (!v || v === 'auto' || v === 'utf8' || v === 'utf-8') ? 'utf-8' : v;
+    };
     await page.exposeFunction('authorize', (p, explicit, kind) => {
       if (!explicit) asked.push(p);
       if (p.includes('/拒绝')) return false;
@@ -64,7 +70,7 @@ const path = require('node:path');
         if (name === 'api/config' && failConfig) return r.abort();
         if (name === 'api/config' && configGate) await configGate;
         if (name === 'api/config') Object.assign(obj, {
-          canRequestAccess:true,deferBrowseRoots:true,settings,codepages:[{label:'自动',value:''}],formats:['7z','zip'],extractOnly:[]
+          canRequestAccess:true,deferBrowseRoots:true,settings,codepages:[{label:'自动',value:''},{label:'GBK',value:'gbk'},{label:'GB18030',value:'gb18030'},{label:'Big5',value:'big5'},{label:'Shift-JIS',value:'cp932'}],formats:['7z','zip'],extractOnly:[]
         });
         if (name === 'api/authorizations') {
           const body = r.request().postDataJSON();
@@ -89,7 +95,51 @@ const path = require('node:path');
           taskRows = [{id:obj.id,kind:'extract',done:true,ok:false,needPassword:true,state:'waiting'}];
         }
         if (name === 'api/browse') browsed++;
-        if (name === 'api/vault') obj.items = [{id:'ref',label:'常用'}];
+        if (name === 'api/vault') {
+          const body = r.request().postDataJSON() || {};
+          const action = body.action || 'list';
+          vaultCalls.push(body);
+          if (action === 'reveal') {
+            const item = vaultDb.find(v => v.id === body.id);
+            if (!item) return r.fulfill({status:404,json:{ok:false,error:'密码条目已失效'}});
+            return r.fulfill({json:{ok:true,password:item.password,encoding:item.encoding}});
+          }
+          if (action === 'match') {
+            const enc = vaultEnc(body.encoding);
+            const item = vaultDb.find(v => v.password === body.password && vaultEnc(v.encoding) === enc);
+            return r.fulfill({json:{ok:true,item:item ? {id:item.id,label:item.label,encoding:item.encoding} : null}});
+          }
+          if (action === 'save') {
+            const enc = vaultEnc(body.encoding);
+            const existed = vaultDb.some(v => v.password === body.password && vaultEnc(v.encoding) === enc);
+            if (!existed) vaultDb.push({id:'v' + vaultDb.length,label:body.label || '未命名',
+              password:body.password,encoding:enc});
+            return r.fulfill({json:{ok:true,existed,capacity:200,
+              items:vaultDb.map(({id,label,encoding}) => ({id,label,encoding}))}});
+          }
+          if (action === 'update') {
+            const item = vaultDb.find(v => v.id === body.id);
+            if (!item) return r.fulfill({status:400,json:{ok:false,error:'没有找到要修改的密码条目'}});
+            item.password = body.password;
+            item.label = body.label || '未命名';
+            item.encoding = vaultEnc(body.encoding !== undefined ? body.encoding : item.encoding);
+            for (let i = vaultDb.length - 1; i >= 0; i--) {
+              const other = vaultDb[i];
+              if (other !== item && other.password === item.password &&
+                  vaultEnc(other.encoding) === item.encoding) vaultDb.splice(i,1);
+            }
+            return r.fulfill({json:{ok:true,capacity:200,
+              items:vaultDb.map(({id,label,encoding}) => ({id,label,encoding}))}});
+          }
+          if (action === 'delete') {
+            const i = vaultDb.findIndex(v => v.id === body.id);
+            if (i >= 0) vaultDb.splice(i,1);
+            return r.fulfill({json:{ok:true,capacity:200,
+              items:vaultDb.map(({id,label,encoding}) => ({id,label,encoding}))}});
+          }
+          return r.fulfill({json:{ok:true,capacity:200,existed:false,
+            items:vaultDb.map(({id,label,encoding}) => ({id,label,encoding}))}});
+        }
         if (name === 'api/settings') {
           for (const key of ['navStyle','uiStyle']) assert(!(key in r.request().postDataJSON()));
           Object.assign(settings,r.request().postDataJSON());
@@ -1018,6 +1068,72 @@ const path = require('node:path');
     await page.selectOption('#archive-fmt','7z');
     assert.match(await page.textContent('#pack-summary'),/加密并隐藏文件名/);
     console.log('PASS first-sync prompts, batch settlement, password after confirmation and encrypted summary');
+
+    // 密码库条目编码、密码弹窗显示模式中文输入与改编码联动。
+    vaultDb.push(
+      {id:'gbk',label:'GBK常用',password:'库密码',encoding:'gbk'},
+      {id:'cn-gbk',label:'中文GBK',password:'中文密码',encoding:'gbk'},
+    );
+    vaultCalls.length = 0;
+    await page.click('#tab-extract');
+    await page.goto('http://yuzip.test/index.html',{waitUntil:'networkidle'});
+    await page.waitForFunction(n => document.getElementById('vault-count').textContent === n + ' / 200',vaultDb.length);
+    if (await page.isVisible('#pwd-modal')) await page.click('#pwd-cancel');
+    await page.click('#tab-settings');
+    const vaultCard = page.locator('#panel-settings .card').filter({has:page.locator('#vault-list')});
+    if (await vaultCard.evaluate(el => el.classList.contains('folded'))) await vaultCard.locator('.fold').click();
+    const vaultRows = await page.locator('#vault-list .vault-row').allInnerTexts();
+    assert(vaultRows.some(t => t.includes('GBK常用') && t.includes('GBK')),'非 UTF-8 条目应显示编码标识');
+    await page.fill('#vault-pass','新增中文');
+    await page.selectOption('#vault-encoding','big5');
+    await page.fill('#vault-label','新增条');
+    await page.click('#btn-vault-add');
+    await page.waitForFunction(() => [...document.querySelectorAll('#vault-list .vault-row')].some(r => r.textContent.includes('新增条')));
+    assert.deepEqual(vaultCalls.find(c => c.action === 'save' && c.label === '新增条'),
+      {action:'save',password:'新增中文',label:'新增条',encoding:'big5'});
+    await page.locator('#vault-list .vault-row').filter({hasText:'新增条'}).locator('button[title="修改"]').click();
+    await page.waitForSelector('#vault-edit-modal:visible');
+    assert.equal(await page.inputValue('#vault-edit-encoding'),'big5');
+    await page.selectOption('#vault-edit-encoding','gb18030');
+    await page.click('#vault-edit-save');
+    await page.waitForFunction(() => document.getElementById('vault-edit-modal').hidden);
+    assert(vaultCalls.some(c => c.action === 'update' && c.label === '新增条' && c.encoding === 'gb18030'));
+
+    await page.click('#tab-extract');
+    await page.click('#btn-set-password');
+    await page.waitForSelector('#pwd-modal:visible');
+    await page.selectOption('#pwd-saved','gbk');
+    await page.waitForFunction(() => document.getElementById('pwd-encoding').value === 'gbk');
+    assert.equal(await page.inputValue('#pwd-input'),'');
+    await page.selectOption('#pwd-encoding','');
+    await page.waitForFunction(() => document.getElementById('pwd-saved').value === 'ref');
+    assert.equal(await page.inputValue('#pwd-input'),'');
+    await page.selectOption('#pwd-encoding','cp932');
+    await page.waitForFunction(() => document.getElementById('pwd-saved').value === '' &&
+      document.getElementById('pwd-input').value === '库密码');
+    assert.equal(await page.inputValue('#pwd-encoding'),'cp932');
+    assert(await page.isVisible('#pwd-save-wrap'));
+    await page.click('#pwd-show');
+    assert.equal(await page.getAttribute('#pwd-input','type'),'text');
+    await page.fill('#pwd-input','手动中文');
+    await page.evaluate(() => {
+      const el = document.getElementById('pwd-input');
+      el.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));
+      el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,isComposing:true}));
+    });
+    assert(await page.isVisible('#pwd-modal'),'输入法组词期间回车不应提交密码');
+    await page.evaluate(() => document.getElementById('pwd-input').dispatchEvent(new CompositionEvent('compositionend',{bubbles:true})));
+    await page.selectOption('#pwd-encoding','gbk');
+    await page.check('#pwd-save');
+    await page.click('#pwd-ok');
+    await page.waitForSelector('#pwd-modal',{state:'hidden'});
+    for (let i = 0; i < 80 && !vaultCalls.some(c => c.action === 'save' && c.password === '手动中文'); i++) {
+      await page.waitForTimeout(25);
+    }
+    const manualSave = vaultCalls.find(c => c.action === 'save' && c.password === '手动中文');
+    assert(manualSave && manualSave.encoding === 'gbk','手动密码写入密码库应携带弹窗编码');
+    console.log('PASS vault encoding, password modal encoding sync and visible Chinese input');
+
     assert.deepEqual(errors,[]);
     console.log('PASS four appearance combinations, reload, failed save, fnOS theme, cancel, vault, settings, 9 widths, keep original, 30k tree, paged search, selection, overwrite preview, recovery and mobile theme without event bus');
   } finally {
