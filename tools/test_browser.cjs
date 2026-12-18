@@ -219,9 +219,11 @@ const path = require('node:path');
     releaseConfig();
     configGate = null;
     await page.waitForSelector('#config-status',{state:'hidden'});
-    // 打开前端即预热授权列表，首次进入设置页前按钮和计数已就绪。
+    // 打开前端即预热密码库与授权列表，首次进入设置页前按钮、计数和列表高度已就绪。
     await page.waitForSelector('#grant-add:enabled');
     assert.equal(await page.textContent('#grant-count'),'1 个已授权目录');
+    await page.waitForFunction(() => document.getElementById('vault-count').textContent === '1 / 200');
+    assert.equal(await page.locator('#vault-list .vault-row').count(),1);
     assert.equal(await page.getAttribute('html','data-nav-style'),'glass');
     assert.equal(await page.getAttribute('html','data-ui-style'),'glass');
     assert(await page.isVisible('#pref-uiStyle'));
@@ -944,6 +946,37 @@ const path = require('node:path');
       assert(await unpack.isEnabled());
     }
     console.log('PASS desktop and mobile file manager, extract folder, archive parent and host refusal');
+
+    // 首次进入设置页不再因密码库/授权晚到而整体下移；批量解压时嵌套选项紧跟外层开关并同列排列。
+    await page.setViewportSize({width:1366,height:820});
+    await page.goto('http://yuzip.test/index.html',{waitUntil:'networkidle'});
+    await page.waitForFunction(() => document.getElementById('vault-count').textContent === '1 / 200' &&
+      !document.getElementById('grant-add').disabled);
+    await page.click('#tab-settings');
+    const top1 = await page.evaluate(() => document.querySelector('#panel-settings .authorizations').getBoundingClientRect().top);
+    await page.waitForTimeout(150);
+    const top2 = await page.evaluate(() => document.querySelector('#panel-settings .authorizations').getBoundingClientRect().top);
+    assert.equal(top1,top2,'首次进入设置页授权卡片不应跳变');
+    await page.click('#tab-extract');
+    await page.fill('#open-path','/vol1/u/批量/一.zip\n/vol1/u/批量/二.zip');
+    await page.waitForSelector('#list-card.batch-mode');
+    await page.check('#once-recursive');
+    await page.click('#once-nested summary');
+    const batchLayout = await page.evaluate(() => {
+      const rect = id => document.getElementById(id).getBoundingClientRect();
+      const recursive = document.getElementById('once-recursive').closest('label').getBoundingClientRect();
+      const nested = rect('once-nested'), keep = document.getElementById('once-keep').closest('label').getBoundingClientRect();
+      const policy = rect('policy');
+      return {recursive:[recursive.left,recursive.top,recursive.right,recursive.bottom],
+        nested:[nested.left,nested.top,nested.right,nested.bottom],
+        keep:[keep.left,keep.top,keep.right,keep.bottom], policyLeft:policy.left};
+    });
+    assert(Math.abs(batchLayout.nested[0] - batchLayout.recursive[0]) < 2,'嵌套设置应与解压内层压缩包同列');
+    assert(batchLayout.nested[1] >= batchLayout.recursive[3] - 1,'嵌套设置应紧跟在解压内层压缩包下方');
+    assert(Math.abs(batchLayout.keep[0] - batchLayout.recursive[0]) < 2,'保留原包开关应与嵌套设置同列');
+    assert(batchLayout.keep[1] >= batchLayout.nested[3] - 1,'保留原包开关应在嵌套设置之后');
+    assert(batchLayout.policyLeft < batchLayout.recursive[0],'普通字段与嵌套开关应分列');
+    console.log('PASS first settings open stays stable and batch nested options stay grouped');
 
     // 首刷无 jobParams 也要提示待处理任务，等待批次收尾的外包不能提前记为完成。
     const pending = {id:'outer',kind:'extract',title:'外包',done:true,ok:true,clearable:false,state:'settling'};

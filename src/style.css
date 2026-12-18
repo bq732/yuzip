@@ -359,6 +359,7 @@ button.icon{padding:7px 10px;line-height:1}
 
 .action-bar{margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}
 .action-fields{display:flex;flex-direction:column;gap:10px}
+.action-fields-main,.action-fields-more{display:contents}
 .action-options{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
 /* 批量模式隐藏文件列表与开始按钮。 */
 #list-card.batch-mode .list-tools,
@@ -811,7 +812,9 @@ dialog::backdrop{background:#08112180}
   #list-card:not(.batch-mode)>:not(.action-bar){grid-column:1;min-width:0}
   #list-card:not(.batch-mode)>.action-bar{grid-column:2;grid-row:1/7;position:sticky;top:96px;margin:0;padding:0 0 0 23px;border-top:0;border-left:1px solid var(--line)}
   #list-card.batch-mode .action-bar{margin-top:0;border:0}
-  #list-card.batch-mode .action-fields{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  #list-card.batch-mode .action-fields{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px 24px;align-items:start}
+  #list-card.batch-mode .action-fields-main,
+  #list-card.batch-mode .action-fields-more{display:flex;flex-direction:column;gap:10px;min-width:0}
   .tree-tools{margin-top:6px}
   #panel-create:not([hidden]){display:grid;grid-template-columns:minmax(0,.87fr) minmax(0,1.13fr);align-items:start;gap:18px}
   #panel-create .grid{grid-template-columns:1fr 1fr}
