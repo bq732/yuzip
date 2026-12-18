@@ -168,14 +168,28 @@ const themeChoices = {
   light: ['固定浅色', 'M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1'],
 };
 const themeKey = 'com.yu.yuzip.theme';
-let themeMode = 'auto', hostTheme = 'light', themeSeq = 0;
+let themeMode = 'auto', hostTheme = null, themeSeq = 0;
 try {
   const saved = localStorage.getItem(themeKey);
   if (Object.hasOwn(themeChoices, saved)) themeMode = saved;
 } catch {}
+// 首次读取可能被 pageshow、前后台切换或主题事件替代，只接受最新结果。
+let finishFirstTheme;
+const firstTheme = new Promise(resolve => { finishFirstTheme = resolve; });
+if (themeMode !== 'auto') finishFirstTheme();
+async function waitForFirstTheme() {
+  // 桥接无响应时沿用本次窗口上一次有效底色，保留对晚到结果的监听。
+  const timer = setTimeout(() => finishFirstTheme('timeout'), 2000);
+  const result = await firstTheme;
+  clearTimeout(timer);
+  if (result === 'timeout' && !hostTheme && document.documentElement.dataset.theme === 'dark') {
+    hostTheme = 'dark';
+  }
+  drawTheme();
+}
 function drawTheme() {
   const [label, icon] = themeChoices[themeMode];
-  const effective = themeMode === 'auto' ? hostTheme : themeMode;
+  const effective = themeMode === 'auto' ? (hostTheme || 'light') : themeMode;
   document.documentElement.dataset.theme = effective;
   document.documentElement.dataset.themeMode = themeMode;
   $('theme-icon').setAttribute('d', icon);
@@ -195,7 +209,9 @@ function acceptHostTheme(value) {
     ? (deviceScheme.matches ? 'dark' : 'light') : setting;
   if (mode !== 'dark' && mode !== 'light') return;
   ++themeSeq;
+  finishFirstTheme();
   if (hostTheme !== mode) {
+    try { sessionStorage.setItem('com.yu.yuzip.hostTheme', mode); } catch {}
     hostTheme = mode;
     drawTheme();
   }
@@ -207,6 +223,9 @@ async function refreshHostTheme() {
     const config = await app.getPlatformConfig();
     if (seq === themeSeq && !document.hidden) acceptHostTheme(config);
   } catch { /* 旧版宿主没有配置接口，保留最近一次有效主题。 */ }
+  finally {
+    if (seq === themeSeq && !document.hidden) finishFirstTheme();
+  }
 }
 $('theme-toggle').onclick = () => {
   themeMode = nextTheme();
@@ -214,7 +233,7 @@ $('theme-toggle').onclick = () => {
   drawTheme();
   refreshHostTheme();
 };
-drawTheme();
+if (themeMode !== 'auto') drawTheme();
 refreshHostTheme();
 (async () => {
   try {
@@ -3974,14 +3993,22 @@ try {
 } catch (e) {  }
 
 // 初始化须串行：先建下拉，否则 doList 设的代码页被冲掉
-loadConfig().then(() => {
-  renderSettingsForm();
-  resetOnceOptions();
-  loadDefaults();
-  restoreFolds();
+async function initializePage() {
+  const themeReady = waitForFirstTheme();
+  try {
+    await loadConfig();
+    renderSettingsForm();
+    resetOnceOptions();
+    loadDefaults();
+    restoreFolds();
+    await themeReady;
+  } finally {
+    delete document.documentElement.dataset.starting;
+  }
   loadRecoveries(true);
   initFromUrl();
   resumeBackgroundJobs();
-});
+}
+initializePage();
 renderSources();
 renderExtractChips();

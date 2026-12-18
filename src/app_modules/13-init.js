@@ -21,14 +21,22 @@ try {
 } catch (e) {  }
 
 // 初始化须串行：先建下拉，否则 doList 设的代码页被冲掉
-loadConfig().then(() => {
-  renderSettingsForm();
-  resetOnceOptions();
-  loadDefaults();
-  restoreFolds();
+async function initializePage() {
+  const themeReady = waitForFirstTheme();
+  try {
+    await loadConfig();
+    renderSettingsForm();
+    resetOnceOptions();
+    loadDefaults();
+    restoreFolds();
+    await themeReady;
+  } finally {
+    delete document.documentElement.dataset.starting;
+  }
   loadRecoveries(true);
   initFromUrl();
   resumeBackgroundJobs();
-});
+}
+initializePage();
 renderSources();
 renderExtractChips();
