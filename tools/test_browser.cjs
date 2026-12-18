@@ -62,6 +62,7 @@ const path = require('node:path');
             assert.equal(arg.provider, 'baidu');
             connected = true;
             obj.probeCount = 7;
+            obj.probeSummary = '百度下载完成列表返回 7 条，去重后可跟踪 5 条。已跳过 重复任务 2 条';
           }
           if (arg.action === 'save') {
             if (arg.id) monitors = monitors.filter(m => m.id !== arg.id);
@@ -578,7 +579,8 @@ const path = require('node:path');
     assert.equal(await page.isVisible('#download-new'),false);
     assert.equal(await page.isVisible('#download-logout'),true);
     await page.click('#download-test-baidu');
-    await page.waitForFunction(() => document.querySelector('#download-notice').textContent.includes('7 条已完成'));
+    await page.waitForFunction(() => document.querySelector('#download-notice').textContent.includes('返回 7 条'));
+    assert.match(await page.textContent('#download-notice'), /可跟踪 5 条.*重复任务 2 条.*不会触发解压/);
     assert.equal(await page.isVisible('#download-alert'),false);
     await page.click('#download-new');
     await pick('#download-pick-source',['/vol1/收件']);

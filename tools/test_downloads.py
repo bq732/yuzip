@@ -138,6 +138,70 @@ class DownloadTest(unittest.TestCase):
             self.assertTrue(params["autoRename"] and params["options"]["keepOriginal"])
             self.assertFalse(params["overwrite"])
 
+    def test_baidu_cloud_account_does_not_replace_gateway_user(self):
+        rid = self.add("baidu")
+        path = self.archive(self.source)
+        row = dict(taskId=7, uid="cloud-id", status="5", name=path.name, save_path=str(path),
+                   size=path.stat().st_size, current_size=path.stat().st_size)
+        self.cloud.append(row)
+        with patch.object(acl, "acl_denied", wraps=acl.acl_denied) as check, patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            submit.assert_called_once()
+            check.assert_any_call(str(path), self.uid)
+            self.assertEqual(submit.call_args.args[2]["uid"], int(self.uid))
+            self.cloud.append(dict(row, taskId=8, nasUid=999))
+            self.assertIn("NAS 用户不符", self.action("check", id=rid)["rules"][0]["summary"])
+            submit.assert_called_once()
+        with patch.object(acl, "acl_denied", return_value=True) as denied, patch.object(jobs, "submit_job") as submit:
+            self.cloud.append(dict(row, taskId=9))
+            self.action("check", id=rid)
+            denied.assert_called_once_with(str(path), self.uid)
+            submit.assert_not_called()
+
+    def test_baidu_probe_raw_and_filtered_counts(self):
+        rows = [dict(id=5, status=5, uid="cloud-identifier", name="secret.zip"), dict(id=5, status=5),
+                dict(id=6, status=6), dict(id=7, status=5, failCode=23), dict(id=8, status=5, currentSize=4, size=8),
+                dict(id=9), dict(status=5)]
+        with patch.object(api, "fncli", side_effect=[{"list":rows}, {"authorized":True}]):
+            result = self.action("probe", provider="baidu")
+        self.assertEqual(result["probeCount"], 7)
+        self.assertIn("可跟踪 1 条", result["probeSummary"])
+        for reason in ("重复任务", "非完成状态", "任务报告错误", "进度与大小不符", "缺少状态", "缺少有效任务 ID"):
+            self.assertIn(reason, result["probeSummary"])
+        self.assertNotIn("secret.zip", str(result))
+        self.assertNotIn("cloud-identifier", str(result))
+        with patch.object(api, "fncli", side_effect=[{"list":[]}, {"authorized":True}]):
+            self.assertIn("接口返回 0 条", self.action("probe", provider="baidu")["probeSummary"])
+
+    def test_baidu_partial_pages_and_inconsistent_total(self):
+        first = {"list":[{"id":1, "status":5}], "total":2}
+        second = {"list":[{"id":2, "status":5}], "total":2}
+        with patch.object(api, "fncli", side_effect=[first, second]) as calls:
+            self.assertEqual(len(api.completed_tasks(self.uid, "baidu")), 2)
+            self.assertEqual(calls.call_args.args[-3], "2")
+        for pages in ([first, first], [first, {"list":[], "total":2}], [{"list":[], "total":2}]):
+            with patch.object(api, "fncli", side_effect=pages), self.assertRaisesRegex(ValueError, "未更新"):
+                api.completed_tasks(self.uid, "baidu")
+
+    def test_baidu_migration_ignores_recovered_history(self):
+        rid = self.add("baidu")
+        state = dl._load_downloads(self.uid)
+        del state["rules"][0]["baiduVersion"]
+        dl._save_downloads(self.uid, state)
+        old = self.archive(self.source, "old.zip")
+        row = dict(id=1, status=5, uid=888888, name=old.name, size=old.stat().st_size, savePath=str(self.source))
+        self.cloud.append(row)
+        with patch.object(jobs, "submit_job") as submit:
+            rule = self.action("check", id=rid)["rules"][0]
+            self.assertIn("升级后已同步 1 条", rule["last"])
+            submit.assert_not_called()
+            new = self.archive(self.source, "new.zip")
+            self.cloud.append(dict(row, id=2, name=new.name, size=new.stat().st_size))
+            self.action("check", id=rid)
+            self.action("check", id=rid)
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(new))
+
     def test_pause_resume_and_failure(self):
         rid = self.add(recursive=True)
         with self.assertRaises(ValueError):
@@ -371,12 +435,12 @@ class DownloadTest(unittest.TestCase):
         rid = self.add("baidu", True)
         path = self.archive(self.sub)
         size = path.stat().st_size
-        self.cloud.append(dict(id="folder", status=5, count=2))
+        self.cloud.append(dict(id="folder", status=5, count=2, currentSize=0, size=123, uid=55555))
         def mock(uid, *args):
             if args[:3] == ("baidu-netdisk", "task", "info"):
                 self.assertEqual(args[3], "folder")
                 return {"list": [dict(name=path.name, savePath=str(self.sub), size=size,
-                                      currentSize=size, status=state) for state in (5, 6)]}
+                                      currentSize=size, status=state, uid=55555, isDir="0") for state in (5, 6)]}
             return self.request(uid, *args)
         with patch.object(api, "fncli", side_effect=mock), patch.object(jobs, "submit_job") as submit:
             self.action("check", id=rid)

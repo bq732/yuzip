@@ -2123,7 +2123,7 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
     const details = document.createElement('p');
     details.className = rule.error ? 'hint download-error' : 'hint';
     details.textContent = (rule.checked ? '最近检查 ' + new Date(rule.checked * 1000).toLocaleString() + ' · ' : '') +
-      (rule.error || rule.last || '');
+      (rule.error || [rule.summary, rule.last].filter(Boolean).join('\n'));
     const actions = document.createElement('div');
     actions.className = 'path-row';
     function add(label, click) {
@@ -2189,8 +2189,9 @@ async function refreshDownloads(request = {action:'list'}) {
       editingDownload = '';
     }
     renderDownloads(result);
-    if (action === 'probe') notice.textContent = downloadNames[request.provider] + '连接正常，读取到 ' +
-      result.probeCount + ' 条已完成记录。检测不会触发解压。';
+    if (action === 'probe') notice.textContent = (result.probeSummary ||
+      downloadNames[request.provider] + '连接正常，读取到 ' + result.probeCount + ' 条已完成记录') +
+      '。检测不会触发解压。';
     if (action === 'check') startMonitor(true);
   } catch (e) {
     notice.textContent = e.message;

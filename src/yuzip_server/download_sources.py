@@ -149,12 +149,12 @@ def _baidu_status(uid):
         raise ValueError(BAIDU_LOGIN)
 
 
-def probe(uid, provider):
+def probe(uid, provider, stats=None):
     """分别验证百度任务列表和登录状态。仅手动检测时额外查询账号状态。"""
     if provider != "baidu":
         return len(completed_tasks(uid, provider))
     try:
-        count = len(completed_tasks(uid, provider))
+        count = len(completed_tasks(uid, provider, stats))
     except ValueError as exc:
         if str(exc) != BAIDU_ROUTE:
             raise
@@ -178,15 +178,41 @@ def probe(uid, provider):
 
 
 def _baidu_tasks(uid, task_id=None):
-    for page in range(1, 52):
+    fetched = 0
+    expected = -1
+    previous = None
+    page_size = 50
+    for page in range(1, 206):
         op = ("info", task_id) if task_id else ("list", "--transfer", "download")
         data = fncli(uid, "baidu-netdisk", "task", *op,
-                     "--state", "completed", "--page", str(page), "--page-size", "200")
+                     "--state", "completed", "--page", str(page), "--page-size", str(page_size))
         _baidu_error(data)
+        payload = data.get("data", data) if isinstance(data, dict) else data
+        _baidu_error(payload)
         rows = _task_list(data, ("list", "tasks", "items", "records", "files", "children", "taskList", "rows"))
-        yield from rows
-        if len(rows) < 200 or (isinstance(data, dict) and
-                               0 < _download_number(data.get("total")) <= page * 200):
+        total = _download_number(payload.get("total")) if isinstance(payload, dict) else -1
+        if total < 0 and isinstance(data, dict):
+            total = _download_number(data.get("total"))
+        if total > 0:
+            expected = max(total, expected)
+        if not rows and expected > fetched:
+            raise ValueError("百度网盘报告共 %d 条记录，但只返回 %d 条，未更新监控记录" % (expected, fetched))
+        if rows and previous == rows:
+            raise ValueError("百度网盘重复返回同一页任务，未更新监控记录")
+        previous = rows
+        fetched += len(rows)
+        if fetched > 10200:
+            break
+        for row in rows:
+            # 任务列表与逐文件详情可能使用不同字段名。保留原字段，不推断完成状态。
+            normalized = row.copy()
+            for key, alias in (("id", "taskId"), ("id", "fileTaskId"), ("currentSize", "current_size"),
+                               ("failCode", "fail_code"), ("createdAt", "created_at"),
+                               ("savePath", "save_path"), ("targetPath", "target_path"), ("isDir", "is_dir")):
+                if key not in normalized and alias in row:
+                    normalized[key] = row[alias]
+            yield normalized
+        if not rows or (fetched >= expected if expected > 0 else len(rows) < page_size):
             return
     raise ValueError("百度网盘历史任务过多，请先清理已完成记录")
 
@@ -247,10 +273,43 @@ def _fnos_tasks(uid):
     raise ValueError("下载中心已响应，但任务列表格式无法识别（%s）。未更新监控记录" % shape)
 
 
-def completed_tasks(uid, provider):
+def _baidu_folder(row):
+    return _download_number(row.get("count", 1)) > 1 or str(row.get("isDir")).lower() in ("1", "true")
+
+
+def _baidu_skip(uid, row):
+    # 百度任务的 uid 没有被定义为飞牛网关 UID，不能跨账号体系直接比较。
+    # 文件访问始终由 verify_download 按当前网关 UID 重新检查授权和 ACL。
+    if any(str(row[k]) != uid for k in ("nasUid", "fnosUid", "nas_uid", "fnos_uid") if row.get(k) is not None):
+        return "NAS 用户不符"
+    if str(row.get("status")) != "5":
+        return "缺少状态" if row.get("status") is None else "非完成状态"
+    if str(row.get("failCode") or 0) != "0":
+        return "任务报告错误"
+    if not _baidu_folder(row) and row.get("currentSize") is not None:
+        current = _download_number(row["currentSize"])
+        if current < 0 or current != _download_number(row.get("size")):
+            return "进度与大小不符"
+    return ""
+
+
+def baidu_summary(stats):
+    if not stats:
+        return ""
+    if not stats["received"]:
+        return "百度接口返回 0 条下载到 NAS 的已完成任务（未按目录筛选）"
+    text = "百度下载完成列表返回 %d 条，去重后可跟踪 %d 条" % (stats["received"], stats["accepted"])
+    if stats["skipped"]:
+        text += "。已跳过 " + "、".join("%s %d 条" % item for item in stats["skipped"].items())
+    return text
+
+
+def completed_tasks(uid, provider, stats=None):
     """只接受成功终态。返回稳定的任务指纹，绝不将链接或账号资料写入历史。"""
     if provider == "baidu":
         rows = _baidu_tasks(uid)
+        if stats is not None:
+            stats.update(received=0, accepted=0, skipped={})
     elif provider == "fnos":
         rows = _fnos_tasks(uid)
     else:
@@ -258,17 +317,21 @@ def completed_tasks(uid, provider):
     result = {}
     for row in rows:
         tid = row.get("id")
-        if not tid or not isinstance(tid, (int, str)) or str(row.get("uid", uid)) != uid:
-            continue
-        if not str(tid).isprintable() or str(tid).startswith("-"):
-            continue
+        valid_id = (isinstance(tid, (int, str)) and not isinstance(tid, bool)
+                    and bool(str(tid).strip()) and str(tid).isprintable() and not str(tid).startswith("-"))
         if provider == "baidu":
-            if str(row.get("status")) != "5" or str(row.get("failCode") or 0) != "0":
-                continue
-            if row.get("currentSize") is not None and _download_number(row["currentSize"]) != _download_number(row.get("size")):
+            reason = _baidu_skip(uid, row) if valid_id else "缺少有效任务 ID"
+            if stats is not None:
+                stats["received"] += 1
+                if reason:
+                    skipped = stats["skipped"]
+                    skipped[reason] = skipped.get(reason, 0) + 1
+            if reason:
                 continue
             created = row.get("createdAt", "")
         else:
+            if not valid_id or not tid or str(row.get("uid", uid)) != uid:
+                continue
             # 飞牛直链及 BT。pausedUP 表示做种暂停，绝不接受 pausedDL。
             state = str(row.get("state", "")).lower()
             if str(row.get("error_code") or 0) != "0" or row.get("error_message"):
@@ -279,7 +342,12 @@ def completed_tasks(uid, provider):
                     continue
             created = row.get("addition_time", "")
         key = hashlib.sha256(json.dumps([provider, str(tid), str(created)]).encode()).hexdigest()[:32]
+        if provider == "baidu" and stats is not None and key in result:
+            skipped = stats["skipped"]
+            skipped["重复任务"] = skipped.get("重复任务", 0) + 1
         result[key] = row
+    if provider == "baidu" and stats is not None:
+        stats["accepted"] = len(result)
     return result
 
 
@@ -301,12 +369,11 @@ def _download_file(folder, name, size):
 def completed_files(uid, provider, row):
     """只使用接口列出的文件。目录任务没有逐文件明细时不遍历 NAS 目录。"""
     if provider == "baidu":
-        if _download_number(row.get("count", 1)) > 1 or str(row.get("isDir")).lower() in ("1", "true"):
+        if _baidu_folder(row):
             tid = str(row["id"])
             if not tid.startswith("-") and len(tid) <= 128 and tid.isprintable():
                 for child in _baidu_tasks(uid, tid):
-                    if (str(child.get("status")) == "5" and str(child.get("failCode") or 0) == "0"
-                            and str(child.get("uid", uid)) == uid and not child.get("isDir")):
+                    if not _baidu_folder(child) and not _baidu_skip(uid, child):
                         yield from _baidu_file(child)
             return
         yield from _baidu_file(row)
@@ -316,11 +383,10 @@ def completed_files(uid, provider, row):
 
 def _baidu_file(row):
     name, folder = row.get("name"), row.get("savePath")
-    if not folder and isinstance(row.get("targetPath"), str) and re.match(r"^/vol[0-9]+/", row["targetPath"]):
+    if (not (isinstance(folder, str) and re.match(r"^/vol[0-9]+/", folder))
+            and isinstance(row.get("targetPath"), str) and re.match(r"^/vol[0-9]+/", row["targetPath"])):
         folder = row["targetPath"]
     if not isinstance(folder, str) or not isinstance(name, str) or "/" in name:
-        return
-    if row.get("currentSize") is not None and _download_number(row["currentSize"]) != _download_number(row.get("size")):
         return
     if os.path.basename(folder) == name:
         folder = os.path.dirname(folder)

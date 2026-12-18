@@ -17,6 +17,7 @@ _DOWNLOAD_STATUS = {}
 _DOWNLOAD_VIEWS = {}
 _DOWNLOAD_USERS = set()
 _DOWNLOAD_GUARD = threading.Lock()
+_BAIDU_RULE_VERSION = 2
 
 
 def download_snapshot(uid, revision):
@@ -160,6 +161,15 @@ def _queue_download(uid, rule, state, path, size):
         http_server._release_admission(uid, 1)
 
 
+def _set_download_baseline(rule, rows, upgrading=False):
+    # 旧版会漏掉部分百度记录。首次升级只登记历史，避免把恢复识别的旧下载批量解压。
+    if rule["provider"] == "baidu":
+        rule["baiduVersion"] = _BAIDU_RULE_VERSION
+    previous = [key for key in rule.get("seen", []) if key not in rows][-1024:] if upgrading else []
+    rule["seen"] = previous + list(rows)
+    rule["last"] = ("升级后已同步" if upgrading else "已登记") + " %d 条历史记录，仅处理后续新下载" % len(rows)
+
+
 def _download_check(uid, state, rules):
     """同一账号每轮对每个下载器只取一次完整快照。查询失败不清空基线。"""
     for provider in sources.PROVIDERS:
@@ -168,9 +178,16 @@ def _download_check(uid, state, rules):
             continue
         try:
             _check_provider(state, provider)
-            rows = sources.completed_tasks(uid, provider)
+            stats = {}
+            rows = sources.completed_tasks(uid, provider, stats)
+            summary = sources.baidu_summary(stats)
             files = {}
             for rule in group:
+                if provider == "baidu" and rule.get("baiduVersion") != _BAIDU_RULE_VERSION:
+                    _set_download_baseline(rule, rows, upgrading=True)
+                    _save_downloads(uid, state)
+                    _DOWNLOAD_STATUS[uid, rule["id"]] = (time.time(), "", summary)
+                    continue
                 known = set(rule["seen"])
                 new = [key for key in rows if key not in known]
                 added = skipped = matched = 0
@@ -200,23 +217,23 @@ def _download_check(uid, state, rules):
                     elif not matched:
                         rule["last"] += "，未匹配到监控范围内有完整路径和大小的独立压缩包"
                     _save_downloads(uid, state)
-                _DOWNLOAD_STATUS[uid, rule["id"]] = (time.time(), "")
+                _DOWNLOAD_STATUS[uid, rule["id"]] = (time.time(), "", summary)
         except Exception as exc:
             message = (str(exc) if isinstance(exc, (ValueError, RuntimeError))
                        else "未能保存监控状态" if isinstance(exc, OSError) else "下载器返回异常，请检查连接")
             for rule in group:
-                _DOWNLOAD_STATUS[uid, rule["id"]] = (time.time(), message)
+                _DOWNLOAD_STATUS[uid, rule["id"]] = (time.time(), message, "")
         _download_view(uid, state)
 
 
 def _download_view(uid, state):
     result = []
     for rule in state["rules"]:
-        checked, error = _DOWNLOAD_STATUS.get((uid, rule["id"]), (None, ""))
+        checked, error, summary = _DOWNLOAD_STATUS.get((uid, rule["id"]), (None, "", ""))
         if rule["enabled"]:
             error = state.get("providerErrors", {}).get(rule["provider"], error)
-        result.append({**{k: v for k, v in rule.items() if k != "seen"},
-                       "checked": checked, "error": error})
+        result.append({**{k: v for k, v in rule.items() if k not in ("seen", "baiduVersion")},
+                       "checked": checked, "error": error, "summary": summary})
     view = {"connected": state["connected"], "sessionSaved": "providerErrors" in state, "rules": result,
             "providerErrors": dict(state.get("providerErrors", {})), "loginError": state.get("loginError", "")}
     with _DOWNLOAD_GUARD:
@@ -264,7 +281,8 @@ def download_action(uid, data):
             if provider not in tuple(sources.PROVIDERS):
                 raise ValueError("请选择下载器")
             try:
-                count = sources.probe(uid, provider)
+                stats = {}
+                count = sources.probe(uid, provider, stats)
             except ValueError as exc:
                 if provider in state["providerErrors"]:
                     state["providerErrors"][provider] = str(exc)
@@ -277,7 +295,8 @@ def download_action(uid, data):
                     if rule["provider"] == provider:
                         _DOWNLOAD_STATUS.pop((uid, rule["id"]), None)
                 _save_downloads(uid, state)
-            return {**_download_view(uid, state), "probeCount": count}
+            return {**_download_view(uid, state), "probeCount": stats.get("received", count),
+                    "probeSummary": sources.baidu_summary(stats)}
         else:
             rid = data.get("id")
             old = next((r for r in rules if r["id"] == rid), None)
@@ -299,9 +318,10 @@ def download_action(uid, data):
                     raise ValueError("每个账号最多添加 32 项监控")
                 rule = _download_rule(old if action == "resume" else data, uid, rules)
                 _check_provider(state, rule["provider"])
-                rule["seen"] = list(sources.completed_tasks(uid, rule["provider"]))
-                rule["last"] = "已忽略此前完成的 %d 条下载记录" % len(rule["seen"])
-                _DOWNLOAD_STATUS[uid, rule["id"]] = (time.time(), "")
+                stats = {}
+                rows = sources.completed_tasks(uid, rule["provider"], stats)
+                _set_download_baseline(rule, rows)
+                _DOWNLOAD_STATUS[uid, rule["id"]] = (time.time(), "", sources.baidu_summary(stats))
                 if old:
                     rules[rules.index(old)] = rule
                 else:
