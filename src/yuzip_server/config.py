@@ -21,6 +21,7 @@ APP_NAME = "com.yu.yuzip"
 APPDEST = os.environ.get("TRIM_APPDEST", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 WWW_DIR = os.environ.get("YUZIP_WWW", os.path.join(APPDEST, "www"))
 SEVENZ = os.environ.get("YUZIP_7Z", os.path.join(APPDEST, "bin", "7zzs"))
+AES_LIB = os.environ.get("YUZIP_AES_LIB", os.path.join(APPDEST, "bin", "libyuzip_aes.so"))
 GATEWAY_PREFIX = os.environ.get("GATEWAY_PREFIX", "/app/com-yu-yuzip").rstrip("/")
 SOCKET_PATH = os.environ.get("SOCKET_PATH", os.path.join(APPDEST, "app.sock"))
 # socket 访问模式：默认仅属主可访问，网关以其他用户运行时可用环境变量放宽。

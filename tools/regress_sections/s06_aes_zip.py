@@ -164,6 +164,52 @@ def _test_aes_stored_parallel():
 check('AES stored member parallel decryption', _test_aes_stored_parallel)
 
 
+def _test_aes_large_deflate_native():
+    """大于内存阈值（走 Rust 原生内核）的 AES deflate 成员正确解压。"""
+    pw = 'pw-large-deflate'
+    plain = (bytes(range(256)) * (5 * 1024 * 1024 // 256 + 1))[:5 * 1024 * 1024 + 777]
+    zpath = build_aes_zip(ROOT + '/aes-large-deflate.zip', 'large.txt', plain, pw)
+    dest = new_dir(ROOT + '/aes-large-deflate-out')
+    r = server.do_extract(job(), {'path': zpath, 'dest': dest, 'password': pw,
+                                  'threads': 3, 'overwrite': True})
+    assert r['files'] == 1 and r['method'] == 'zipfile-aes', r
+    assert open(os.path.join(r['dest'], 'large.txt'), 'rb').read() == plain
+    return 'Rust 内核大文件 AES deflate 正确'
+
+
+check('AES large deflate via native kernel', _test_aes_large_deflate_native)
+
+
+def _test_aes_large_corrupt_cleans_temp():
+    """走 Rust 内核的大文件 HMAC 失败时清理临时文件且不落目标。"""
+    pw = 'pw-large-corrupt'
+    plain = (bytes(range(256)) * (5 * 1024 * 1024 // 256 + 1))[:5 * 1024 * 1024 + 13]
+    zpath = build_aes_zip(ROOT + '/aes-large-corrupt.zip', 'bad.bin', plain, pw,
+                          corrupt_mac=True, stored=True)
+    dest = new_dir(ROOT + '/aes-large-corrupt-out')
+    with raises(Exception, '密码错误或压缩包已损坏'):
+        server.do_extract(job(), {'path': zpath, 'dest': dest, 'password': pw,
+                                  'threads': 3, 'overwrite': True})
+    leftovers = [os.path.join(r, n) for r, _ds, fs in os.walk(os.fsencode(dest)) for n in fs]
+    assert not leftovers, leftovers
+    return 'Rust 内核大文件 HMAC 失败清理临时文件'
+
+
+check('AES large corrupt via native kernel', _test_aes_large_corrupt_cleans_temp)
+
+
+def _test_native_aes_loaded_when_configured():
+    """配置了原生 AES 库时确认确实加载，避免 CI 静默回退 Python 实现。"""
+    if os.environ.get('YUZIP_AES_LIB'):
+        from yuzip_server import extract as _extract_mod
+        assert _extract_mod._native_aes_lib() is not None, 'YUZIP_AES_LIB 已配置但原生库未加载'
+        return '原生 AES 库已加载'
+    return '未配置 YUZIP_AES_LIB，使用 Python 回退路径'
+
+
+check('native AES library status', _test_native_aes_loaded_when_configured)
+
+
 def _test_aes_wrong_password():
     """密码或编码不对时应在校验阶段明确报密码错误。"""
     dest = new_dir(ROOT + '/aes-wrong-out')

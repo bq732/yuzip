@@ -32,6 +32,18 @@ jobs:
           # 测试默认找 7zz；CI 统一指向 7zzs。
           echo "YUZIP_7Z=/tmp/7zmac/7zzs" >> "$GITHUB_ENV"
 
+      - name: 构建 Rust AES 内核
+        run: |
+          set -euo pipefail
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain stable
+            . "$HOME/.cargo/env"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          cargo build --release --locked --manifest-path rust/yuzip-aes/Cargo.toml
+          echo "YUZIP_AES_LIB=$PWD/rust/yuzip-aes/target/release/libyuzip_aes.so" >> "$GITHUB_ENV"
+
       - name: 语法检查（Python）
         run: python3 -m py_compile src/server.py src/yuzip_server/*.py tools/tests-regress.py tools/tests-features.py tools/test_resolve_confirm.py tools/test_split_bigfile.py tools/test_split_merge.py tools/tests-uninstall.py tools/test_split_integrity.py tools/build_appjs.py tools/trim_python.py tools/fix_fpk_modes.py tools/bench-extract.py
 
@@ -103,7 +115,7 @@ jobs:
       - name: 回归测试
         env:
           YUZIP_DEV_NO_ACL: '1'
-          EXPECTED_REGRESS: '228'
+          EXPECTED_REGRESS: '231'
           SKIP_MAX: '5'
           YUZIP_TMP: /tmp/yuzip-ci
         run: |
@@ -270,6 +282,12 @@ jobs:
           YUZIP_NOSIGN: '1'
         run: |
           set -euo pipefail
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain stable
+            . "$HOME/.cargo/env"
+          fi
+          cargo build --release --locked --manifest-path rust/yuzip-aes/Cargo.toml
           export FNPACK="$RUNNER_TEMP/fnpack"
           curl -fsSL --retry 3 -o "$FNPACK" https://static2.fnnas.com/fnpack/fnpack-1.3.3-linux-arm
           echo "213c05a3df07ff881110d9f227926cd2d19601fc4f621815e673bd9ec0ff9373  $FNPACK" | sha256sum -c -
