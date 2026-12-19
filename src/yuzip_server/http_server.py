@@ -588,6 +588,74 @@ def _post_job_retry(handler, data, uid):
     return
 
 
+def _post_retry_password(handler, data, uid):
+    # 密码错误后按任务 id 重试：参数与大小确认状态都在服务端任务里，页面刷新后也能提交；
+    # 新密码只进入新任务的封存参数，旧任务作废，避免同一条需要密码任务被并发重复提交。
+    jid = data.get("id", "")
+    pwd = data.get("password")
+    pwd_encoding = data.get("passwordEncoding") or ""
+    if not isinstance(jid, str) or not jid:
+        _yz_http_helpers.error(handler, 400, "缺少任务编号")
+        return
+    if not isinstance(pwd, str) or not pwd:
+        _yz_http_helpers.error(handler, 400, "请输入密码")
+        return
+    if not isinstance(pwd_encoding, str):
+        _yz_http_helpers.error(handler, 400, "密码编码必须是字符串")
+        return
+    with _yz_core.JOBS_LOCK:
+        job = _get_owned_job(jid, uid)
+        claimable = bool(job and job.get("done") and job.get("needPassword")
+                         and not job.get("ok") and not job.get("cancelled")
+                         and not job.get("passwordRetried"))
+        raw_params = dict(job.get("params") or {}) if claimable else None
+        retry_kind = job.get("kind", "") if claimable else ""
+        retry_title = job.get("title", "") if claimable else ""
+        if claimable:
+            # 幂等占位：并发两个提交只有一个能通过上面的检查。
+            job["passwordRetried"] = True
+    if not claimable:
+        _yz_http_helpers.error(handler, 400, "该任务当前不接受重新输入密码")
+        return
+    kind = str(retry_kind).lstrip("/")
+    if kind.startswith("api/"):
+        kind = kind[4:]
+    if kind not in ("extract", "archive"):
+        with _yz_core.JOBS_LOCK:
+            job.pop("passwordRetried", None)
+        _yz_http_helpers.error(handler, 400, "该任务类型不支持重新输入密码")
+        return
+    try:
+        params = _yz_jobs._unseal_job_params(raw_params)
+    except Exception:
+        params = None
+    if params is None:
+        with _yz_core.JOBS_LOCK:
+            job.pop("passwordRetried", None)
+        _yz_http_helpers.error(handler, 400, "该任务缺少可重试的提交参数")
+        return
+    params = dict(params)
+    # 旧任务已按单包 id 定位，不能再携带批量 paths 导致一次重提整批包。
+    params.pop("paths", None)
+    try:
+        new_id = _resubmit_job(job, params, int(uid), password=pwd,
+                               passwordEncoding=pwd_encoding)
+    except Exception as exc:
+        with _yz_core.JOBS_LOCK:
+            job.pop("passwordRetried", None)
+        _yz_http_helpers.error(handler, 400 if isinstance(exc, ValueError) else 500,
+                               "重新提交密码失败: %s" % exc)
+        return
+    with _yz_core.JOBS_LOCK:
+        if _yz_core.JOBS.get(jid) is job:
+            _yz_core.JOBS.pop(jid, None)
+    _yz_http_helpers.json_response(handler, 200, {
+        "ok": True, "id": new_id, "path": params.get("path") or "",
+        "title": retry_title, "kind": retry_kind,
+    })
+    return
+
+
 def _post_job_delete(handler, data, uid):
     """删除单条任务记录：已结束直接移除；未结束先停止，收尾由 worker 移除记录。"""
     jid = data.get("id")
@@ -913,6 +981,7 @@ _POST_ROUTES = {
     "/api/cancel": _post_cancel,
     "/api/resolve-confirm": _post_resolve_confirm,
     "/api/job-retry": _post_job_retry,
+    "/api/retry-password": _post_retry_password,
     "/api/list": _post_list,
     "/api/preview": _post_list,
     "/api/probe": _post_probe,

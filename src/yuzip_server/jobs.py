@@ -223,6 +223,8 @@ def job_view(jid, uid=None, compact=False):
             # 内层包等待输入密码时的提示（可选；前端据此弹密码框，不阻塞其他任务）。
             "passwordPrompt": ({"id": wait.get("promptId"), "name": wait.get("name") or "",
                                 "message": wait.get("message") or ""} if wait else None),
+            # 只回显提交时的路径，供前端重新输入密码时判断会话密码归属，不回显任何密码参数。
+            "path": ((job.get("params") or {}).get("path") or ""),
         }
 
 def list_jobs(uid=None, compact=False):
