@@ -129,6 +129,31 @@ def _test_aes_memory_extract():
     return 'memory'
 check('AES small member decrypts in memory', _test_aes_memory_extract)
 
+
+def _test_aes_sets_extracting_stage():
+    """AES ZIP 开始解成员前应切换到「正在解压」，不能一直停留在「正在检查压缩包」。"""
+    j = job()
+    seen = []
+    orig = server._run_zip_concurrent
+
+    def spy(job_obj, *args, **kwargs):
+        seen.append(job_obj.get("stage"))
+        return orig(job_obj, *args, **kwargs)
+
+    with reassign(server, _run_zip_concurrent=spy):
+        server.do_extract(j, {'path': ROOT + '/aes-gbk.zip',
+                              'dest': new_dir(ROOT + '/aes-stage'),
+                              'password': '上老王论坛当老王',
+                              'passwordEncoding': 'gbk', 'overwrite': True})
+    assert seen and seen[0] == '正在解压', seen
+    # 只做校验时（do_test_archive）不应把阶段改成「正在解压」。
+    j2 = job()
+    server.extract_zip_aes(j2, ROOT + '/aes-gbk.zip', None, '上老王论坛当老王', 'gbk',
+                           verify_only=True)
+    assert j2.get('stage') != '正在解压', j2.get('stage')
+    return 'AES 解压阶段切换正常'
+check('AES extract enters extracting stage', _test_aes_sets_extracting_stage)
+
 def _test_parallel_zip_extract():
     """多成员 ZIP 并行解压（codepage 与 AES 两条路径）结果与单线程一致。"""
     for threads in (1, 4):
