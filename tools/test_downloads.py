@@ -33,8 +33,6 @@ class DownloadTest(unittest.TestCase):
         self.output.mkdir()
         self.rows = []
         self.cloud = []
-        self.files = None
-        self.info = {}
         self.cli = patch.object(api, "fncli", side_effect=self.request)
         self.cli.start()
         self.addCleanup(self.cli.stop)
@@ -46,13 +44,8 @@ class DownloadTest(unittest.TestCase):
             return {"uid": int(uid), "token_persisted": True, "refresh_token_persisted": True}
         if args == ("download", "ls"):
             return {"tasks": self.rows}
-        if args[:2] == ("download", "info"):
-            return self.info[int(args[2])]
-        if args[:2] == ("download", "files"):
-            if self.files is not None:
-                return self.files
-            row = next(r for r in self.rows if str(r["id"]) == args[2])
-            return [dict(name=row["name"], size=row["total_size"], priority=1)]
+        if args[:2] in (("download", "info"), ("download", "files")):
+            raise AssertionError("不应调用下载中心详情/文件接口: %r" % (args,))
         if args == ("baidu-netdisk", "status"):
             return {"authorized": True}
         if args[:3] == ("baidu-netdisk", "task", "info"):
@@ -77,12 +70,14 @@ class DownloadTest(unittest.TestCase):
         return path
 
     def report(self, path, **extra):
-        completed = extra.pop("completion_date", 1710100000)
-        row = dict(id=len(self.rows)+1, save_dir=str(path.parent),
-                   name=path.name, total_size=path.stat().st_size)
+        completion = extra.pop("completion_time", extra.pop("completion_date", 1710100000))
+        row = dict(id=len(self.rows)+1, save_dir=str(path.parent).rstrip("/") + "/",
+                   name=path.name, size=path.stat().st_size, total_size=path.stat().st_size,
+                   state="complete", error_code=0, error_message="",
+                   addition_time=1710000000 + len(self.rows), completion_time=completion)
         row.update(extra)
         self.rows.append(row)
-        self.info[row["id"]] = dict(completion_date=completed, save_path=str(path))
+        return row
 
     def test_in_place_and_recursion(self):
         server.update_settings({"deleteOriginal": True}, self.uid)
@@ -108,42 +103,60 @@ class DownloadTest(unittest.TestCase):
     def test_completed_only_no_scan(self):
         rid = self.add()
         path = self.archive(self.source)
-        self.report(path, state="pausedDL", completion_date=0)
-        self.report(path, state="downloading", completion_date=0)
-        self.report(path, state="failed", completion_date=0)
-        self.report(path, error_code=7)
-        self.report(path, total_size=5)
+        bad_rows = [
+            self.report(path, state="pausedDL"),
+            self.report(path, state="downloading", completion_time=1710100000),
+            self.report(path, state="failed"),
+            self.report(path, completion_time=0),
+            self.report(path, completion_time=None),
+            self.report(path, error_code=7),
+            self.report(path, error_message="下载失败"),
+            self.report(path, size=5),
+            self.report(path, save_dir="relative/dir"),
+            self.report(path, save_dir=""),
+            self.report(path, name="../input/test.zip"),
+            self.report(path, uid=999),
+        ]
         self.report(self.archive(self.sub))
         other = self.folder / "input2"
         other.mkdir()
         self.report(self.archive(other))
-        self.report(path, name="../input/test.zip")
-        self.report(path, uid=999)
         self.archive(self.source, "unreported.zip")
-        with patch.object(os, "listdir", side_effect=AssertionError("禁止扫描")), patch.object(jobs, "submit_job") as submit:
-            self.action("check", id=rid)
+        with patch.object(os, "listdir", side_effect=AssertionError("禁止扫描")), \
+                patch.object(api, "fncli", side_effect=self.request) as calls, \
+                patch.object(jobs, "submit_job") as submit:
+            rule = self.action("check", id=rid)["rules"][0]
             submit.assert_not_called()
-            self.info[1]["completion_date"] = 1710100000
-            self.action("check", id=rid)
-            submit.assert_called_once()
-            self.assertEqual(submit.call_args.args[2]["path"], str(path))
+            self.assertIn("未提交", rule["last"])
+            self.assertEqual({c.args[1:3] for c in calls.call_args_list if c.args[1] == "download"}, {("download", "ls")})
+            # 大小不符、保存目录缺失/不规范、无效文件名这些异常记录不阻塞后续检查，最多自动重试。
+            self.assertIn("无效路径段", rule["last"])
 
-    def test_fnos_unverified_state_never_submits(self):
+    def test_fnos_completion_fields_and_summary_path(self):
         rid = self.add()
         path = self.archive(self.source)
-        for state in ("finished", "pausedUP", "complete", "uploading", "stalledUP", 4):
-            self.report(path, state=state, type="aria2", completion_date=None)
-            self.rows[-1]["completion_date"] = 12345  # 摘要不得代替详情
+        # 非完成状态不提交；即使带正整数完成时间也不能在 downloading 状态入队。
+        for state in ("finished", "waiting", "downloading", "pausedDL", "stalledDL", "removed", 4):
+            self.report(path, state=state)
+        # 已完成状态但缺少正整数完成时间不提交。
+        self.report(path, state="uploading", completion_time=0)
+        self.report(path, state="complete", completion_time=0)
         with patch.object(jobs, "submit_job") as submit:
             self.action("check", id=rid)
             submit.assert_not_called()
-            self.info[1]["completion_date"] = 1710100000
-            self.info[1]["save_path"] = str(self.source)
-            self.assertIn("完整 NAS", self.action("check", id=rid)["rules"][0]["error"])
-            submit.assert_not_called()
-            self.info[1]["save_path"] = str(path)
+            # 修正为真实完成记录后仅按列表保存目录/文件名/大小入队，不调用 info/files。
+            row = self.rows[0]
+            row.update(state="complete", completion_time=1710100000)
             self.action("check", id=rid)
             submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(path))
+            # 任务记录缺少保存目录时给出明确错误，补齐后重试成功。
+            bad = self.report(self.archive(self.source, "second.zip"), save_dir="")
+            self.action("check", id=rid)
+            self.assertEqual(submit.call_count, 1)
+            bad["save_dir"] = str(self.source)
+            self.action("check", id=rid)
+            self.assertEqual(submit.call_count, 2)
 
     def test_baidu_no_directory_guessing_or_path_precedence(self):
         rid = self.add("baidu", True)
@@ -178,7 +191,9 @@ class DownloadTest(unittest.TestCase):
             self.assertIn("末段与 name 不同", a)
             self.assertIn("末段与 name 一致", a)
             self.assertIn("currentSize 与 size 不同", a)
-            self.assertIn("completion_date 为正整数", b)
+            self.assertIn("completion_time 为正整数", b)
+            self.assertIn("state complete", b)
+            self.assertIn("save_dir 规范 NAS 目录", b)
             self.assertNotIn("private-", a+b)
             self.assertNotIn(str(self.source), a+b)
             submit.assert_not_called()
@@ -456,21 +471,18 @@ class DownloadTest(unittest.TestCase):
             submit.assert_called_once()
         self.assertEqual(self.action("remove", id=rid)["rules"], [])
 
-    def test_bt_files_and_recheck(self):
+    def test_fnos_summary_retry_and_file_change_recheck(self):
         rid = self.add(recursive=True)
         path = self.archive(self.sub)
-        self.report(path, type="qbt", save_dir=str(self.source), state="pausedUP")
-        self.files = [dict(name=str(path), size=path.stat().st_size, priority=0)]
-        self.info[1]["save_path"] = str(self.source)
+        row = self.report(path, save_dir=str(self.source))  # 与文件名组成错误路径，文件不存在先待重试
         with patch.object(jobs, "submit_job") as submit:
             self.action("check", id=rid)
             submit.assert_not_called()
-            self.files.append(dict(self.files[0], priority=1))
-            self.rows[0]["id"] = 2
-            self.info[2] = self.info[1]
+            row["save_dir"] = str(self.sub)
             self.action("check", id=rid)
             submit.assert_called_once()
             params = submit.call_args.args[2]
+            self.assertEqual(params["path"], str(path))
             path.rename(path.with_suffix(".old"))
             self.archive(self.sub)
             with self.assertRaisesRegex(ValueError, "变化"):
@@ -729,11 +741,15 @@ class DownloadTest(unittest.TestCase):
         with patch.object(api, "fncli", side_effect=self.request) as calls, patch.object(jobs, "submit_job") as submit:
             state = dl._load_downloads(self.uid)
             dl._download_check(self.uid, state, state["rules"])
-            self.assertEqual(calls.call_count, 6)  # 两次列表，各两次 info 与 files
+            # 每个下载器一次列表，不再调用 info/files；下载中心任务直接用列表完成字段和保存目录。
+            self.assertEqual(calls.call_count, 2)
+            self.assertEqual(sorted(c.args[1:3] for c in calls.call_args_list),
+                             [("baidu-netdisk", "task"), ("download", "ls")])
             self.assertEqual(submit.call_count, 2)
             state = dl._load_downloads(self.uid)
             dl._download_check(self.uid, state, state["rules"])
             self.assertEqual(submit.call_count, 2)
+            self.assertEqual(calls.call_count, 4)
 
     def test_tar_and_invalid_exe(self):
         rid = self.add()
@@ -774,7 +790,7 @@ class DownloadTest(unittest.TestCase):
             info_calls = [c for c in calls if c[:2] == ("download", "info")]
             files_calls = [c for c in calls if c[:2] == ("download", "files")]
             baidu_calls = [c for c in calls if c[0] == "baidu-netdisk" and c[1:3] == ("task", "list")]
-            self.assertEqual((len(list_calls), len(info_calls), len(files_calls), len(baidu_calls)), (1, 1, 1, 1))
+            self.assertEqual((len(list_calls), len(info_calls), len(files_calls), len(baidu_calls)), (1, 0, 0, 1))
             calls.clear()
             submit.reset_mock()
             self.action("check", id=rid)
@@ -796,8 +812,8 @@ class DownloadTest(unittest.TestCase):
             self.assertEqual(sorted(call.args[2]["path"] for call in submit.call_args_list),
                              sorted([str(top), str(nested)]))
             self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "ls")]), 1)
-            self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "info")]), 2)
-            self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "files")]), 2)
+            self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "info")]), 0)
+            self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "files")]), 0)
             next_top = self.archive(self.source, "top2.zip")
             self.report(next_top)
             calls.reset_mock()
@@ -807,8 +823,8 @@ class DownloadTest(unittest.TestCase):
             submit.assert_called_once()
             self.assertEqual(submit.call_args.args[2]["path"], str(next_top))
             self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "ls")]), 1)
-            self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "info")]), 1)
-            self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "files")]), 1)
+            self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "info")]), 0)
+            self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "files")]), 0)
 
     def test_full_disk_permission_filtering_and_silent_skip(self):
         rid = self.action("save", source="", dest="", providers=["fnos"])["rules"][0]["id"]
@@ -889,8 +905,9 @@ class DownloadTest(unittest.TestCase):
             self.action("check", id=second)
             submit.assert_called_once()
             self.assertEqual(submit.call_args.args[2]["path"], str(existing))
-            # 基线共享列表一次，检查再查询一次，不为新规则单独查询明细两次。
-            self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "info")]), 1)
+            # 共享下载中心任务列表一次，不读取逐任务 info/files 明细。
+            self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "ls")]), 1)
+            self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "info")]), 0)
             new = self.archive(self.source, "new.zip")
             self.report(new)
             submit.reset_mock()
@@ -898,7 +915,8 @@ class DownloadTest(unittest.TestCase):
             self.action("check", id=first)
             submit.assert_called_once()
             self.assertEqual(submit.call_args.args[2]["path"], str(new))
-            self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "info")]), 1)
+            self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "ls")]), 1)
+            self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "info")]), 0)
             state = dl._load_downloads(self.uid)
             first_rule = next(r for r in state["rules"] if r["id"] == first)
             second_rule = next(r for r in state["rules"] if r["id"] == second)
@@ -954,6 +972,26 @@ class DownloadTest(unittest.TestCase):
             self.assertEqual(migrated["version"], 3)
             self.assertNotIn("seen", migrated["rules"][0])
             self.assertNotIn("pending", migrated["rules"][0])
+
+    def test_baidu_known_page_early_stop(self):
+        page1 = [dict(id=str(i + 1), status=5, name="file%d.zip" % (i + 1),
+                      savePath="/vol1/1000/f%d.zip" % (i + 1), size=10, createdAt=1000 + i)
+                 for i in range(50)]
+        page2 = [dict(id="51", status=5, name="file51.zip", savePath="/vol1/1000/f51.zip",
+                      size=10, createdAt=2000)]
+        def mock(uid, *args):
+            self.assertEqual(args[:3], ("baidu-netdisk", "task", "list"))
+            page = int(args[args.index("--page") + 1])
+            return {"list": page1 if page == 1 else page2, "total": 0, "statusCount": {}}
+        known = {api._task_key("baidu", row["id"], row["createdAt"]) for row in page1}
+        with patch.object(api, "fncli", side_effect=mock) as calls:
+            result = api.completed_tasks(self.uid, "baidu", known=known)
+            self.assertEqual(len(result), 50)
+            self.assertEqual(calls.call_count, 1)
+            # 补查历史/探测不传 known，需扫描完整列表。
+            result = api.completed_tasks(self.uid, "baidu")
+            self.assertEqual(len(result), 51)
+            self.assertEqual(calls.call_count, 3)
 
     def test_7z(self):
         (self.source / "item").write_bytes(b"test")
