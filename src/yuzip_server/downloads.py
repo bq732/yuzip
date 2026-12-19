@@ -879,6 +879,12 @@ def _download_check(uid, state, rules, *, providers=None, full=False):
             if rule.get("last") != text:
                 rule["last"] = text
                 dirty = True
+        elif not run["provider_errors"] and (not rule.get("last") or str(rule.get("last")).startswith("本次检查")):
+            # 没有待处理的新完成记录（或都已在之前提交过）时覆盖上一次检查统计，避免界面一直停留在旧结果。
+            text = "本次检查没有新的完成记录"
+            if rule.get("last") != text:
+                rule["last"] = text
+                dirty = True
         errors = list(run["provider_errors"])
         if local_error:
             errors.append(local_error)
