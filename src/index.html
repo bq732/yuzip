@@ -326,7 +326,7 @@
             <button class="primary" id="download-new" hidden>添加监控</button>
           </div>
         </div>
-        <p class="hint">通过飞牛 AI Agent 接口查询下载进度，约每 30 秒检查一次。同一账号的多个监控任务共享每个下载器的查询结果；未填写监控目录时监控所选下载器的全部下载，仅处理当前账号有读写权限的目录。</p>
+        <p class="hint">通过飞牛 AI Agent 接口查询下载进度，约每 3 秒检查一次。同一账号的多个监控任务共享每个下载器的查询结果；未填写监控目录时监控所选下载器的全部下载，仅处理当前账号有读写权限的目录。</p>
         <p id="download-alert" class="hint" role="alert"></p>
         <details id="download-limited" hidden>
           <summary id="download-available"></summary>
@@ -350,7 +350,7 @@
         </div>
         <details id="download-diagnostics" hidden>
           <summary>只读诊断</summary>
-          <p class="hint">查询列表和一条任务的明细。只显示统计和字段关系，不展示账号、文件名或路径。不会读写下载文件、触发解压或修改检查进度。</p>
+          <p class="hint">读取任务列表首页和记录字段。只显示统计和字段关系，不展示账号、文件名或路径。不会读写下载文件、触发解压或修改检查进度。</p>
           <div class="path-row">
             <button class="ghost" id="download-diagnose-baidu">诊断百度网盘</button>
             <button class="ghost" id="download-diagnose-fnos">诊断下载中心</button>
@@ -376,6 +376,15 @@
           <div class="field"><label for="download-dest">输出目录（可选）</label>
             <div class="path-row"><input type="text" id="download-dest" placeholder="留空则解压到各压缩包所在目录"><button class="ghost" id="download-pick-dest">选择目录</button></div>
             <small id="download-dest-status" role="status"></small>
+          </div>
+          <div class="field" id="download-seed-row">
+            <label for="download-seed-policy">BT 做种任务（飞牛下载中心）</label>
+            <select id="download-seed-policy">
+              <option value="keep">解压并保留原包（不影响做种）</option>
+              <option value="skip">跳过，不做处理</option>
+              <option value="normal">按监控的删除原包设置</option>
+            </select>
+            <small class="hint">对仍处于做种状态（seeding、uploading、stalledUP 等）的 BT 压缩包生效；选择保留原包时不会删除正在做种的文件。</small>
           </div>
           <div class="download-options">
             <div class="path-row">

@@ -195,13 +195,16 @@ class DownloadTest(unittest.TestCase):
             with patch.object(api, "fncli", side_effect=[{"tasks": self.rows}]) as fns:
                 b = self.action("diagnose", provider="fnos")["report"]
             self.assertEqual(fns.call_count, 1)
-            self.assertIn("为保存目录，可与 name 拼出完整路径", a)
-            self.assertIn("currentSize 与 size 不同", a)
+            self.assertIn("savePath 可与 name 核对完整文件路径", a)
+            self.assertIn("处理条件：满足", a)
+            self.assertNotIn("currentSize", a)
+            self.assertNotIn("非绝对路径", a)
             self.assertNotIn("账号状态", a)
             self.assertNotIn("该任务明细", a)
             self.assertIn("completion_time 为正整数", b)
-            self.assertIn("state complete", b)
+            self.assertIn("state=complete", b)
             self.assertIn("save_dir 规范 NAS 目录", b)
+            self.assertIn("处理条件：满足", b)
             self.assertNotIn("private-", a+b)
             self.assertNotIn(str(self.source), a+b)
             submit.assert_not_called()
@@ -1011,6 +1014,68 @@ class DownloadTest(unittest.TestCase):
             result = api.completed_tasks(self.uid, "baidu")
             self.assertEqual(len(result), 51)
             self.assertEqual(calls.call_count, 3)
+
+    def test_fnos_seeding_default_keeps_original(self):
+        rid = self.action("save", provider="fnos", source=str(self.source), dest=str(self.output),
+                          recursive=True, deleteOriginal=True)["rules"][0]["id"]
+        self.assertEqual(self.action("list")["rules"][0]["seedPolicy"], "keep")
+        seeding = self.archive(self.source, "seeding.zip")
+        self.report(seeding, state="seeding")
+        with patch.object(jobs, "submit_job") as submit:
+            rule = self.action("check", id=rid)["rules"][0]
+            self.assertFalse(rule["error"])
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(seeding))
+            self.assertTrue(submit.call_args.args[2]["options"]["keepOriginal"])
+        self.report(self.archive(self.source, "normal.zip"), state="complete")
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            submit.assert_called_once()
+            self.assertFalse(submit.call_args.args[2]["options"]["keepOriginal"])
+
+    def test_fnos_seeding_skip_and_resume_policy(self):
+        rid = self.action("save", provider="fnos", source=str(self.source), dest=str(self.output),
+                          recursive=True, seedPolicy="skip")["rules"][0]["id"]
+        seeding = self.archive(self.source, "seeding.zip")
+        self.report(seeding, state="uploading")
+        store = Path(dl._download_store(self.uid))
+        with patch.object(jobs, "submit_job") as submit:
+            rule = self.action("check", id=rid)["rules"][0]
+            submit.assert_not_called()
+            self.assertFalse(rule["error"])
+            self.assertIn("跳过 1 个做种中的任务", rule["last"])
+            saved = store.read_bytes()
+            self.action("check", id=rid)
+            submit.assert_not_called()
+            self.assertEqual(saved, store.read_bytes())
+            self.action("save", provider="fnos", source=str(self.source), dest=str(self.output),
+                        recursive=True, seedPolicy="keep", id=rid)
+            self.action("check", id=rid)
+            submit.assert_called_once()
+            self.assertTrue(submit.call_args.args[2]["options"]["keepOriginal"])
+
+    def test_fnos_seeding_normal_policy_follows_delete(self):
+        rid = self.action("save", provider="fnos", source=str(self.source), dest=str(self.output),
+                          recursive=True, deleteOriginal=True, seedPolicy="normal")["rules"][0]["id"]
+        seeding = self.archive(self.source, "seeding.zip")
+        self.report(seeding, state="stalledUP")
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            submit.assert_called_once()
+            self.assertFalse(submit.call_args.args[2]["options"]["keepOriginal"])
+
+    def test_fnos_diagnose_states_and_actual_sample(self):
+        good = self.report(self.archive(self.source, "good.zip"), state="complete")
+        self.report(self.archive(self.source, "err.zip"), state="error", error_code=50331671,
+                    error_message="download failed", size=0, completion_time=0)
+        with patch.object(api, "fncli", return_value={"tasks": self.rows}):
+            report = self.action("diagnose", provider="fnos")["report"]
+        self.assertIn("state=complete", report)
+        self.assertIn("state=error", report)
+        self.assertIn("优先可处理压缩包", report)
+        self.assertIn("处理条件：满足", report)
+        self.assertNotIn("非完成或未知", report)
+        self.assertNotIn("good.zip", report)
 
     def test_7z(self):
         (self.source / "item").write_bytes(b"test")

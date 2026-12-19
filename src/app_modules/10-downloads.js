@@ -29,6 +29,7 @@ function syncDownloadOptions() {
   $('download-recursive').disabled = fullDisk;
   if (fullDisk) $('download-recursive').checked = true;
   $('download-full-hint').hidden = !fullDisk;
+  $('download-seed-row').hidden = !$('download-provider-fnos').checked;
   $('download-custom').hidden = follow;
   $('download-follow-hint').hidden = !follow;
   $('download-order-row').hidden = !$('download-password').checked;
@@ -61,6 +62,7 @@ function downloadConfig() {
   return {source: source ? grantPath(source) : '',
     dest: $('download-dest').value.trim() ? grantPath($('download-dest').value.trim()) : '',
     providers: selectedDownloadProviders(), recursive: source ? $('download-recursive').checked : true,
+    seedPolicy: $('download-seed-policy').value,
     followGlobal, deleteOriginal: $('download-delete').checked, options};
 }
 
@@ -108,6 +110,7 @@ function editDownload(rule) {
   $('download-recursive').checked = rule?.recursive ?? true;
   $('download-follow').checked = rule ? rule.followGlobal ?? true : false;
   $('download-delete').checked = rule?.deleteOriginal === true;
+  $('download-seed-policy').value = rule?.seedPolicy || 'keep';
   const defaults = {...currentSettings(), ...rule?.options};
   defaults.defaultThreads ??= '0';
   defaults.defaultPolicy ??= 'rename';
@@ -178,8 +181,11 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
       : '全部下载（仅处理有读写权限的目录）\n→ ') + (rule.dest || '各压缩包所在目录');
     const prefs = document.createElement('p');
     prefs.className = 'hint';
+    const seedLabels = {keep:'BT 做种保留原包', skip:'跳过 BT 做种', normal:'BT 做种按设置'};
     prefs.textContent = [rule.followGlobal === false ? '独立设置' : '跟随全局设置',
-      rule.deleteOriginal ? '成功后删除原包' : '保留原包'].join(' · ');
+      rule.deleteOriginal ? '成功后删除原包' : '保留原包',
+      (rule.providers || []).includes('fnos') ? seedLabels[rule.seedPolicy || 'keep'] : ''
+    ].filter(Boolean).join(' · ');
     const details = document.createElement('p');
     details.className = rule.error ? 'hint download-error' : 'hint';
     details.textContent = (rule.checked ? '最近检查 ' + new Date(rule.checked * 1000).toLocaleString() + ' · ' : '') +

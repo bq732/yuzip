@@ -21,6 +21,8 @@ _DOWNLOAD_VERSION = 3
 _TASK_NEW, _TASK_DONE, _TASK_PENDING = 0, 1, 2
 _MAX_TASKS = 4096
 _MAX_PENDING_TRIES = 10
+_CHECK_INTERVAL = 3
+_SEED_POLICIES = ("keep", "skip", "normal")
 _RULE_OPTIONS = (
     "defaultPolicy", "defaultThreads", "autoPassword", "passwordOrder",
     "recursiveExtract", "recursiveDepth", "recursiveLimit", "nestedBudgetMiB",
@@ -293,11 +295,14 @@ def _download_rule(data, uid, rules):
     if not isinstance(recursive, bool):
         raise ValueError("请选择下载器及子目录选项")
     options = _rule_options(data, uid)
+    seed_policy = data.get("seedPolicy", "keep")
+    if seed_policy not in _SEED_POLICIES:
+        raise ValueError("请选择 BT 做种任务的处理策略")
     source, output = _validate_directories(data, uid)
     if not source:
         recursive = True
     return dict(id=data.get("id") or uuid.uuid4().hex, providers=providers, source=source,
-                dest=output, recursive=recursive, enabled=True, **options)
+                dest=output, recursive=recursive, seedPolicy=seed_policy, enabled=True, **options)
 
 
 def _path_within_roots(path, roots):
@@ -394,11 +399,15 @@ def _check_error(exc):
 
 def _task_text(run):
     text = "本次检查 %d 条完成记录，提交 %d 个压缩包" % (run["inspected"], run["added"])
+    if run["seeding"]:
+        text += "，跳过 %d 个做种中的任务（BT 做种策略）" % run["seeding"]
     if run["skipped"]:
         text += "，未提交 %d 个（%s）" % (run["skipped"], run["reasons"][-1])
         text += "，下次重试" if run["pending"] else "，可在处理后补查历史"
     elif not run["matched"]:
-        if run["deferred"]:
+        if run["seeding"]:
+            pass
+        elif run["deferred"]:
             text += "，匹配文件由范围更具体的监控处理"
         else:
             text += "，未匹配到监控范围内有完整路径和大小的独立压缩包"
@@ -414,7 +423,7 @@ def _task_text(run):
 def _new_run():
     return {"inspected": 0, "added": 0, "skipped": 0, "reasons": [], "matched": False,
             "matched_scope": False, "deferred": False, "already": 0, "pending": False,
-            "pending_errors": [], "permission": 0, "invalid": 0, "summaries": [],
+            "pending_errors": [], "permission": 0, "invalid": 0, "seeding": 0, "summaries": [],
             "provider_errors": [], "touched": False}
 
 
@@ -474,6 +483,17 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
             continue
         seq = entry[0]
         eligible = [rule for rule in provider_rules if seq > (rule.get("born", {}).get(provider, 0) or 0)]
+        seeding = sources.is_seeding(provider, row)
+        if eligible and seeding:
+            active = [rule for rule in eligible if rule.get("seedPolicy", "keep") != "skip"]
+            if not active:
+                # 全部命中监控选择跳过后仍保留该任务，策略变更或停止做种后可再处理。
+                for rule in eligible:
+                    run = runs[rule["id"]]
+                    run["inspected"] += 1
+                    run["seeding"] += 1
+                continue
+            eligible = active
         if not eligible:
             if entry[1] != _TASK_DONE:
                 entry[1] = _TASK_DONE
@@ -517,6 +537,9 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
                 prefs = prefs_cache.get(owner["id"])
                 if prefs is None:
                     prefs = prefs_cache[owner["id"]] = _effective_settings(owner, uid)
+                if seeding and owner.get("seedPolicy", "keep") == "keep":
+                    # 做种中的原包不删除，避免破坏做种；解压仍按监控设置执行。
+                    prefs = {**prefs, "deleteOriginal": False}
                 if _queue_download(uid, owner, state, path, size, prefs, key, provider):
                     run["added"] += 1
                 else:
@@ -594,10 +617,12 @@ def _download_check(uid, state, rules, *, providers=None):
         local_error = ""
         if run["inspected"]:
             run["pending"] = bool(run["pending_errors"])
-            rule["last"] = _task_text(run)
+            text = _task_text(run)
+            if rule.get("last") != text:
+                rule["last"] = text
+                dirty = True
             if run["skipped"]:
-                local_error = rule["last"]
-            dirty = True
+                local_error = text
         errors = list(run["provider_errors"])
         if local_error:
             errors.append(local_error)
@@ -613,7 +638,7 @@ def _check_history(uid, state, rule):
     """补查历史：读取所选监控全部范围的完成记录，不改共享账本，强制保留原包并另存。"""
     errors = []
     summaries = []
-    inspected = added = skipped = permission = invalid = 0
+    inspected = added = skipped = permission = invalid = seeding_skip = 0
     reason = ""
     matched = False
     for provider in rule["providers"]:
@@ -638,6 +663,10 @@ def _check_history(uid, state, rule):
         for key in rows:
             if _DOWNLOAD_STOP.is_set():
                 break
+            if (provider == "fnos" and sources.is_seeding(provider, rows[key])
+                    and rule.get("seedPolicy", "keep") == "skip"):
+                seeding_skip += 1
+                continue
             inspected += 1
             if key not in files:
                 items = []
@@ -672,19 +701,23 @@ def _check_history(uid, state, rule):
             if problem:
                 skipped += 1
                 reason = problem
-    if inspected:
+    if inspected or seeding_skip:
         text = "补查 %d 条完成记录，提交 %d 个压缩包" % (inspected, added)
-        if skipped:
-            text += "，未提交 %d 个（%s），可在处理后补查历史" % (skipped, reason)
-        elif not matched:
-            text += "，未匹配到监控范围内有完整路径和大小的独立压缩包"
-        elif not added and not (permission or invalid):
-            text += "，匹配文件均已提交"
-        if permission:
-            text += "，跳过 %d 个无读写权限的下载" % permission
-        if invalid:
-            text += "，跳过 %d 个无法处理的下载" % invalid
-        rule["last"] = text
+        if seeding_skip:
+            text += "，跳过 %d 个做种中的任务（BT 做种策略）" % seeding_skip
+        if inspected:
+            if skipped:
+                text += "，未提交 %d 个（%s），可在处理后补查历史" % (skipped, reason)
+            elif not matched:
+                text += "，未匹配到监控范围内有完整路径和大小的独立压缩包"
+            elif not added and not (permission or invalid):
+                text += "，匹配文件均已提交"
+            if permission:
+                text += "，跳过 %d 个无读写权限的下载" % permission
+            if invalid:
+                text += "，跳过 %d 个无法处理的下载" % invalid
+        if rule.get("last") != text:
+            rule["last"] = text
         if skipped:
             errors.append(text)
         _save_downloads(uid, state)
@@ -882,7 +915,7 @@ def download_action(uid, data):
 
 def _download_loop():
     from . import http_helpers
-    while not _DOWNLOAD_STOP.wait(30):
+    while not _DOWNLOAD_STOP.wait(_CHECK_INTERVAL):
         with _DOWNLOAD_GUARD:
             users = list(_DOWNLOAD_USERS)
         for uid in users:
