@@ -478,7 +478,17 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
     stats = {}
     done_keys = {key for key, entry in monitor["tasks"].items()
                  if isinstance(entry, list) and len(entry) >= 2 and entry[1] == _TASK_DONE}
-    rows = sources.completed_tasks(uid, provider, stats, known=() if (full or baseline) else done_keys)
+    registered = set(monitor["tasks"])
+    unresolved = {key for key, entry in monitor["tasks"].items()
+                  if isinstance(entry, list) and len(entry) >= 2 and entry[1] != _TASK_DONE}
+    if provider == "baidu":
+        rows = sources.completed_tasks(
+            uid, provider, stats,
+            known=() if (full or baseline) else registered,
+            unresolved=() if (full or baseline) else unresolved)
+    else:
+        rows = sources.completed_tasks(uid, provider, stats,
+                                       known=() if (full or baseline) else done_keys)
     dirty = False
     new_keys = []
     for key in rows:
@@ -511,12 +521,24 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
         if summary:
             run["summaries"].append(sources.PROVIDERS[provider] + " · " + summary)
     rows_keys = set(rows)
-    for key, entry in list(monitor["tasks"].items()):
-        if (isinstance(entry, list) and len(entry) >= 2 and entry[1] == _TASK_PENDING
-                and key not in rows_keys):
-            entry[1] = _TASK_DONE
-            entry[2:] = []
-            dirty = True
+    # 飞牛列表每次都是完整返回；百度在完整列表（手动检查/启动基线/列表为空）或存在
+    # 未处理登记且翻完所有页仍未找到时，可以确定下载器已删除完成记录，清理对应登记。
+    complete_scan = (full or baseline or provider == "fnos"
+                     or (provider == "baidu" and (
+                         stats.get("received") == 0
+                         or bool(unresolved and unresolved.isdisjoint(rows_keys)))))
+    if complete_scan:
+        for key in list(monitor["tasks"]):
+            if key not in rows_keys:
+                monitor["tasks"].pop(key, None)
+                dirty = True
+    else:
+        for key, entry in list(monitor["tasks"].items()):
+            if (isinstance(entry, list) and len(entry) >= 2 and entry[1] == _TASK_PENDING
+                    and key not in rows_keys):
+                entry[1] = _TASK_DONE
+                entry[2:] = []
+                dirty = True
     roots = None
     roots_loaded = not any(not rule["source"] for rule in provider_rules)
     for key, row in rows.items():

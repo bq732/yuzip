@@ -264,7 +264,9 @@ class DownloadTest(unittest.TestCase):
         self.assertNotIn("secret.zip", str(result))
         self.assertNotIn("cloud-identifier", str(result))
         with patch.object(api, "fncli", side_effect=[{"list":[]}]) as calls:
-            self.assertIn("接口返回 0 条", self.action("probe", provider="baidu")["probeSummary"])
+            empty = self.action("probe", provider="baidu")["probeSummary"]
+            self.assertIn("接口返回 0 条", empty)
+            self.assertNotIn("未按目录筛选", empty)
             self.assertEqual(calls.call_count, 1)
 
     def test_ambiguous_envelopes_do_not_count_as_completed_downloads(self):
@@ -1254,6 +1256,63 @@ class DownloadTest(unittest.TestCase):
             self.action("check", id=rid)
             submit.assert_called_once()
             self.assertEqual(submit.call_args.args[2]["path"], str(path))
+
+    def test_batch_over_queue_limit_resumes_with_incremental_polling(self):
+        rid = self.add("baidu", True, self.output)
+        paths = [self.archive(self.source, "q%03d.zip" % i) for i in range(205)]
+        self.cloud = [dict(id=str(i + 1), status=5, name=z.name, savePath=str(z),
+                           size=z.stat().st_size, currentSize=0, createdAt=2000 + i)
+                      for i, z in enumerate(paths)]
+        pages = {page: self.cloud[(page - 1) * 50:page * 50] for page in range(1, 6)}
+        def mock(uid, *args):
+            page = int(args[args.index("--page") + 1])
+            return {"list": pages.get(page, [])}
+        with patch.object(api, "fncli", side_effect=mock), \
+                patch.object(jobs, "submit_job") as submit:
+            rule = self.action("check", id=rid)["rules"][0]
+            self.assertEqual(submit.call_count, 200)
+            self.assertIn("任务队列暂满", rule["last"])
+        with dl.core.JOBS_LOCK:
+            for job in dl.core.JOBS.values():
+                if job.get("uid") == self.uid:
+                    job["done"] = True
+        state = dl._load_downloads(self.uid)
+        with patch.object(api, "fncli", side_effect=mock), \
+                patch.object(jobs, "submit_job") as submit:
+            dl._download_check(self.uid, state, state["rules"])
+            self.assertEqual(submit.call_count, 5)
+
+    def test_deleted_downloader_records_clean_registry(self):
+        fnos_rid = self.add("fnos", True, self.output)
+        fnos_path = self.archive(self.source, "gone-fnos.zip")
+        self.report(fnos_path)
+        with patch.object(jobs, "submit_job"):
+            self.action("check", id=fnos_rid)
+        monitor = dl._load_downloads(self.uid)["monitors"]["fnos"]
+        self.assertEqual(len(monitor["tasks"]), 1)
+        self.rows.clear()
+        state = dl._load_downloads(self.uid)
+        with patch.object(jobs, "submit_job") as submit:
+            dl._download_check(self.uid, state, state["rules"])
+            submit.assert_not_called()
+        monitor = dl._load_downloads(self.uid)["monitors"]["fnos"]
+        self.assertEqual(monitor["tasks"], {})
+
+        baidu_rid = self.add("baidu", True, self.output)
+        baidu_path = self.archive(self.source, "gone-baidu.zip")
+        self.cloud.append(dict(id="b1", status=5, name=baidu_path.name, savePath=str(baidu_path),
+                               size=baidu_path.stat().st_size, currentSize=0, createdAt=3000))
+        with patch.object(jobs, "submit_job"):
+            self.action("check", id=baidu_rid)
+        monitor = dl._load_downloads(self.uid)["monitors"]["baidu"]
+        self.assertEqual(len(monitor["tasks"]), 1)
+        self.cloud.clear()
+        state = dl._load_downloads(self.uid)
+        with patch.object(jobs, "submit_job") as submit:
+            dl._download_check(self.uid, state, state["rules"])
+            submit.assert_not_called()
+        monitor = dl._load_downloads(self.uid)["monitors"]["baidu"]
+        self.assertEqual(monitor["tasks"], {})
 
     def test_manual_check_reports_missing_and_permission(self):
         rid = self.action("save", provider="fnos", source=str(self.source), dest=str(self.output),

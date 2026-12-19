@@ -220,11 +220,12 @@ def _task_key(provider, tid, created):
     return hashlib.sha256(json.dumps([provider, str(tid), str(created)]).encode()).hexdigest()[:32]
 
 
-def _baidu_tasks(uid, *, known=(), first_page=False):
+def _baidu_tasks(uid, *, known=(), unresolved=(), first_page=False):
     fetched = 0
     expected = -1
     previous = None
     page_size = 50
+    remaining = set(unresolved)
     for page in range(1, 206):
         data = fncli(uid, "baidu-netdisk", "task", "list", "--transfer", "download",
                      "--state", "completed", "--page", str(page), "--page-size", str(page_size))
@@ -243,9 +244,14 @@ def _baidu_tasks(uid, *, known=(), first_page=False):
             raise ValueError("百度网盘重复返回同一页任务，未更新监控记录")
         previous = rows
         fetched += len(rows)
-        # 列表按新到旧返回；整页任务都已登记时无需继续翻旧记录（补查历史不传 known，仍取完整列表）。
-        if known and rows and len(rows) >= page_size and all(
-                _task_key("baidu", row.get("id"), row.get("createdAt", "")) in known for row in rows):
+        for row in rows:
+            if remaining:
+                remaining.discard(_task_key("baidu", row.get("id"), row.get("createdAt", "")))
+        # 列表按新到旧返回；整页任务都已登记且未处理的已登记任务均在本页或更早已找到时，
+        # 无需继续翻旧记录（补查历史不传 known，仍取完整列表）。
+        if (known and rows and len(rows) >= page_size and not remaining
+                and all(_task_key("baidu", row.get("id"), row.get("createdAt", "")) in known
+                        for row in rows)):
             yield from rows
             return
         if fetched > 10200:
@@ -337,7 +343,7 @@ def task_summary(stats):
         return "任务列表 %d 条，确认完成 %d 条，历史已登记 %d 条，未确认 %d 条" % (
             stats["fnos"], stats["accepted"] - stats["known"], stats["known"], stats["fnos"] - stats["accepted"])
     if not stats["received"]:
-        return "百度接口返回 0 条下载到 NAS 的已完成任务（未按目录筛选）"
+        return "百度接口返回 0 条下载到 NAS 的已完成任务"
     text = "完成列表返回 %d 条，去重后确认完成 %d 条" % (stats["received"], stats["accepted"])
     if stats["skipped"]:
         text += "。已跳过 " + "、".join("%s %d 条" % item for item in stats["skipped"].items())
@@ -389,12 +395,12 @@ def _filter_tasks(provider, uid, rows, stats, known):
     return result
 
 
-def completed_tasks(uid, provider, stats=None, *, known=(), first_page=False):
+def completed_tasks(uid, provider, stats=None, *, known=(), unresolved=(), first_page=False):
     """只接受成功终态。返回稳定的任务指纹，绝不将链接或账号资料写入历史。"""
     if provider == "baidu":
         if stats is not None:
             stats.update(received=0, accepted=0, skipped={})
-        rows = list(_baidu_tasks(uid, known=known, first_page=first_page))
+        rows = list(_baidu_tasks(uid, known=known, unresolved=unresolved, first_page=first_page))
     elif provider == "fnos":
         rows = _fnos_tasks(uid, stats)
     else:
