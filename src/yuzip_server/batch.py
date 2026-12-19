@@ -88,14 +88,16 @@ class ExtractionBatch:
         for jid, _ in children:
             _yz_jobs.submit_job(jid, do_volume_set, dict(pair_params))
 
-    def defer_original(self, job_id, identity):
-        """登记待批次收尾删除的外包原包身份；只有启用分卷配对且本次允许删除时生效。"""
+    def defer_original(self, job_id, identity, volumes=None):
+        """登记待批次收尾删除的外包原包身份（含分卷组）；只有启用分卷配对且本次允许删除时生效。"""
         if not self.delete_original or not self.pair:
             return False
         if not isinstance(identity, tuple) or not identity or not job_id:
             return False
+        if volumes is not None and not (isinstance(volumes, (list, tuple)) and len(volumes) >= 2):
+            return False
         with self.lock:
-            self.deferred_sources[job_id] = identity
+            self.deferred_sources[job_id] = {"identity": identity, "volumes": volumes}
         return True
 
     def _finish_pairing(self, session, job):
@@ -274,11 +276,11 @@ def _check_volume_set(parts, uid):
     return [i[0] for _, i in parts]
 
 
-def _defer_original_cleanup(job, original):
+def _defer_original_cleanup(job, original, volumes=None):
     batch = job.get("_batch") if job else None
     if not batch or not isinstance(original, tuple) or not original:
         return False
-    return batch.defer_original(job.get("id"), original)
+    return batch.defer_original(job.get("id"), original, volumes)
 
 
 def _begin_cleanup(job):
@@ -293,28 +295,42 @@ def _begin_cleanup(job):
 
 
 def _cleanup_original_sources(sources, uid, job=None):
-    """批次收尾统一清理外包原压缩包：先整批校验身份与删除权限，任一异常全部保留。"""
+    """批次收尾统一清理外包原压缩包（含分卷组）：先整批校验身份与删除权限，任一异常全部保留。"""
     items = list(sources.items())
     if not items:
         return [], ""
-    for _, identity in items:
-        path = identity[0] if isinstance(identity, tuple) and identity else ""
-        try:
-            if (not path or os.path.islink(path) or not os.path.isfile(path)
-                    or _yz_nested._original_identity(path) != identity
-                    or not _yz_acl.may_remove_original(path, uid)):
-                return [], "原始压缩包已改变或没有删除权限，已保留"
-        except (OSError, ValueError):
+    targets_map = {}
+    for jid, entry in items:
+        if isinstance(entry, dict):
+            identity, volumes = entry.get("identity"), entry.get("volumes")
+        else:
+            identity, volumes = entry, None
+        if volumes is None:
+            targets = [identity]
+        elif isinstance(volumes, (list, tuple)) and len(volumes) >= 2:
+            targets = list(volumes)
+        else:
             return [], "原始压缩包已改变或没有删除权限，已保留"
+        targets_map[jid] = (identity, targets)
+        for ident in targets:
+            path = ident[0] if isinstance(ident, tuple) and ident else ""
+            try:
+                if (not path or os.path.islink(path) or not os.path.isfile(path)
+                        or _yz_nested._original_identity(path) != ident
+                        or not _yz_acl.may_remove_original(path, uid)):
+                    return [], "原始压缩包已改变或没有删除权限，已保留"
+            except (OSError, ValueError):
+                return [], "原始压缩包已改变或没有删除权限，已保留"
     if not _begin_cleanup(job):
         return [], "已取消清理，已保留原始压缩包"
     removed = []
-    for jid, identity in items:
-        path = identity[0]
+    for jid, (identity, targets) in targets_map.items():
         try:
-            if os.path.islink(path) or _yz_nested._original_identity(path) != identity:
-                return removed, "原始压缩包清理前发生变化，已保留其余文件"
-            os.unlink(path)
+            for ident in reversed(targets):
+                path = ident[0]
+                if os.path.islink(path) or _yz_nested._original_identity(path) != ident:
+                    return removed, "原始压缩包清理前发生变化，已保留其余文件"
+                os.unlink(path)
             removed.append((jid, identity))
         except (OSError, ValueError) as exc:
             return removed, "删除原始压缩包失败：%s" % exc

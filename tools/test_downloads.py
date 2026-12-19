@@ -226,6 +226,55 @@ class DownloadTest(unittest.TestCase):
             self.assertTrue(params["autoRename"] and params["options"]["keepOriginal"])
             self.assertFalse(params["overwrite"])
 
+    def test_baidu_downloaded_folder_scans_archives(self):
+        rid = self.add("baidu", True, self.output)
+        folder = self.source / "资料文件夹"
+        sub = folder / "子目录"
+        sub.mkdir(parents=True)
+        a = self.archive(folder, "a.zip")
+        b = self.archive(sub, "b.zip")
+        hidden = folder / "改名.bin"
+        hidden.write_bytes(a.read_bytes())
+        (folder / "说明.txt").write_text("非压缩包")
+        (folder / ".隐藏.zip").write_bytes(a.read_bytes())
+        self.cloud.append(dict(id="folder-1", status=5, name=folder.name,
+                               targetPath=str(self.source), size=99999, currentSize=99999))
+        with patch.object(jobs, "submit_job") as submit:
+            rule = self.action("check", id=rid)["rules"][0]
+            self.assertFalse(rule.get("error"), rule)
+            submitted = sorted(call.args[2]["path"] for call in submit.call_args_list)
+            self.assertEqual(submitted, sorted([str(a), str(b), str(hidden)]))
+            for call in submit.call_args_list:
+                params = call.args[2]
+                self.assertEqual(params["dest"], str(self.output))
+                self.assertEqual(params["_downloadSize"], Path(params["path"]).stat().st_size)
+            self.action("check", id=rid)
+            self.assertEqual(submit.call_count, 3)
+
+    def test_fnos_bt_downloaded_folder_scans_archives(self):
+        rid = self.add("fnos", True, self.output)
+        folder = self.source / "BT资料"
+        sub = folder / "子目录"
+        sub.mkdir(parents=True)
+        a = self.archive(folder, "a.zip")
+        b = self.archive(sub, "b.zip")
+        (folder / "video.mp4").write_bytes(b"not an archive")
+        self.rows.append(dict(id=len(self.rows) + 1, save_dir=str(self.source).rstrip("/") + "/",
+                              name=folder.name, size=99999, total_size=99999,
+                              state="complete", error_code=0, error_message="",
+                              addition_time=1710000000, completion_time=1710100000))
+        with patch.object(jobs, "submit_job") as submit:
+            rule = self.action("check", id=rid)["rules"][0]
+            self.assertFalse(rule.get("error"), rule)
+            submitted = sorted(call.args[2]["path"] for call in submit.call_args_list)
+            self.assertEqual(submitted, sorted([str(a), str(b)]))
+            for call in submit.call_args_list:
+                params = call.args[2]
+                self.assertEqual(params["dest"], str(self.output))
+                self.assertEqual(params["_downloadSize"], Path(params["path"]).stat().st_size)
+            self.action("check", id=rid)
+            self.assertEqual(submit.call_count, 2)
+
     def test_baidu_cloud_account_does_not_replace_gateway_user(self):
         rid = self.add("baidu")
         path = self.archive(self.source)

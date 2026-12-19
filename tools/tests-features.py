@@ -2462,6 +2462,38 @@ def _delete_permissions():
 
 check("single file ACL, file replacement, isolation and legacy grants", _file_grants)
 check("original write and delete permissions before extraction and before removal", _delete_permissions)
+
+
+def _split_original_cleanup():
+    """分卷压缩包解压成功后删除原始压缩包应清理整组 001/002…，无法确认边界时整组保留。"""
+    uid = 8127
+    for fmt in ("7z", "zip"):
+        base = Path(fresh_dir(ROOT + "/splitdel-" + fmt))
+        base.mkdir(parents=True)
+        src = base / "data.bin"
+        src.write_bytes(os.urandom(180 * 1024))
+        out = str(base / ("vol." + fmt))
+        server.do_archive(job(), {"sources": [str(src)], "output": out, "fmt": fmt,
+                                  "volume": "50k", "level": 1})
+        parts = sorted(base.glob("vol." + fmt + ".*"))
+        assert len(parts) >= 2, parts
+        settings(uid, recursiveExtract=False, deleteOriginal=True, pairVolumes=False)
+        dest = str(base / "out")
+        result = server.do_extract(job(), {"path": str(parts[0]), "dest": dest, "uid": uid})
+        assert result.get("originalDeleted") is True, (fmt, result.get("note"), result)
+        assert result.get("originalVolumesDeleted") == len(parts), result
+        assert not any(p.exists() for p in parts), (fmt, [p.name for p in parts if p.exists()])
+        assert "已删除原始压缩包" in (result.get("note") or ""), result
+        names = [os.path.basename(os.path.join(r, n)) for r, _d, fs in os.walk(result["dest"]) for n in fs]
+        assert "data.bin" in names, names
+        if fmt == "7z":
+            # 追加多余尾卷后无法确认归档边界，应保留全部原卷。
+            extra = Path(str(parts[-1])[:-3] + "%03d" % (len(parts) + 1))
+            extra.write_bytes(b"extra-volume")
+            assert server._original_volume_identities(str(parts[0])) == []
+    return "分卷原包整组清理，未知尾卷保留整组"
+
+check("split original volumes deleted as a whole", _split_original_cleanup)
 check("fnOS socket, grant ownership, app roots, symlinks, revoke and browse", _grant_gateway)
 check("invalid grants, unconfirmed revoke, gateway failure and folds", _grant_failures)
 
