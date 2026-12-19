@@ -600,6 +600,7 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
     else:
         rows = sources.completed_tasks(uid, provider, stats,
                                        known=() if (full or baseline) else done_keys)
+    single_ready, single_waiting = sources.single_volume_groups(uid, provider, rows)
     dirty = False
     new_keys = []
     for key in rows:
@@ -685,11 +686,14 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
         tries = entry[2] if entry[1] == _TASK_PENDING and len(entry) >= 3 else 0
         items = []
         problem = ""
-        try:
-            for item in sources.completed_files(uid, provider, row):
-                items.append(item)
-        except (ValueError, OSError) as exc:
-            problem = str(exc) if isinstance(exc, ValueError) else "下载明细暂不可用"
+        if key in single_ready:
+            items.append(single_ready[key])
+        else:
+            try:
+                for item in sources.completed_files(uid, provider, row):
+                    items.append(item)
+            except (ValueError, OSError) as exc:
+                problem = str(exc) if isinstance(exc, ValueError) else "下载明细暂不可用"
         task_pending = []
         queue_full = False
         for path, size in items:
@@ -784,8 +788,8 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
                 entry[1] = _TASK_NEW
                 entry[2:] = []
                 dirty = True
-        elif folder_active:
-            # 百度文件夹任务整体未完成时，完成组已返回的子文件先处理，后续子文件继续检查。
+        elif folder_active or key in single_waiting:
+            # 百度文件夹任务或独立下载分卷组未齐全时保留 NEW，待后续文件完成再处理。
             if entry[1] != _TASK_NEW or len(entry) > 2:
                 entry[1] = _TASK_NEW
                 entry[2:] = []
