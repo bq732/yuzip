@@ -13,8 +13,9 @@ def _test_acl_fast_path():
 check('acl strict path grant', _test_acl_fast_path)
 
 def _test_acl_child_evidence():
-    """共享目录根被网关误报时，已存在子目录全部可写才按授权继承放行。"""
+    """共享目录根被网关误报时，根须在授权边界内且已存在子目录全部可写才按授权继承放行。"""
     root = ROOT + '/share_root'
+    shutil.rmtree(root, ignore_errors=True)
     os.makedirs(root + '/sub1', exist_ok=True)
     os.makedirs(root + '/sub2', exist_ok=True)
     checked = []
@@ -24,33 +25,44 @@ def _test_acl_child_evidence():
         # 网关对不存在的目标返回 false 触发父目录回退；已存在的共享根被误报 writable=false，只有其下子目录继承授权可写。
         return os.path.exists(path) and path != root
 
-    with acl_mocks(acl=inherited):
+    with acl_mocks(acl=inherited, accessible=os.path.realpath(root)):
         assert server.acl_denied(root, '1000', 'write') is False, '子目录全可写应放行'
         # 新建目标回退父目录时不得用子目录取证放行：父目录明确拒绝，即使子目录全可写也不能越权新建。
         assert server.acl_denied(root + '/new_dir', '1000', 'write') is True, '新目标不得靠子目录取证放行'
     assert any(p.startswith(root + '/sub') for p in checked), '应抽查已存在子目录'
 
+    # 仅子目录在授权边界内、父目录不在边界内时：子目录取证不得反推父目录放行。
+    outside = ROOT + '/acl_outside_parent'
+    shutil.rmtree(outside, ignore_errors=True)
+    os.makedirs(outside + '/licensed_sub', exist_ok=True)
+    with acl_mocks(acl=lambda path, uid, mode='read': path != outside,
+                   accessible=os.path.realpath(outside + '/licensed_sub')):
+        assert server.acl_denied(outside, '1000', 'write') is True, \
+            '父目录不在授权边界，不得凭子目录授权取证放行'
+        assert server.acl_denied(outside + '/licensed_sub', '1000', 'write') is False, \
+            '授权边界内的子目录本身仍可写'
+
     # 空目录没有继承证据，保持拒绝。
     empty = ROOT + '/share_empty'
     os.makedirs(empty, exist_ok=True)
-    with acl_mocks(acl=lambda path, uid, mode='read': False):
+    with acl_mocks(acl=lambda path, uid, mode='read': False, accessible=os.path.realpath(empty)):
         assert server.acl_denied(empty, '1000', 'write') is True, '空目录应拒绝'
 
     # 任一子目录不可写就不能认定整棵目录已授权。
     def partial(path, uid, mode='read'):
         return path not in (root, root + '/sub2')
 
-    with acl_mocks(acl=partial):
+    with acl_mocks(acl=partial, accessible=os.path.realpath(root)):
         assert server.acl_denied(root, '1000', 'write') is True, '部分子目录不可写应拒绝'
 
     # 读权限误报不属本次问题，不启用子目录取证。
-    with acl_mocks(acl=lambda path, uid, mode='read': path != root):
+    with acl_mocks(acl=lambda path, uid, mode='read': path != root, accessible=os.path.realpath(root)):
         assert server.acl_denied(root, '1000', 'read') is True, '读模式不按子目录放行'
     return '授权根误报时按子目录继承取证：全可写放行，其余拒绝'
 check('acl root misreport child evidence', _test_acl_child_evidence)
 
 def _test_acl_no_child_evidence_for_new_target():
-    """父目录被明确拒绝、仅个别子目录授权时，不得靠子目录取证在父目录里越权新建。"""
+    """父目录被明确拒绝、仅个别子目录授权时，不得靠子目录取证在父目录里越权。"""
     root = ROOT + '/acl_unauth_parent'
     shutil.rmtree(root, ignore_errors=True)
     os.makedirs(root + '/allowed_sub', exist_ok=True)
@@ -60,9 +72,10 @@ def _test_acl_no_child_evidence_for_new_target():
         return os.path.exists(path) and (mode != 'write' or
                                          os.path.realpath(path) == os.path.realpath(root + '/allowed_sub'))
 
-    with acl_mocks(acl=partial_grant):
-        # 写「已存在的目录本身」仍可用子目录取证（合法用途），root 本身放行。
-        assert server.acl_denied(root, '1000', 'write') is False, '已存在目录本身仍可按子目录继承放行'
+    with acl_mocks(acl=partial_grant, accessible=os.path.realpath(root + '/allowed_sub')):
+        # root 不在授权边界内，'已存在目录本身'也不能靠子目录取证放行。
+        assert server.acl_denied(root, '1000', 'write') is True, \
+            '父目录不在授权边界时，已存在目录本身也不得靠子目录取证放行'
         assert server.acl_denied(root + '/newfile.txt', '1000', 'write') is True, \
             '父目录未授权时不得靠子目录取证越权新建文件'
         assert server.acl_denied(root + '/newdir/deep', '1000', 'write') is True, \

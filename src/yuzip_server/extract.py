@@ -1524,15 +1524,18 @@ def _unique_folder_from(number, path, job):
 
 
 def _claim_extract_name(path, job, reuse=False):
-    """在锁内认领输出目录名；被占用或已存在则失败，结束时统一释放。"""
+    """在锁内认领输出目录名；被占用或已存在则失败，结束时统一释放。
+    job=None 表示只读预览：只判断名字是否可用，不写入全局认领集合（否则无人释放，后续真实解压被迫顺延）。"""
     key = os.path.realpath(path)
     with _yz_core.OUTPUT_NAME_LOCK:
         if key in _yz_archive._CLAIMED_OUTPUTS:
             return False
         if os.path.lexists(path) and not (reuse and os.path.isdir(path)):
             return False
+        if job is None:
+            return True
         _yz_archive._CLAIMED_OUTPUTS.add(key)
-        if job is not None and not job.get("_claim"):
+        if not job.get("_claim"):
             job["_claim"] = key
         return True
 

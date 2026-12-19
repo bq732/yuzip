@@ -2566,6 +2566,78 @@ def _vault_time_labels():
 
 check("vault time labels and legacy migration", _vault_time_labels)
 
+
+def _vault_key_protection_contract():
+    """密钥损坏或缺失但库内仍有密文时拒绝静默重建（避免已存密码全部失效），无密文空库仍可初始化。"""
+    uid = 7017
+    base = fresh_dir(ROOT + "/vault-key")
+    os.makedirs(base, exist_ok=True)
+    saved = (server.VAULT_FILE, server.VAULT_KEY_FILE, server._VAULT_KEY)
+    try:
+        server.VAULT_FILE = base + "/passwords.json"
+        server.VAULT_KEY_FILE = server.VAULT_FILE + ".key"
+        server._VAULT_KEY = None
+        assert server.vault_remember(uid, "keepme", "保留") is True
+        assert os.path.exists(server.VAULT_KEY_FILE)
+        raw = json.loads(Path(server.VAULT_FILE).read_text(encoding="utf-8"))
+        assert raw[str(uid)][0]["password"].startswith("enc:")
+        assert "keepme" not in json.dumps(raw)
+        # 密钥损坏 + 有密文：拒绝重建，备份损坏密钥，密码库文件原样保留。
+        with open(server.VAULT_KEY_FILE, "wb") as fh:
+            fh.write(b"short")
+        server._VAULT_KEY = None
+        raises(server.VaultKeyError, lambda: server.vault_list(uid), "密钥")
+        raises(server.VaultKeyError, lambda: server.vault_remember(uid, "newpass", "x"), "密钥")
+        # 拒绝重建时不改动/不删除损坏密钥，也不覆盖密码库。
+        assert not [n for n in os.listdir(base) if ".corrupt-" in n], os.listdir(base)
+        assert Path(server.VAULT_KEY_FILE).read_bytes() == b"short"
+        raw2 = json.loads(Path(server.VAULT_FILE).read_text(encoding="utf-8"))
+        assert raw2[str(uid)][0]["password"].startswith("enc:")
+        # 密钥缺失 + 有密文：同样拒绝静默重建。
+        os.unlink(server.VAULT_KEY_FILE)
+        server._VAULT_KEY = None
+        raises(server.VaultKeyError, lambda: server.vault_list(uid), "密钥")
+        assert not os.path.exists(server.VAULT_KEY_FILE), "拒绝重建时不应生成新密钥"
+        # 无加密条目的新库允许生成密钥；旧密钥损坏时备份后重建。
+        server.VAULT_FILE = base + "/fresh.json"
+        server.VAULT_KEY_FILE = server.VAULT_FILE + ".key"
+        server._VAULT_KEY = None
+        key = server._vault_key_bytes()
+        assert isinstance(key, bytes) and len(key) >= 32 and os.path.exists(server.VAULT_KEY_FILE)
+        with open(server.VAULT_KEY_FILE, "wb") as fh:
+            fh.write(b"bad")
+        server._VAULT_KEY = None
+        key2 = server._vault_key_bytes()
+        assert len(key2) >= 32
+        assert any(n.startswith("fresh.json.key.corrupt-") for n in os.listdir(base)), os.listdir(base)
+    finally:
+        server.VAULT_FILE, server.VAULT_KEY_FILE, server._VAULT_KEY = saved
+    return "密钥损坏/缺失且含密文时拒绝重建并备份，空库仍可初始化"
+
+check("vault key protection", _vault_key_protection_contract)
+
+
+def _preview_claim_contract():
+    """只读预览不占用输出目录认领；随后真实解压仍可认领同一名称。"""
+    from yuzip_server import archive as archive_mod
+    uid = 7018
+    base = fresh_dir(ROOT + "/preview-claim")
+    container = base + "/out"
+    os.makedirs(container, exist_ok=True)
+    Path(container, "archive").write_bytes(b"occupied")
+    layout = server._smart_layout(base + "/archive.zip", {"autoRename": False}, container,
+                                  [{"Path": "only.txt", "Folder": ""}], None)
+    target = os.path.realpath(layout["final"])
+    assert layout["final"].endswith("/archive_1"), layout
+    assert target not in archive_mod._CLAIMED_OUTPUTS, layout
+    j = job()
+    assert server._claim_extract_name(layout["final"], j) is True and j.get("_claim") == target
+    assert server._claim_extract_name(layout["final"], job()) is False
+    archive_mod._CLAIMED_OUTPUTS.discard(target)
+    return "预览不写认领集合，真实解压可正常认领"
+
+check("preview does not claim output name", _preview_claim_contract)
+
 print("\n%d pass, %d fail" % (len(ok), len(fail)))
 if fail:
     for name, err in fail:

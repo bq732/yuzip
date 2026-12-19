@@ -23,7 +23,7 @@ async function doList(password, passwordEncoding) {
   // 换包只清已绑定其它包的密码；未绑定的保留试用（先设密码后开包）
   if (sessionPassword && sessionPasswordPath && sessionPasswordPath !== path) clearSessionPassword();
   const cached = cachedPasswordFor(path);
-  const usePwd = password || cached.password;
+  const usePwd = password !== undefined ? password : cached.password;
   const useEnc = password !== undefined
     ? (passwordEncoding || '')
     : cached.passwordEncoding;
