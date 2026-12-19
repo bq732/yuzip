@@ -518,25 +518,36 @@ def _volume_candidates(entries):
 
 
 def _single_volume_entry(uid, provider, row):
+    name = row.get("name")
+    if not isinstance(name, str) or not name:
+        return None
     if provider == "baidu":
+        if "/" in name or "\\" in name:
+            return None
+        match = _VOLUME_PART_RE.match(name)
+        if not match:
+            return None
         if row.get("isDir") in (True, 1) or _baidu_skip(uid, row):
             return None
-        target = _baidu_row_path(row)
+        try:
+            target = _baidu_row_path(row)
+        except ValueError:
+            return None
         if not target:
             return None
-        path, name, formal = target
+        path, _name, formal = target
         if formal:
             return None
         size = _download_number(row.get("size"))
         if size <= 0:
             return None
     elif provider == "fnos":
+        match = _VOLUME_PART_RE.match(os.path.basename(name))
+        if not match:
+            return None
         if (str(row.get("state")) not in _FNOS_COMPLETE_STATES
                 or _download_number(row.get("completion_time")) <= 0
                 or str(row.get("error_code") or 0) != "0" or row.get("error_message")):
-            return None
-        name = row.get("name")
-        if not isinstance(name, str) or not name:
             return None
         try:
             if str(row.get("type") or "") == "qbt":
@@ -553,9 +564,6 @@ def _single_volume_entry(uid, provider, row):
         if size <= 0:
             return None
     else:
-        return None
-    match = _VOLUME_PART_RE.match(os.path.basename(name))
-    if not match:
         return None
     try:
         if os.path.isdir(path) and not os.path.islink(path):
@@ -956,9 +964,10 @@ def _audit_line(uid, provider, result):
     readable = denied = missing = invalid = 0
     roots = None
     roots_loaded = False
-    for row in result.values():
+    volume_ready, _volume_waiting = single_volume_groups(uid, provider, result)
+    for key, row in result.items():
         try:
-            items = list(completed_files(uid, provider, row))
+            items = [volume_ready[key]] if key in volume_ready else list(completed_files(uid, provider, row))
         except (ValueError, OSError):
             invalid += 1
             continue
