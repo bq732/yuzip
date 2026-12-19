@@ -479,6 +479,44 @@ def _hidden_relative(name):
     return any(part.startswith(".") for part in name.strip("/").split("/") if part)
 
 
+_VOLUME_PART_RE = re.compile(r"^(.+)\.(\d{3})$")
+
+
+def _volume_part(path, name):
+    match = _VOLUME_PART_RE.match(os.path.basename(name))
+    if not match:
+        return None
+    number = int(match.group(2))
+    if number <= 0:
+        return None
+    return (os.path.dirname(path), match.group(1)), number
+
+
+def _volume_candidates(entries):
+    """从同任务的已完成文件明细中组装完整的数字分卷组，只返回首卷 .001。"""
+    groups = {}
+    for path, size, name in entries:
+        part = _volume_part(path, name)
+        if not part:
+            continue
+        key, number = part
+        groups.setdefault(key, {})[number] = (path, size)
+    out = []
+    for parts in groups.values():
+        numbers = sorted(parts)
+        if len(numbers) < 2 or numbers != list(range(1, len(numbers) + 1)):
+            continue
+        first_path, first_size = parts[1]
+        try:
+            fmt = formats.detect_format(first_path)
+        except OSError:
+            continue
+        if not fmt or fmt == "iso":
+            continue
+        out.append((first_path, first_size))
+    return out
+
+
 def _baidu_row_path(row):
     """从完成列表行拼出唯一本地路径；格式异常的非归档记录静默忽略。"""
     name = row.get("name")
@@ -565,6 +603,7 @@ def _baidu_folder_files(uid, row):
     rows = _baidu_detail_rows(uid, row)
     pending = False
     out = []
+    volume_entries = []
     for detail in rows:
         if not isinstance(detail, dict):
             raise ValueError("百度网盘任务明细格式无法识别")
@@ -580,27 +619,33 @@ def _baidu_folder_files(uid, row):
         if name.startswith("."):
             continue
         formal = _archive_name(name)
-        if not formal and not _content_candidate_name(name):
+        volume = _volume_part("", name) is not None
+        if not formal and not volume and not _content_candidate_name(name):
             continue
         path = detail.get("savePath")
         if not isinstance(path, str) or not _nas_path(path):
-            if formal:
+            if formal or volume:
                 raise ValueError("百度网盘任务明细未提供规范的文件路径")
             continue
         if not path.startswith(prefix) or os.path.basename(path) != name:
-            if formal:
+            if formal or volume:
                 raise ValueError("百度网盘任务明细路径与目标文件夹不一致")
             continue
         size = _download_number(detail.get("size"))
         if size <= 0:
-            if formal:
+            if formal or volume:
                 raise ValueError("百度网盘未提供有效的文件大小")
+            continue
+        if volume:
+            volume_entries.append((path, size, name))
             continue
         if not formal and not _content_archive(path, name):
             continue
         out.append((path, size))
     if pending:
         raise ValueError("百度网盘文件夹任务仍有文件未完成，稍后重试")
+    if volume_entries and not baidu_folder_active(uid, row):
+        out.extend(_volume_candidates(volume_entries))
     yield from out
 
 
@@ -625,8 +670,6 @@ def _baidu_files(uid, row):
 
 def baidu_folder_active(uid, row):
     """文件夹任务是否仍在百度未完成组中（完成组会提前列出已完成的子文件）。"""
-    if row.get("isDir") not in (True, 1):
-        return False
     tid = row.get("id")
     if not _valid_id(tid):
         raise ValueError("百度网盘任务缺少有效任务 ID")
@@ -729,6 +772,7 @@ def _fnos_bt_files(uid, row):
         raise ValueError("下载中心未返回任务文件明细")
     pending = False
     out = []
+    volume_entries = []
     for item in details:
         if not isinstance(item, dict):
             raise ValueError("下载中心任务文件明细格式无法识别")
@@ -747,19 +791,25 @@ def _fnos_bt_files(uid, row):
         if _hidden_relative(name):
             continue
         formal = _archive_name(name)
-        if not formal and not _content_candidate_name(name):
+        volume = _volume_part("", name) is not None
+        if not formal and not volume and not _content_candidate_name(name):
             continue
         size = _download_number(item.get("size"))
         if size <= 0:
-            if formal:
+            if formal or volume:
                 raise ValueError("下载中心未提供有效的文件大小")
             continue
         path = _fnos_bt_path(row, name)
+        if volume:
+            volume_entries.append((path, size, name))
+            continue
         if not formal and not _content_archive(path, name):
             continue
         out.append((path, size))
     if pending:
         raise ValueError("下载中心任务文件尚未完成，稍后重试")
+    if volume_entries:
+        out.extend(_volume_candidates(volume_entries))
     yield from out
 
 
