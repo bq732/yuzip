@@ -707,6 +707,28 @@ def _download_check(uid, state, rules, *, providers=None, full=False):
     _download_view(uid, state)
 
 
+_HISTORY_POLICY_LABELS = {"rename": "同名文件自动重命名", "skip": "同名文件跳过", "overwrite": "同名文件覆盖"}
+_HISTORY_SEED_LABELS = {"keep": "解压并保留原包", "skip": "等待做种完成后再处理",
+                        "normal": "解压并按监控的删除原包设置"}
+
+
+def _history_policy_text(rule, uid):
+    prefs = _effective_settings(rule, uid)
+    if rule.get("followGlobal") is True:
+        scope = "跟随全局设置"
+    elif rule.get("followGlobal") is False:
+        scope = "独立设置"
+    else:
+        scope = "沿用监控配置"
+    delete = "原包解压成功后删除" if prefs.get("deleteOriginal") else "原包解压成功后保留"
+    policy = _HISTORY_POLICY_LABELS.get(prefs.get("defaultPolicy"), "同名文件自动重命名")
+    parts = [scope, delete, policy]
+    if "fnos" in rule["providers"]:
+        seed = rule.get("seedPolicy", "keep")
+        parts.append("BT 做种：" + _HISTORY_SEED_LABELS.get(seed, _HISTORY_SEED_LABELS["keep"]))
+    return "；".join(parts)
+
+
 def _history_preview(uid, state, rule):
     """只读预览补查历史结果：只列出相关错误、可添加压缩包和做种等待提示。"""
     lines = []
@@ -731,8 +753,8 @@ def _history_preview(uid, state, rule):
         seed_skipped = 0
         found = 0
         for key, row in result.items():
-            if (provider == "fnos" and sources.is_seeding(provider, row)
-                    and rule.get("seedPolicy", "keep") == "skip"):
+            seeding = provider == "fnos" and sources.is_seeding(provider, row)
+            if seeding and rule.get("seedPolicy", "keep") == "skip":
                 seed_skipped += 1
                 continue
             try:
@@ -760,7 +782,8 @@ def _history_preview(uid, state, rule):
                     continue
                 seen.add(identity_key)
                 index = len(internal)
-                internal.append({"provider": provider, "key": key, "path": path, "size": size})
+                internal.append({"provider": provider, "key": key, "path": path, "size": size,
+                                 "seeding": seeding})
                 candidates.append({"id": str(index), "provider": label, "path": path, "size": size})
                 found += 1
         if found:
@@ -768,7 +791,8 @@ def _history_preview(uid, state, rule):
         if seed_skipped:
             lines.append(label + " · %d 个做种中的任务等待做种完成后再处理" % seed_skipped)
     if candidates:
-        lines.append("共 %d 个可添加的压缩包；勾选后点击「添加所选任务」仅提交所选压缩包（保留原包，重名自动另存）。" % len(candidates))
+        lines.append("共 %d 个可添加的压缩包；勾选后点击「添加所选任务」仅提交所选压缩包，并按当前监控策略处理（%s）。"
+                     % (len(candidates), _history_policy_text(rule, uid)))
     else:
         lines.append("没有可添加的压缩包。")
     token = ""
@@ -808,7 +832,6 @@ def _history_add(uid, state, rule, token, ids):
     if not selected:
         raise ValueError("请选择要添加的压缩包")
     prefs = _effective_settings(rule, uid)
-    prefs.update(deleteOriginal=False, defaultPolicy="rename")
     added = already = 0
     errors = []
     for index in selected:
@@ -816,8 +839,16 @@ def _history_add(uid, state, rule, token, ids):
         if not _download_matches(rule, os.path.dirname(item["path"])):
             errors.append("部分压缩包已不在监控范围")
             continue
+        item_prefs = prefs
+        if item.get("seeding"):
+            seed_policy = rule.get("seedPolicy", "keep")
+            if seed_policy == "skip":
+                errors.append("部分做种任务等待做种完成后再处理")
+                continue
+            if seed_policy == "keep":
+                item_prefs = {**prefs, "deleteOriginal": False}
         try:
-            if _queue_download(uid, rule, state, item["path"], item["size"], prefs,
+            if _queue_download(uid, rule, state, item["path"], item["size"], item_prefs,
                                item["key"], item["provider"]):
                 added += 1
             else:

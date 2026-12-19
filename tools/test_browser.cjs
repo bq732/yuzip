@@ -27,6 +27,7 @@ const path = require('node:path');
     let connected = false, monitors = [], monitorSeq = 0, downloadSnapshot, checks = [], checkInterval = 3;
     let autoPoll = false, pollCount = 0;
     const pollTimes = [];
+    let probeHold = null, probeHit = null;
     const historyAdded = [];
     let loginURL = '/signin?scope=trim.user.all';
     let downloadLists = 0;
@@ -62,8 +63,6 @@ const path = require('node:path');
       return true;
     });
     page.on('pageerror', e => {
-      // WebKit 在页面跳转时中断装饰性的状态/任务轮询请求会报访问控制错误；业务调用已捕获并允许重试。
-      if (/^\/yuzip\.test\/api\/(?:stat|jobs) due to access control checks\.$/.test(e.message)) return;
       errors.push(e.message);
     });
     await page.route('**/*', async r => {
@@ -128,6 +127,10 @@ const path = require('node:path');
             obj.providerErrors = {fnos:'任务列表格式无法识别',baidu:'网关拒绝访问（403）'};
           }
           if (arg.action === 'probe') {
+            if (probeHold) {
+              if (probeHit) probeHit();
+              await probeHold;
+            }
             connected = true;
             if (arg.provider === 'baidu') {
               obj.probeCount = 7;
@@ -144,9 +147,10 @@ const path = require('node:path');
           if (arg.action === 'history') {
             return r.fulfill({json:{ok:true,history:{
               token:'hist-token',
-              lines:['飞牛下载中心 · 发现 1 个可添加的压缩包',
-                '共 1 个可添加的压缩包；勾选后点击「添加所选任务」仅提交所选压缩包（保留原包，重名自动另存）。'],
-              candidates:[{id:'0',provider:'飞牛下载中心',path:'/vol1/收件/待补查.zip',size:2048}]
+              lines:['飞牛下载中心 · 发现 2 个可添加的压缩包',
+                '共 2 个可添加的压缩包；勾选后点击「添加所选任务」仅提交所选压缩包，并按当前监控策略处理（跟随全局设置；原包解压成功后保留；同名文件自动重命名；BT 做种：等待做种完成后再处理）。'],
+              candidates:[{id:'0',provider:'飞牛下载中心',path:'/vol1/收件/待补查.zip',size:2048},
+                {id:'1',provider:'飞牛下载中心',path:'/vol1/收件/待补查2.zip',size:4096}]
             }}});
           }
           if (arg.action === 'history_add') {
@@ -333,6 +337,47 @@ const path = require('node:path');
       if (['index.html','app.js','style.css'].includes(name)) return r.fulfill({path:path.resolve('src',name)});
       return r.abort();
     });
+    // 页面跳转前结束任务/下载轮询及在途请求，避免测试自身跳转中断请求制造 WebKit 访问控制报错。
+    const pendingPoll = new Set();
+    page.on('request', r => {
+      try {
+        const u = new URL(r.url());
+        if (u.host === 'yuzip.test' &&
+            ['/api/jobs', '/api/stat', '/api/downloads', '/api/recoveries'].includes(u.pathname))
+          pendingPoll.add(r);
+      } catch {}
+    });
+    const markDone = r => pendingPoll.delete(r);
+    page.on('requestfinished', markDone);
+    page.on('requestfailed', markDone);
+    const rawGoto = page.goto.bind(page);
+    const rawReload = page.reload.bind(page);
+    async function quiescePolling() {
+      for (const frame of page.frames()) {
+        try {
+          await frame.evaluate(() => {
+            if (typeof stopMonitor === 'function') stopMonitor();
+            if (typeof clearDownloadPoll === 'function') clearDownloadPoll();
+            if (typeof extractStatTimer !== 'undefined' && extractStatTimer) {
+              clearTimeout(extractStatTimer);
+              extractStatTimer = null;
+            }
+          });
+        } catch {}
+      }
+      try {
+        await page.waitForFunction(() => !(
+          (typeof jobsInFlight !== 'undefined' && jobsInFlight) ||
+          (typeof downloadPollInFlight !== 'undefined' && downloadPollInFlight) ||
+          (typeof downloadBusy !== 'undefined' && downloadBusy)
+        ), null, {timeout:3000});
+      } catch {}
+      const deadline = Date.now() + 3000;
+      while (pendingPoll.size && Date.now() < deadline) await new Promise(r => setTimeout(r, 10));
+      if (pendingPoll.size) throw new Error('轮询请求未结束，不能开始页面跳转: ' + pendingPoll.size);
+    }
+    async function gotoUrl(url, options) { await quiescePolling(); return rawGoto(url, options); }
+    async function reloadPage(options) { await quiescePolling(); return rawReload(options); }
     // 在首个有可见控件的动画帧取样，避免只检查最终状态而漏掉闪屏。
     await page.addInitScript(() => {
       if (!location.search.includes('startup')) return;
@@ -350,7 +395,7 @@ const path = require('node:path');
     settings.uiStyle = 'glass';
     let releaseConfig;
     configGate = new Promise(resolve => { releaseConfig = resolve; });
-    await page.goto('http://yuzip.test/index.html?startup&mobileHost=1');
+    await gotoUrl('http://yuzip.test/index.html?startup&mobileHost=1');
     await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
     await initial(['dark','flat','flat','flat']);
     assert(await page.locator('#panel-extract[inert]').count());
@@ -372,7 +417,7 @@ const path = require('node:path');
     await page.click('#pref-navStyle button[data-value="flat"]');
     await page.click('.appearance .fold');
     await page.setViewportSize({width:1280,height:800});
-    await page.goto('http://yuzip.test/index.html?startup&slowHost');
+    await gotoUrl('http://yuzip.test/index.html?startup&slowHost');
     await page.waitForFunction(() => window.reads?.length && document.documentElement.dataset.uiStyle === 'glass');
     await initial(['dark','flat','glass','flat']);
     await page.evaluate(() => {
@@ -383,7 +428,7 @@ const path = require('node:path');
     await page.evaluate(() => localStorage.setItem('com.yu.yuzip.theme','dark'));
     settings.navStyle = 'glass';
     settings.uiStyle = 'flat';
-    await page.goto('http://yuzip.test/index.html?startup&slowHost');
+    await gotoUrl('http://yuzip.test/index.html?startup&slowHost');
     await initial(['dark','flat','glass','flat']);
     assert.equal(await page.evaluate(() => window.themeReads || 0),0);
     await page.evaluate(() => localStorage.removeItem('com.yu.yuzip.theme'));
@@ -405,7 +450,7 @@ const path = require('node:path');
     moduleGate = new Promise(resolve => { releaseModule = resolve; });
     await page.emulateMedia({colorScheme:'dark'});
     // 先等宿主页加载完再启动 iframe，避免 WebKit 截图等待被暂停的子页面加载。
-    await page.goto('http://yuzip.test/host.html');
+    await gotoUrl('http://yuzip.test/host.html');
     await page.locator('iframe').evaluate(el => { el.src = el.dataset.src; });
     await page.waitForFunction(() => {
       const doc = document.querySelector('iframe')?.contentDocument;
@@ -428,7 +473,7 @@ const path = require('node:path');
       try {
         const darkHost = theme === 'light';
         await page.emulateMedia({colorScheme:darkHost ? 'dark' : 'light'});
-        await page.goto('http://yuzip.test/host.html?' + (darkHost ? 'dark&darkScheme' : 'light'));
+        await gotoUrl('http://yuzip.test/host.html?' + (darkHost ? 'dark&darkScheme' : 'light'));
         await page.evaluate(([theme,style]) => {
           localStorage.setItem('com.yu.yuzip.theme',theme);
           localStorage.setItem('com.yu.yuzip.uiStyle',style);
@@ -469,7 +514,7 @@ const path = require('node:path');
       // 设备、iframe 配色声明故意与底色相反。飞牛未响应时就应显示正确的第一帧。
       await page.emulateMedia({colorScheme:theme === 'dark' ? 'light' : 'dark'});
       const previous = await page.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme'));
-      await page.goto('http://yuzip.test/host.html?' + (theme === 'dark' ? 'dark' : 'light&darkScheme'));
+      await gotoUrl('http://yuzip.test/host.html?' + (theme === 'dark' ? 'dark' : 'light&darkScheme'));
       const app = page.frame({name:'app'});
       await app.waitForFunction(() => window.reads?.length);
       assert(await app.isVisible('#theme-toggle'), '等待飞牛主题时应能操作界面');
@@ -480,7 +525,7 @@ const path = require('node:path');
       assert.equal(await app.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme')),theme);
     }
     for (const [query,expected] of [['dark&overlay&darkScheme','light'],['clear','light'],['clear&darkScheme','dark']]) {
-      await page.goto('http://yuzip.test/host.html?' + query);
+      await gotoUrl('http://yuzip.test/host.html?' + query);
       const app = page.frame({name:'app'});
       await app.waitForFunction(() => !!window.firstFrame);
       assert.equal(await app.evaluate(() => window.firstFrame[0]),expected,query);
@@ -518,7 +563,7 @@ const path = require('node:path');
         </div>`;
       let releaseFn;
       moduleGate = new Promise(resolve => { releaseFn = resolve; });
-      await page.goto('http://yuzip.test/fnos.html',{waitUntil:'commit'});
+      await gotoUrl('http://yuzip.test/fnos.html',{waitUntil:'commit'});
       await page.waitForFunction(() => document.querySelector('iframe')?.contentDocument?.documentElement?.dataset.starting === 'frame');
       const app = page.frame({name:'app'});
       // 模块与外部样式未就绪时，透明 iframe 保持 normal，不跟随系统深色补黑底或跟随系统浅色补白底。
@@ -540,7 +585,7 @@ const path = require('node:path');
     for (const [body, wrapper] of [['',''], ['theme-mode="auto"','trim-ui__app-layout--window']]) {
       desktop = `<!doctype html><body ${body}><div class="${wrapper}">
         <iframe name="app" src="index.html?startup&mobileHost=1&slowHost"></iframe></div></body>`;
-      await page.goto('http://yuzip.test/fnos.html');
+      await gotoUrl('http://yuzip.test/fnos.html');
       const app = page.frame({name:'app'});
       await app.waitForFunction(() => !!window.firstFrame && window.reads?.length);
       assert.equal(await app.evaluate(() => window.firstFrame[0]),'dark','应保留已确认的深色主题');
@@ -552,7 +597,7 @@ const path = require('node:path');
       await page.emulateMedia({colorScheme:actual});
       await page.evaluate(value => localStorage.setItem('com.yu.yuzip.hostTheme',value),cached);
       moduleGate = new Promise(resolve => { releaseModule = resolve; });
-      await page.goto('http://yuzip.test/index.html?startup&mobileHost=1&slowHost',{waitUntil:'commit'});
+      await gotoUrl('http://yuzip.test/index.html?startup&mobileHost=1&slowHost',{waitUntil:'commit'});
       await page.waitForFunction(() => document.querySelector('link[rel=stylesheet]')?.sheet &&
         document.documentElement.dataset.starting === 'window');
       assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme),cached);
@@ -565,7 +610,7 @@ const path = require('node:path');
     }
     await page.route('http://other.test/mobile.html', r => r.fulfill({contentType:'text/html',
       body:'<body theme-mode="dark"><iframe name="app" src="http://yuzip.test/index.html?startup&mobileHost=1&slowHost"></iframe>'}));
-    await page.goto('http://other.test/mobile.html');
+    await gotoUrl('http://other.test/mobile.html');
     const isolated = page.frame({name:'app'});
     await isolated.waitForFunction(() => !!window.firstFrame && window.reads?.length);
     assert(await isolated.evaluate(() => window.parent !== window &&
@@ -573,13 +618,13 @@ const path = require('node:path');
     await isolated.evaluate(() => window.reads.forEach(resolve => resolve({theme:'dark'})));
     await isolated.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
     console.log('PASS standalone mobile startup, slow SDK and cross-origin iframe');
-    await page.goto('http://yuzip.test/index.html?startup&standalone&noHost');
+    await gotoUrl('http://yuzip.test/index.html?startup&standalone&noHost');
     await page.waitForFunction(() => !!window.firstFrame);
     assert.equal(await page.evaluate(() => !!window.subscribed),false,'独立网页不能订阅宿主事件');
     // 在配置加载中点进任务页，账号就绪前不能拉取监控，之后无需切页即可看到列表。
     const previousLists = downloadLists;
     configGate = new Promise(resolve => { releaseConfig = resolve; });
-    await page.goto('http://yuzip.test/index.html?startup&mobileHost=1&slowHost');
+    await gotoUrl('http://yuzip.test/index.html?startup&mobileHost=1&slowHost');
     await page.click('#tab-tasks');
     assert.equal(await page.locator('#panel-tasks[inert]').count(),1);
     assert.equal(downloadLists,previousLists);
@@ -590,7 +635,7 @@ const path = require('node:path');
     assert.equal(downloadLists,previousLists+1);
     assert.equal(await page.locator('#panel-tasks[inert]').count(),0);
     // 外层为红色，只用于首帧；飞牛返回浅色时以飞牛为准。
-    await page.goto('http://yuzip.test/host.html');
+    await gotoUrl('http://yuzip.test/host.html');
     const frame = page.frame({name:'app'});
     await frame.waitForFunction(() => window.reads?.length);
     await frame.waitForFunction(() => !!window.firstFrame);
@@ -616,7 +661,7 @@ const path = require('node:path');
     }
     failConfig = true;
     const readsBefore = [configReads,rootReads];
-    await page.goto('http://yuzip.test/index.html?startup&noHost');
+    await gotoUrl('http://yuzip.test/index.html?startup&noHost');
     await initial(['light','flat','glass','flat']);
     await page.waitForSelector('#config-retry:visible');
     assert(await page.locator('#panel-extract[inert]').count());
@@ -634,7 +679,7 @@ const path = require('node:path');
     delete settings.uiStyle;
     await page.setViewportSize({width:390,height:844});
     console.log('PASS static first frame, slow/failed config, retry, migration, browser styles, theme and iframe gutter');
-    await page.goto('http://yuzip.test/index.html',{waitUntil:'networkidle'});
+    await gotoUrl('http://yuzip.test/index.html',{waitUntil:'networkidle'});
     const mode = () => page.locator('html').getAttribute('data-theme');
     assert.equal(await mode(),'dark');
     await page.evaluate(() => window.change(window.mode='light'));
@@ -642,7 +687,7 @@ const path = require('node:path');
     await page.click('#theme-toggle');
     assert.equal(await mode(),'dark');
     await page.click('#theme-toggle');
-    await page.reload({waitUntil:'networkidle'});
+    await reloadPage({waitUntil:'networkidle'});
     assert.equal(await mode(),'light');
     await page.click('#theme-toggle');
     assert.equal(await mode(),'dark');
@@ -764,7 +809,7 @@ const path = require('node:path');
     }
     await page.click('#pref-navStyle button[data-value="glass"]');
     await page.waitForFunction(() => document.querySelector('#appearance-state').textContent.includes('已保存在此浏览器'));
-    await page.reload({waitUntil:'networkidle'});
+    await reloadPage({waitUntil:'networkidle'});
     assert.deepEqual(await appearance(),[true,false]);
     await page.click('#tab-settings');
     await page.evaluate(() => {
@@ -802,7 +847,7 @@ const path = require('node:path');
     assert(await page.isVisible('#pref-defaultPolicy'));
     assert(await page.isHidden('.defaults .fold-summary'));
     await page.setViewportSize({width:390,height:844});
-    await page.goto('http://yuzip.test/index.html?path=/vol1/1000/pick.zip',{waitUntil:'networkidle'});
+    await gotoUrl('http://yuzip.test/index.html?path=/vol1/1000/pick.zip',{waitUntil:'networkidle'});
     await page.waitForSelector('.tree-row');
     assert(await page.locator('.tree-row').count() < 100);
     assert.equal(await page.inputValue('#archive-fmt'),'zip');
@@ -831,7 +876,7 @@ const path = require('node:path');
     assert(!('members' in submitted));
     paged = true;
     await page.setViewportSize({width:390,height:844});
-    await page.goto('http://yuzip.test/index.html?path=/vol1/1000/big.zip',{waitUntil:'networkidle'});
+    await gotoUrl('http://yuzip.test/index.html?path=/vol1/1000/big.zip',{waitUntil:'networkidle'});
     await page.click('#page-next');
     await page.waitForFunction(() => document.querySelector('#page-range').textContent.startsWith('201'));
     await page.locator('.tree-row input').first().uncheck();
@@ -866,7 +911,7 @@ const path = require('node:path');
     });
     // 明确从浅色切换到深色，独立于前面的首屏用例最终使用的设备外观。
     await page.emulateMedia({colorScheme:'light'});
-    await page.goto('http://yuzip.test/index.html?mobileHost=1',{waitUntil:'networkidle'});
+    await gotoUrl('http://yuzip.test/index.html?mobileHost=1',{waitUntil:'networkidle'});
     assert.equal(await mode(),'dark');
     assert.equal(await page.evaluate(() => !!window.subscribed),false,'App 内嵌页不能订阅宿主事件');
     const beforeSwitch = await page.evaluate(() => { window.mode='light'; return window.themeReads; });
@@ -1048,11 +1093,11 @@ const path = require('node:path');
     grants.clear(); admin = false;
     await page.click('#grant-refresh');
     await page.waitForSelector('#grant-list button',{state:'detached'});
-    await page.goto('http://yuzip.test/index.html?path=/vol1/u/来自文件管理器/doc.zip',{waitUntil:'networkidle'});
+    await gotoUrl('http://yuzip.test/index.html?path=/vol1/u/来自文件管理器/doc.zip',{waitUntil:'networkidle'});
     assert.equal(asked.at(-1),'/vol1/u/来自文件管理器');
     assert(!asked.includes('/vol1/u/来自文件管理器/doc.zip'));
     assert.match(await page.textContent('#extract-chips'),/doc.zip/);
-    await page.goto('http://yuzip.test/index.html?path=/vol1/u/拒绝/doc.zip',{waitUntil:'networkidle'});
+    await gotoUrl('http://yuzip.test/index.html?path=/vol1/u/拒绝/doc.zip',{waitUntil:'networkidle'});
     assert.equal(await page.textContent('#extract-chips'),'');
     assert.match(await page.textContent('#toast'),/未获得授权，已取消授权/);
     await page.fill('#open-path','/vol1/手输/in.zip');
@@ -1142,7 +1187,31 @@ const path = require('node:path');
     assert.equal(await page.locator('#download-alert').count(),0);
     assert.equal(await page.locator('#download-diagnostics').count(),0);
     assert.equal(await page.locator('#download-diagnose-baidu').count(),0);
-    await page.click('#download-test-fnos');
+    // 检测请求进行中保留已有提示、报告和列表位置，不清空导致闪烁/跳动。
+    let releaseProbe;
+    probeHold = new Promise(resolve => { releaseProbe = resolve; });
+    const probeReached = new Promise(resolve => { probeHit = resolve; });
+    const clickingFnos = page.click('#download-test-fnos');
+    await probeReached;
+    const snapshotProbe = () => page.evaluate(() => {
+      const notice = document.getElementById('download-notice');
+      const report = document.getElementById('download-report');
+      const list = document.getElementById('download-list');
+      return {notice:notice.textContent, report:report.textContent,
+        noticeHeight:Math.round(notice.getBoundingClientRect().height),
+        reportHeight:Math.round(report.getBoundingClientRect().height),
+        listTop:Math.round(list.getBoundingClientRect().top)};
+    });
+    const probeBefore = await snapshotProbe();
+    assert.match(probeBefore.notice, /返回 7 条/);
+    assert.match(probeBefore.report, /完成列表 · 共 7 条/);
+    assert(probeBefore.noticeHeight > 0 && probeBefore.reportHeight > 0);
+    await page.waitForTimeout(120);
+    assert.deepEqual(await snapshotProbe(), probeBefore, '检测请求期间不应清空提示/报告或移动列表');
+    releaseProbe();
+    probeHold = null;
+    probeHit = null;
+    await clickingFnos;
     await page.waitForFunction(() => document.querySelector('#download-notice').textContent.includes('任务列表 2 条'));
     assert.match(await page.textContent('#download-report'), /state=error 1 条[\s\S]*可读取压缩包 1 个/);
     assert.equal(await page.isVisible('#download-interval-row'),true);
@@ -1261,21 +1330,29 @@ const path = require('node:path');
     await page.locator('#download-list article').first().getByText('补查历史').click();
     await page.waitForSelector('#download-history-modal:visible');
     assert.equal(await page.isVisible('#size-confirm-modal'),false);
-    assert.match(await page.textContent('#download-history-report'), /飞牛下载中心 · 发现 1 个可添加的压缩包[\s\S]*共 1 个可添加的压缩包/);
-    assert.doesNotMatch(await page.textContent('#download-history-report'), /任务列表|文件核对|字段可用性|state=/);
-    assert.equal(await page.locator('#download-history-list input[type=checkbox]').count(),1);
-    assert.match(await page.textContent('#download-history-list'), /待补查\.zip/);
-    const historyBox = await page.locator('#download-history-list .history-item').boundingBox();
-    const checkBox = await page.locator('#download-history-list .history-item input[type=checkbox]').boundingBox();
-    const pathBox = await page.locator('#download-history-list .history-item .history-path').boundingBox();
+    assert.match(await page.textContent('#download-history-report'), /飞牛下载中心 · 发现 2 个可添加的压缩包[\s\S]*共 2 个可添加的压缩包.*按当前监控策略处理/);
+    assert.doesNotMatch(await page.textContent('#download-history-report'), /保留原包，重名自动另存|任务列表|文件核对|字段可用性|state=/);
+    assert.equal(await page.locator('#download-history-list input[type=checkbox]').count(),2);
+    assert(await page.locator('#download-history-list input[type=checkbox]').evaluateAll(els => els.every(el => el.checked)),
+      '打开补查历史时默认全选');
+    assert.equal(await page.isVisible('#download-history-tools'), true);
+    assert.equal(await page.textContent('#download-history-select-all'), '全选');
+    assert.equal(await page.textContent('#download-history-select-none'), '取消全选');
+    assert.match(await page.textContent('#download-history-list'), /待补查\.zip[\s\S]*待补查2\.zip/);
+    const historyBox = await page.locator('#download-history-list .history-item').first().boundingBox();
+    const checkBox = await page.locator('#download-history-list .history-item input[type=checkbox]').first().boundingBox();
+    const pathBox = await page.locator('#download-history-list .history-item .history-path').first().boundingBox();
     assert(pathBox.x > checkBox.x && pathBox.y < checkBox.y + checkBox.height,
       '补查历史的选择框与路径应在同一行');
     assert(historyBox.height < 48, '补查历史条目不应因选择框换行而增高');
     assert.equal(historyAdded.length,0);
-    await page.uncheck('#download-history-list input[type=checkbox]');
+    await page.click('#download-history-select-none');
+    assert(await page.locator('#download-history-list input[type=checkbox]').evaluateAll(els => els.every(el => !el.checked)));
     await page.click('#download-history-ok');
     assert.match(await page.textContent('#download-history-error'), /请选择/);
-    await page.check('#download-history-list input[type=checkbox]');
+    await page.click('#download-history-select-all');
+    assert(await page.locator('#download-history-list input[type=checkbox]').evaluateAll(els => els.every(el => el.checked)));
+    await page.locator('#download-history-list input[type=checkbox]').nth(1).uncheck();
     await page.click('#download-history-ok');
     await page.waitForSelector('#download-history-modal',{state:'hidden'});
     assert.equal(historyAdded.length,1);
@@ -1370,7 +1447,7 @@ const path = require('node:path');
     ];
     for (const mobile of [false,true]) {
       await page.setViewportSize({width:mobile ? 390 : 1366,height:820});
-      await page.goto('http://yuzip.test/index.html' + (mobile ? '?mobileHost=1' : ''),{waitUntil:'networkidle'});
+      await gotoUrl('http://yuzip.test/index.html' + (mobile ? '?mobileHost=1' : ''),{waitUntil:'networkidle'});
       await page.click('#tab-tasks');
       const unpack = page.locator('[data-id=unpack] .open-folder');
       const pack = page.locator('[data-id=pack] .open-folder');
@@ -1389,7 +1466,7 @@ const path = require('node:path');
 
     // 首次进入设置页不再因密码库/授权晚到而整体下移；批量解压时嵌套选项紧跟外层开关并同列排列。
     await page.setViewportSize({width:1366,height:820});
-    await page.goto('http://yuzip.test/index.html',{waitUntil:'networkidle'});
+    await gotoUrl('http://yuzip.test/index.html',{waitUntil:'networkidle'});
     await page.waitForFunction(() => document.getElementById('vault-count').textContent === '1 / 200' &&
       !document.getElementById('grant-add').disabled);
     await page.click('#tab-settings');
@@ -1422,7 +1499,7 @@ const path = require('node:path');
     const pending = {id:'outer',kind:'extract',title:'外包',done:true,ok:true,clearable:false,state:'settling'};
     const waiting = {kind:'extract',done:true,ok:false,state:'waiting'};
     taskRows = [pending,{...waiting,id:'password',needPassword:true}];
-    await page.goto('http://yuzip.test/index.html',{waitUntil:'networkidle'});
+    await gotoUrl('http://yuzip.test/index.html',{waitUntil:'networkidle'});
     await page.waitForSelector('#pwd-modal:visible');
     await page.click('#pwd-cancel');
     const outer = page.locator('[data-id=outer] .task-status');
@@ -1433,7 +1510,7 @@ const path = require('node:path');
     taskRows = [{...waiting,id:'size',needConfirm:true,error:'体积超限'}];
     recovered = false;
     failConfirmOnce = true;
-    await page.reload({waitUntil:'networkidle'});
+    await reloadPage({waitUntil:'networkidle'});
     await checkConfirmation('体积超限提醒','继续解压',true);
     // 在超限窗口尚未关闭时排入普通确认，消息、按钮和说明都要随队列切换。
     await page.locator('#restore-list button').evaluate(btn => btn.click());
@@ -1466,7 +1543,7 @@ const path = require('node:path');
     );
     vaultCalls.length = 0;
     await page.click('#tab-extract');
-    await page.goto('http://yuzip.test/index.html',{waitUntil:'networkidle'});
+    await gotoUrl('http://yuzip.test/index.html',{waitUntil:'networkidle'});
     await page.waitForFunction(n => document.getElementById('vault-count').textContent === n + ' / 200',vaultDb.length);
     if (await page.isVisible('#pwd-modal')) await page.click('#pwd-cancel');
     await page.click('#tab-settings');

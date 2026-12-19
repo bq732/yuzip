@@ -10,7 +10,7 @@ function setup() {
   const ctx = vm.createContext({
     URLSearchParams, location: { search: '' },
     $: id => elements[id] ||= { value: '', dataset: {}, classList: { toggle() {} },
-      querySelectorAll: () => [], addEventListener() {} },
+      querySelectorAll: () => [], addEventListener() {}, setAttribute() {} },
     document: { querySelectorAll: () => [], addEventListener() {}, hidden: false },
     cfg: { settings: { autoStartFromOpen: true } },
     listing: null, sessionPassword: '', sessionPasswordPath: '',

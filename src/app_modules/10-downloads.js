@@ -15,11 +15,9 @@ let downloadPollTimer = null;
 let downloadPollInFlight = false;
 
 function applyDownloadCollapsed() {
-  const body = $('download-body'), toggle = $('download-toggle');
-  if (!body || !toggle) return;
-  body.hidden = downloadCollapsed;
-  toggle.textContent = downloadCollapsed ? '展开' : '收起';
-  if (typeof toggle.setAttribute === 'function') toggle.setAttribute('aria-expanded', String(!downloadCollapsed));
+  $('download-body').hidden = downloadCollapsed;
+  $('download-toggle').textContent = downloadCollapsed ? '展开' : '收起';
+  $('download-toggle').setAttribute('aria-expanded', String(!downloadCollapsed));
 }
 
 function sameDownloadProviders(a, b) {
@@ -105,6 +103,7 @@ function openHistoryModal(ruleId, preview) {
   list.replaceChildren();
   const items = downloadHistoryPreview.candidates || [];
   list.hidden = !items.length;
+  $('download-history-tools').hidden = !items.length;
   $('download-history-error').textContent = '';
   for (const item of items) {
     const row = document.createElement('label');
@@ -123,6 +122,11 @@ function openHistoryModal(ruleId, preview) {
   ok.disabled = false;
   $('download-history-cancel').textContent = items.length ? '取消' : '关闭';
   openModal('download-history-modal', items.length ? '#download-history-ok' : '#download-history-cancel');
+}
+
+function setHistorySelection(checked) {
+  for (const box of $('download-history-list').querySelectorAll('input[type=checkbox]')) box.checked = checked;
+  $('download-history-error').textContent = '';
 }
 
 function selectedDownloadProviders() {
@@ -366,9 +370,11 @@ async function refreshDownloads(request = {action:'list'}, rule) {
   const panel = $('download-panel');
   panel.setAttribute('aria-busy','true');
   const notice = $('download-notice');
-  notice.textContent = '';
-  notice.classList.remove('download-error');
   const action = request.action;
+  if (action !== 'probe' && action !== 'interval') {
+    notice.textContent = '';
+    notice.classList.remove('download-error');
+  }
   try {
     if (action === 'save') {
       const config = downloadConfig();
@@ -414,12 +420,16 @@ async function refreshDownloads(request = {action:'list'}, rule) {
     }
     renderDownloads(result);
     if (action === 'probe') {
+      notice.classList.remove('download-error');
       notice.textContent = (result.probeSummary ||
         downloadNames[request.provider] + '连接正常，读取到 ' + result.probeCount + ' 条已完成记录') +
         '。检测不会触发解压。';
       $('download-report').textContent = result.probeReport || '';
     }
-    if (action === 'interval') notice.textContent = '检查间隔已保存';
+    if (action === 'interval') {
+      notice.classList.remove('download-error');
+      notice.textContent = '检查间隔已保存';
+    }
     if (action === 'check') startMonitor(true);
     if (action === 'save') notice.textContent = '目录权限已确认，监控配置已保存';
   } catch (e) {
@@ -460,6 +470,8 @@ for (const provider of Object.keys(downloadNames)) {
   $('download-test-' + provider).onclick = () => refreshDownloads({action:'probe',provider});
 }
 $('download-history-cancel').onclick = () => { if (!downloadHistoryBusy) closeHistoryModal(); };
+$('download-history-select-all').onclick = () => setHistorySelection(true);
+$('download-history-select-none').onclick = () => setHistorySelection(false);
 $('download-history-ok').onclick = async () => {
   if (downloadHistoryBusy || !downloadHistoryPreview || !downloadHistoryRule) return;
   const ids = [...$('download-history-list').querySelectorAll('input[type=checkbox]:checked')].map(el => el.value);

@@ -454,6 +454,8 @@ class DownloadTest(unittest.TestCase):
             self.assertTrue(preview["token"])
             self.assertEqual([c["path"] for c in preview["candidates"]], [str(self.source / "old.zip")])
             self.assertTrue(any("飞牛下载中心 · 发现 1 个可添加的压缩包" in line for line in preview["lines"]))
+            self.assertIn("按当前监控策略处理（独立设置；原包解压成功后删除；同名文件覆盖；BT 做种：解压并保留原包）",
+                          preview["lines"][-1])
             self.assertFalse(any("文件核对" in line or "任务列表" in line or "state=" in line
                                  for line in preview["lines"]))
             result = self.action("history_add", id=rid, token=preview["token"],
@@ -461,8 +463,9 @@ class DownloadTest(unittest.TestCase):
             self.assertEqual((result["added"], result["already"]), (1, 0))
             submit.assert_called_once()
             params = submit.call_args.args[2]
-            self.assertTrue(params["options"]["keepOriginal"] and params["autoRename"])
-            self.assertFalse(params["overwrite"])
+            self.assertFalse(params["options"]["keepOriginal"])
+            self.assertFalse(params["autoRename"])
+            self.assertTrue(params["overwrite"])
             again = self.action("history", id=rid)["history"]
             self.assertEqual(again["candidates"], [])
             self.assertEqual(again["token"], "")
@@ -1270,6 +1273,8 @@ class DownloadTest(unittest.TestCase):
             submit.assert_not_called()
             self.assertEqual(len(preview["candidates"]), 2)
             self.assertIn("共 2 个可添加的压缩包", preview["lines"][-1])
+            self.assertIn("按当前监控策略处理", preview["lines"][-1])
+            self.assertNotIn("保留原包，重名自动另存", preview["lines"][-1])
             self.assertTrue(any("发现 2 个可添加的压缩包" in line for line in preview["lines"]))
             self.assertFalse(any("任务列表" in line or "文件核对" in line or "字段可用性" in line
                                  for line in preview["lines"]))
@@ -1286,6 +1291,49 @@ class DownloadTest(unittest.TestCase):
                 self.action("history_add", id=rid, token=remaining["token"], ids=[])
             with self.assertRaisesRegex(ValueError, "无效"):
                 self.action("history_add", id=rid, token=remaining["token"], ids=["bad"])
+
+    def test_history_follows_monitor_policy_and_seeding(self):
+        rid = self.action("save", provider="fnos", source=str(self.source), dest=str(self.output),
+                          followGlobal=False, deleteOriginal=True, seedPolicy="normal",
+                          options={"defaultPolicy": "overwrite"})["rules"][0]["id"]
+        path = self.archive(self.source, "policy.zip")
+        self.report(path)
+        with patch.object(jobs, "submit_job") as submit:
+            preview = self.action("history", id=rid)["history"]
+            self.assertIn("按当前监控策略处理（独立设置；原包解压成功后删除；同名文件覆盖；"
+                          "BT 做种：解压并按监控的删除原包设置）", preview["lines"][-1])
+            result = self.action("history_add", id=rid, token=preview["token"], ids=["0"])
+            self.assertEqual(result["added"], 1)
+            params = submit.call_args.args[2]
+            self.assertFalse(params["options"]["keepOriginal"])
+            self.assertTrue(params["overwrite"])
+            self.assertFalse(params["autoRename"])
+
+        rid2 = self.action("save", provider="fnos", source=str(self.sub), dest=str(self.output),
+                           followGlobal=False, deleteOriginal=True, seedPolicy="keep",
+                           options={"defaultPolicy": "skip"})["rules"][-1]["id"]
+        seeding = self.archive(self.sub, "seeding.zip")
+        self.report(seeding, state="seeding")
+        with patch.object(jobs, "submit_job") as submit:
+            preview = self.action("history", id=rid2)["history"]
+            self.assertIn("按当前监控策略处理（独立设置；原包解压成功后删除；同名文件跳过；"
+                          "BT 做种：解压并保留原包）", preview["lines"][-1])
+            self.assertEqual(len(preview["candidates"]), 1)
+            self.action("history_add", id=rid2, token=preview["token"], ids=["0"])
+            params = submit.call_args.args[2]
+            self.assertTrue(params["options"]["keepOriginal"])
+            self.assertFalse(params["autoRename"])
+            self.assertFalse(params["overwrite"])
+
+    def test_history_skip_seeding_policy_excludes_candidates(self):
+        rid = self.action("save", provider="fnos", source=str(self.source), dest=str(self.output),
+                          followGlobal=False, seedPolicy="skip")["rules"][0]["id"]
+        self.report(self.archive(self.source, "seeding.zip"), state="stalledUP")
+        preview = self.action("history", id=rid)["history"]
+        self.assertEqual(preview["candidates"], [])
+        self.assertEqual(preview["token"], "")
+        self.assertTrue(any("等待做种完成后再处理" in line for line in preview["lines"]))
+        self.assertIn("没有可添加的压缩包", preview["lines"][-1])
 
     def test_provider_error_lines_separate(self):
         rid = self.action("save", source=str(self.source), dest=str(self.output),

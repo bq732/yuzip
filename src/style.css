@@ -1122,6 +1122,8 @@ input[type=checkbox]{accent-color:#1869e3}
 #download-panel .card-head .path-row{gap:8px}
 .history-box{width:min(560px,100%)}
 #download-history-report{white-space:pre-wrap;margin:0;max-height:min(30vh,220px);overflow:auto}
+.history-tools{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.history-tools[hidden]{display:none}
 .history-list{display:flex;flex-direction:column;max-height:min(38vh,320px);overflow:auto;border:1px solid var(--line);border-radius:8px}
 .history-list[hidden]{display:none}
 .history-item{display:flex;flex-direction:row;align-items:flex-start;gap:8px;padding:8px 10px;border-top:1px solid var(--line);font-size:13px;line-height:1.45;min-width:0}
