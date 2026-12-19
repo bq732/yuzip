@@ -19,6 +19,13 @@ def _clearable(job):
             and not result.get("originalDeferred") and not job.get("_nested_retry"))
 
 
+def _failed_retryable(job):
+    """失败任务保留了提交参数时允许直接重试（如磁盘空间不足、权限或冲突处理后）。"""
+    return bool(job.get("done") and not job.get("ok") and not job.get("cancelled")
+                and not job.get("interrupted") and not job.get("needPassword")
+                and not job.get("needConfirm") and job.get("params") is not None)
+
+
 def sweep_jobs():
     now = time.time()
     with _yz_core.JOBS_LOCK:
@@ -123,7 +130,8 @@ def _history_maintenance():
 def _job_summary(job):
     result = job.get("result")
     return {"id": job["id"], "kind": job["kind"], "title": job["title"],
-            "retryable": bool(job.get("needPassword") or job.get("needConfirm") or job.get("_nested_retry")),
+            "retryable": bool(job.get("needPassword") or job.get("needConfirm")
+                              or job.get("_nested_retry") or _failed_retryable(job)),
             "errorCode": job.get("errorCode"),
             "state": _job_state(job), "errorType": job.get("errorType"),
             "expiresAt": ((job.get("finished") or 0) + _yz_core.JOB_KEEP_SECONDS
@@ -231,6 +239,10 @@ def worker(jid, fn, params):
         _yz_batch._finish_batch_job(job)
         _yz_core._job_update(job, error="任务已取消", done=True, finished=time.time(),
                     proc=None, procs=[])
+        with _yz_core.JOBS_LOCK:
+            if job.pop("_remove_record", False):
+                _yz_core.JOBS.pop(job.get("id"), None)
+        _activity.set()
         return
     started = time.monotonic()
     try:
@@ -261,13 +273,21 @@ def worker(jid, fn, params):
         _yz_core._job_update(job, runSeconds=round(time.monotonic() - started, 3))
         _yz_acl._release_space(job)
         _yz_core._job_pop(job, "_slot")
-        if not (job.get("needPassword") or job.get("needConfirm")):
+        # 保留失败任务参数，供「重试」按钮直接重提；成功或主动取消的任务不再保留。
+        keep_params = bool(job.get("needPassword") or job.get("needConfirm")
+                           or (not job.get("ok") and not job.get("cancelled")
+                               and not job.get("interrupted")))
+        if not keep_params:
             _yz_core._job_pop(job, "params")
         _yz_core._job_pop(job, "_partial_cleanup")
         _yz_batch._finish_batch_job(job)
         _yz_core._job_update(job, done=True, finished=time.time(), proc=None, procs=[])
         _yz_archive._release_claim(_yz_core._job_pop(job, "_claim"))
         _yz_vault._unlink_many_quiet(_yz_core._job_pop(job, "tempfiles", []))
+        with _yz_core.JOBS_LOCK:
+            if job.pop("_remove_record", False):
+                _yz_core.JOBS.pop(job.get("id"), None)
+        _activity.set()
 
 _worker_local = threading.local()
 _slot_changed = threading.Condition(_yz_core.PARALLEL_LOCK)

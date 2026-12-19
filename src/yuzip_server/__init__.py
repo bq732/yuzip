@@ -505,6 +505,7 @@ for _name, _names in {
         '_sweep_journal',
         '_terminate_job_procs',
         'main',
+        'retry_failed_job',
         'retry_job_with_password',
         'sweep_stale_tempfiles',
     ),
