@@ -471,16 +471,18 @@ def _baidu_path(value, name):
     return candidate
 
 
-def _baidu_file(row):
+_FOLDER_SCAN_LIMIT = 50000
+
+
+def _baidu_row_path(row):
+    """从完成列表行拼出唯一本地路径；格式异常的非归档记录静默忽略。"""
     name = row.get("name")
-    formal = _archive_name(name)
     if not isinstance(name, str) or not name:
         return None
+    formal = _archive_name(name)
     if "/" in name:
         if formal:
             raise ValueError("百度文件名无法与完整 NAS 路径核对")
-        return None
-    if not formal and not _content_candidate_name(name):
         return None
     try:
         paths = {p for p in (_baidu_path(row.get("savePath"), name),
@@ -493,7 +495,16 @@ def _baidu_file(row):
         if formal:
             raise ValueError("百度网盘未提供唯一、与文件名一致的完整 NAS 文件路径")
         return None
-    path = paths.pop()
+    return paths.pop(), name, formal
+
+
+def _baidu_file(row):
+    target = _baidu_row_path(row)
+    if not target:
+        return None
+    path, name, formal = target
+    if not formal and not _content_candidate_name(name):
+        return None
     if not formal and not _content_archive(path, name):
         return None
     size = _download_number(row.get("size"))
@@ -502,9 +513,69 @@ def _baidu_file(row):
     return path, size
 
 
+def _folder_archive_files(folder):
+    """下载记录明确指向本地文件夹时，列出其中可识别的压缩包文件。
+    不跟随符号链接，跳过隐藏项和分卷/容器文档，限量避免异常目录拖慢检查。"""
+    found = []
+    stack = [(folder, 0)]
+    seen = 0
+    while stack:
+        current, depth = stack.pop()
+        try:
+            entries = sorted(os.scandir(current), key=lambda entry: entry.name)
+        except OSError:
+            if current == folder:
+                raise ValueError("下载文件夹无法读取，请检查权限") from None
+            continue
+        dirs = []
+        for entry in entries:
+            seen += 1
+            if seen > _FOLDER_SCAN_LIMIT:
+                raise ValueError("下载文件夹内容过多，请缩小监控范围或手动解压")
+            if entry.name.startswith("."):
+                continue
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if depth < 32:
+                        dirs.append((entry.path, depth + 1))
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                formal = _archive_name(entry.name)
+                if not formal:
+                    if not _content_candidate_name(entry.name):
+                        continue
+                    if not _content_archive(entry.path, entry.name):
+                        continue
+                size = entry.stat(follow_symlinks=False).st_size
+                if size <= 0:
+                    continue
+                found.append((entry.path, size))
+            except OSError:
+                continue
+        stack.extend(reversed(dirs))
+    found.sort()
+    return found
+
+
 def _baidu_files(uid, row):
-    # 完成列表行已给出 name、targetPath/savePath 和 size，直接核对唯一文件。
+    # 完成列表行已给出 name、targetPath/savePath；直接核对唯一文件，
+    # 若它是下载完成的文件夹，则扫描其中可识别的压缩包逐个提交。
     # 真机 task info 的 list 恒为空，不再额外请求任务明细。
+    target = _baidu_row_path(row)
+    if not target:
+        return
+    path, _name, _formal = target
+    try:
+        is_dir = os.path.isdir(path) and not os.path.islink(path)
+    except OSError:
+        is_dir = False
+    if is_dir:
+        for item in _folder_archive_files(path):
+            yield item
+        return
     item = _baidu_file(row)
     if item:
         yield item
@@ -538,7 +609,7 @@ def _fnos_task_path(row, name):
 
 
 def _fnos_file(row):
-    """按下载中心任务列表给出的保存目录、文件名和大小核对唯一文件，不扫描目录。"""
+    """按下载中心任务列表给出的保存目录、文件名和大小核对唯一文件。"""
     name = row.get("name")
     formal = _archive_name(name)
     if not formal and (not isinstance(name, str) or not name or "\0" in name or "\\" in name
@@ -560,8 +631,35 @@ def _fnos_file(row):
     return path, size
 
 
+def _fnos_files(row):
+    """下载中心任务（含 BT 多文件/文件夹）指向本地文件夹时，扫描其中可识别的压缩包；普通文件仍按原方式核对。"""
+    name = row.get("name")
+    formal = _archive_name(name)
+    path = None
+    if formal or (isinstance(name, str) and name and "\0" not in name and "\\" not in name
+                  and name not in (".", "..")):
+        try:
+            path = _fnos_task_path(row, name)
+        except ValueError:
+            if formal:
+                raise
+            path = None
+    if path:
+        try:
+            is_dir = os.path.isdir(path) and not os.path.islink(path)
+        except OSError:
+            is_dir = False
+        if is_dir:
+            for item in _folder_archive_files(path):
+                yield item
+            return
+    item = _fnos_file(row)
+    if item:
+        yield item
+
+
 def completed_files(uid, provider, row):
-    """只使用下载器明确给出的完成记录。无完整路径时禁止扫描目录、匹配同名文件或猜测路径。"""
+    """只使用下载器明确给出的完成记录。无完整路径时禁止猜测路径；明确指向的下载文件夹扫描其内容。"""
     if provider == "baidu":
         yield from _baidu_files(uid, row)
         return
@@ -571,9 +669,7 @@ def completed_files(uid, provider, row):
             or _download_number(row.get("completion_time")) <= 0
             or str(row.get("error_code") or 0) != "0" or row.get("error_message")):
         raise ValueError("下载中心任务未确认完成")
-    item = _fnos_file(row)
-    if item:
-        yield item
+    yield from _fnos_files(row)
 
 
 def _within_roots(path, roots):

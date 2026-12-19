@@ -115,7 +115,7 @@ jobs:
       - name: 回归测试
         env:
           YUZIP_DEV_NO_ACL: '1'
-          EXPECTED_REGRESS: '239'
+          EXPECTED_REGRESS: '241'
           SKIP_MAX: '5'
           YUZIP_TMP: /tmp/yuzip-ci
         run: |
@@ -145,7 +145,7 @@ jobs:
         env:
           YUZIP_DEV_NO_ACL: '1'
           YUZIP_FEATURE_TMP: /tmp/yuzip-ci-features
-          EXPECTED_FEATURES: '93'
+          EXPECTED_FEATURES: '94'
         run: |
           set -euo pipefail
           python3 tools/tests-features.py | tee /tmp/features.out

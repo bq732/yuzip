@@ -2239,6 +2239,24 @@ def _cancel_budget():
     with patch.dict(os.environ,{"YUZIP_PARALLEL_ADMINS":"8023"}), patch.object(server,"_dev_no_acl",return_value=False):
         _new_api("parallel",dict(action="set",max=10,uid=8023),8022,403)
         assert http_server._can_set_parallel("8023")
+        # 飞牛管理员由网关注入的 X-Trim-Isadmin 头确认，不依赖 uid 0 或环境变量名单。
+        old_max = server.job_queue_info()["max"]
+        with patch.object(server, "PARALLEL_FILE", ROOT + "/var/parallel.json"):
+            h = _FakeHandler("/api/parallel", {"action": "set", "max": 7}, "8022")
+            server.Handler.do_POST(h)
+            assert h.code == 403, h.response_json()
+            h = _FakeHandler("/api/parallel", {"action": "set", "max": 7}, "8022")
+            h.headers["X-Trim-Isadmin"] = "true"
+            server.Handler.do_POST(h)
+            assert h.code == 200 and h.response_json()["max"] == 7, h.response_json()
+            g = _FakeHandler("/api/config", uid="8022")
+            server.Handler.do_GET(g)
+            assert g.response_json()["canSetParallel"] is False, g.response_json().get("canSetParallel")
+            g = _FakeHandler("/api/config", uid="8022")
+            g.headers["X-Trim-Isadmin"] = "true"
+            server.Handler.do_GET(g)
+            assert g.response_json()["canSetParallel"] is True, g.response_json().get("canSetParallel")
+            server.set_parallel(old_max)
     _new_api("settings",dict(foldedSettings=7))
     assert server.get_settings(8022)["foldedSettings"] == 7 and server.get_settings(8023)["foldedSettings"] == 24
 check("precheck cancellation, concurrency permission and fold isolation",_cancel_budget)
@@ -2444,6 +2462,38 @@ def _delete_permissions():
 
 check("single file ACL, file replacement, isolation and legacy grants", _file_grants)
 check("original write and delete permissions before extraction and before removal", _delete_permissions)
+
+
+def _split_original_cleanup():
+    """分卷压缩包解压成功后删除原始压缩包应清理整组 001/002…，无法确认边界时整组保留。"""
+    uid = 8127
+    for fmt in ("7z", "zip"):
+        base = Path(fresh_dir(ROOT + "/splitdel-" + fmt))
+        base.mkdir(parents=True)
+        src = base / "data.bin"
+        src.write_bytes(os.urandom(180 * 1024))
+        out = str(base / ("vol." + fmt))
+        server.do_archive(job(), {"sources": [str(src)], "output": out, "fmt": fmt,
+                                  "volume": "50k", "level": 1})
+        parts = sorted(base.glob("vol." + fmt + ".*"))
+        assert len(parts) >= 2, parts
+        settings(uid, recursiveExtract=False, deleteOriginal=True, pairVolumes=False)
+        dest = str(base / "out")
+        result = server.do_extract(job(), {"path": str(parts[0]), "dest": dest, "uid": uid})
+        assert result.get("originalDeleted") is True, (fmt, result.get("note"), result)
+        assert result.get("originalVolumesDeleted") == len(parts), result
+        assert not any(p.exists() for p in parts), (fmt, [p.name for p in parts if p.exists()])
+        assert "已删除原始压缩包" in (result.get("note") or ""), result
+        names = [os.path.basename(os.path.join(r, n)) for r, _d, fs in os.walk(result["dest"]) for n in fs]
+        assert "data.bin" in names, names
+        if fmt == "7z":
+            # 追加多余尾卷后无法确认归档边界，应保留全部原卷。
+            extra = Path(str(parts[-1])[:-3] + "%03d" % (len(parts) + 1))
+            extra.write_bytes(b"extra-volume")
+            assert server._original_volume_identities(str(parts[0])) == []
+    return "分卷原包整组清理，未知尾卷保留整组"
+
+check("split original volumes deleted as a whole", _split_original_cleanup)
 check("fnOS socket, grant ownership, app roots, symlinks, revoke and browse", _grant_gateway)
 check("invalid grants, unconfirmed revoke, gateway failure and folds", _grant_failures)
 
