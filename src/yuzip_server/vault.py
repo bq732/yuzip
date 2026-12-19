@@ -168,10 +168,8 @@ def _unlink_quiet(path):
         pass
 
 def _vault_ctr_xor(key, iv, data):
-    """密码库的 AES-ECB 计数器流异或：iv 按大端整数从 1 递增（兼容老格式）。"""
-    stream = b"".join(_yz_extract._aes_ecb_encrypt(key, (int.from_bytes(iv, "big") + i).to_bytes(16, "big"))
-                      for i in range(1, len(data) // 16 + 2))
-    return (int.from_bytes(data, "big") ^ int.from_bytes(stream[:len(data)], "big")).to_bytes(len(data), "big")
+    """密码库旧格式 AES-CTR 流异或（大端计数器从 iv+1 起）：由 Rust 内核完成。"""
+    return _yz_extract._native_aes_ctr_xor_be(key, iv, data)
 
 def _cleanup_truncated_zip(out, job):
     """写 ZIP 失败时删掉截断包，但绝不删运行前就存在的用户文件。"""

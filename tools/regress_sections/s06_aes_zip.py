@@ -4,6 +4,20 @@ from regresslib import *
 AES_SALT = bytes.fromhex('0ec4af175245330f51a7c65b609daf65')
 
 
+def _compress_for_method(plain, method):
+    import zlib, bz2, zipfile
+    if method == 8:
+        co = zlib.compressobj(9, zlib.DEFLATED, -15)
+        return co.compress(plain) + co.flush()
+    if method == 12:
+        co = bz2.BZ2Compressor(9)
+        return co.compress(plain) + co.flush()
+    if method == 14:
+        co = zipfile.LZMACompressor()
+        return co.compress(plain) + co.flush()
+    raise NotImplementedError(method)
+
+
 def build_aes_zip(path, name, plain, pw, pw_enc='utf-8', corrupt_mac=False,
                   aes_version=1, crc_in_header=True, stored=False):
     """手工构造单条目 WinZip AES 包；corrupt_mac 写全零 HMAC 验校验失败不污染目标；aes_version=2+crc_in_header 复现 AE-2 却写真实 CRC 的非规范包。"""
@@ -18,7 +32,7 @@ def build_aes_zip(path, name, plain, pw, pw_enc='utf-8', corrupt_mac=False,
         co = zlib.compressobj(9, zlib.DEFLATED, -15)
         plain_payload = co.compress(plain) + co.flush()
     # 包内是 AES-CTR 密文（加解密同一操作），HMAC 覆盖这份密文字节。
-    enc_ct = server._AES_CTR(key).decrypt(plain_payload)
+    enc_ct = server._aes_ctr_le(key, plain_payload)
     if corrupt_mac:
         auth = b'\x00' * 10
     else:
@@ -46,7 +60,7 @@ def _build_aes_zip_multi(path, entries, pw, pw_enc='utf-8'):
         derived = hashlib.pbkdf2_hmac('sha1', pw.encode(pw_enc), AES_SALT, 1000, 66)
         key, mac, ver = derived[:32], derived[32:64], derived[64:66]
         co = zlib.compressobj(9, zlib.DEFLATED, -15)
-        enc_ct = server._AES_CTR(key).decrypt(co.compress(plain) + co.flush())
+        enc_ct = server._aes_ctr_le(key, co.compress(plain) + co.flush())
         auth = hmac.new(mac, enc_ct, hashlib.sha1).digest()[:10]
         data = AES_SALT + ver + enc_ct + auth
         nameb = name.encode('utf-8')
@@ -220,7 +234,7 @@ check('AES split volumes via native kernel', _test_aes_split_volumes_native)
 
 
 def _test_mixed_aes_plain_members():
-    """同一 ZIP 同时含 AES 加密成员与普通未加密成员，两条成员路径都由 Rust 原生内核解出。"""
+    """同一 ZIP 同时含 AES 加密成员与普通成员（stored/bzip2/LZMA），两条成员路径都由 Rust 原生内核解出。"""
     import struct, hashlib, hmac, zlib
     pw = 'pw-mixed'
     salt = AES_SALT
@@ -228,25 +242,28 @@ def _test_mixed_aes_plain_members():
     key, mac, ver = derived[:32], derived[32:64], derived[64:66]
     enc_plain = (b'encrypted-member-' * 4000)
     plain_plain = (b'plain-member-' * 4000)
-    enc_payload = server._AES_CTR(key).decrypt(enc_plain)
+    plain_bz = (b'bzip2-plain-member-' * 2000)
+    plain_lz = (b'lzma-plain-member-' * 2000)
+    enc_payload = server._aes_ctr_le(key, enc_plain)
     auth = hmac.new(mac, enc_payload, hashlib.sha1).digest()[:10]
     enc_data = salt + ver + enc_payload + auth
-    enc_crc = zlib.crc32(enc_plain) & 0xffffffff
-    plain_crc = zlib.crc32(plain_plain) & 0xffffffff
     enc_extra = struct.pack('<HHH2sBH', 0x9901, 7, 1, b'AE', 3, 0)
     entries = [
-        (b'encrypted.bin', enc_crc, enc_data, enc_extra, 0x9, 99),
-        (b'plain.bin', plain_crc, plain_plain, b'', 0, 0),
+        # name, plain, data, extra, flags, method
+        (b'encrypted.bin', enc_plain, enc_data, enc_extra, 0x9, 99),
+        (b'plain.bin', plain_plain, plain_plain, b'', 0, 0),
+        (b'plain-bz.bin', plain_bz, _compress_for_method(plain_bz, 12), b'', 0, 12),
+        (b'plain-lz.bin', plain_lz, _compress_for_method(plain_lz, 14), b'', 0, 14),
     ]
     lfh_parts, cd_parts = [], []
     offset = 0
-    for name, crc, data, extra, flags, method in entries:
+    for name, plain, data, extra, flags, method in entries:
+        crc = zlib.crc32(plain) & 0xffffffff
+        usize = len(plain)
         lfh = struct.pack('<4s5H3L2H', b'PK\x03\x04', 20, flags, method, 0, 0,
-                          crc, len(data), len(data) if method == 0 and flags == 0 else len(enc_plain),
-                          len(name), len(extra)) + name + extra + data
+                          crc, len(data), usize, len(name), len(extra)) + name + extra + data
         cd = struct.pack('<4s6H3L5H2L', b'PK\x01\x02', 20, 20, flags, method, 0, 0,
-                         crc, len(data), len(data) if method == 0 and flags == 0 else len(enc_plain),
-                         len(name), len(extra), 0, 0, 0, 0, offset) + name + extra
+                         crc, len(data), usize, len(name), len(extra), 0, 0, 0, 0, offset) + name + extra
         lfh_parts.append(lfh); cd_parts.append(cd); offset += len(lfh)
     cd_blob = b''.join(cd_parts)
     eocd = struct.pack('<4s4H2LH', b'PK\x05\x06', 0, 0, len(entries), len(entries),
@@ -256,10 +273,11 @@ def _test_mixed_aes_plain_members():
     dest = new_dir(ROOT + '/mixed-aes-plain-out')
     r = server.do_extract(job(), {'path': zpath, 'dest': dest, 'password': pw,
                                   'overwrite': True, 'threads': 3})
-    assert r['files'] == 2 and r['method'] == 'zipfile-aes', r
-    assert open(os.path.join(r['dest'], 'encrypted.bin'), 'rb').read() == enc_plain
-    assert open(os.path.join(r['dest'], 'plain.bin'), 'rb').read() == plain_plain
-    return '混合 AES/普通成员均由原生内核正确解出'
+    assert r['files'] == 4 and r['method'] == 'zipfile-aes', r
+    for name, plain in ((b'encrypted.bin', enc_plain), (b'plain.bin', plain_plain),
+                        (b'plain-bz.bin', plain_bz), (b'plain-lz.bin', plain_lz)):
+        assert open(os.path.join(r['dest'], name.decode()), 'rb').read() == plain, name
+    return '混合 AES/普通 stored/bzip2/LZMA 成员均由原生内核正确解出'
 
 
 check('mixed AES and plain ZIP members via native kernel', _test_mixed_aes_plain_members)
@@ -363,20 +381,77 @@ def _test_zip64_writer():
     with zipfile.ZipFile(p3) as zf:
         assert len(zf.infolist()) == 65536
         assert zf.read(zf.infolist()[-1]) == open(src, 'rb').read()
-    # 中央目录 64 位大小/偏移字段与 EOCD64（内存合成，不占磁盘）。
-    buf = io.BytesIO()
-    server._write_central_and_end(
-        buf, [(b'big.bin', 0, 0x100000010, 0x100000011, 0x100000012,
-               0, 0x21, 8, 0, b'', False)])
-    data = buf.getvalue()
-    assert struct.pack('<QQQ', 0x100000011, 0x100000010, 0x100000012) in data, \
-        '缺少 ZIP64 中央目录扩展字段'
-    buf = io.BytesIO()
-    server._write_eocd(buf, 1, 0x100000012, 0x100000013)
-    eocd = buf.getvalue()
-    assert b'PK\x06\x06' in eocd and b'PK\x06\x07' in eocd, '缺 ZIP64 EOCD/locator'
-    assert struct.pack('<QQ', 0x100000012, 0x100000013) in eocd, 'ZIP64 EOCD 偏移/大小错误'
+    # 65536 项归档的 ZIP64 EOCD 字段与末尾 EOCD 哨兵须真实一致。
+    z64_pos = blob.rfind(b'PK\x06\x06')
+    assert z64_pos >= 0 and blob[z64_pos + 4:z64_pos + 12] == struct.pack('<Q', 44), 'ZIP64 EOCD 长度错误'
+    _sig, _sz, _vm, _vn, _d0, _d1, _here, _total, _cdsz, _cdoff = struct.unpack_from(
+        '<4sQ2H2L4Q', blob, z64_pos)
+    assert _here == 65536 and _total == 65536, (_here, _total)
+    assert blob[z64_pos + 56:z64_pos + 60] == b'PK\x06\x07', '缺 ZIP64 locator'
+    eocd_pos = blob.rfind(b'PK\x05\x06')
+    assert eocd_pos >= 0 and struct.unpack_from('<H', blob, eocd_pos + 10)[0] == 0xFFFF, \
+        'EOCD 计数应为 0xFFFF 哨兵'
+    assert _cdoff + _cdsz <= z64_pos, 'ZIP64 EOCD 中央目录偏移/大小越界'
     return 'ZIP64 本地头/EOCD/中央目录字段与 65536 项均正确'
 
 
 check('ZIP64 writer', _test_zip64_writer)
+
+
+def _build_aes_zip_method(path, name, plain, pw, method, pw_enc='utf-8'):
+    """手工构造指定实际压缩方式（deflate/bzip2/LZMA）的 WinZip AES 归档。"""
+    import struct, hashlib, hmac, zlib
+    derived = hashlib.pbkdf2_hmac('sha1', pw.encode(pw_enc), AES_SALT, 1000, 66)
+    key, mac, ver = derived[:32], derived[32:64], derived[64:66]
+    payload = _compress_for_method(plain, method)
+    enc_ct = server._aes_ctr_le(key, payload)
+    auth = hmac.new(mac, enc_ct, hashlib.sha1).digest()[:10]
+    data = AES_SALT + ver + enc_ct + auth
+    nameb = name.encode('utf-8')
+    aesextra = struct.pack('<HHH2sBH', 0x9901, 7, 1, b'AE', 3, method)
+    crc = zlib.crc32(plain) & 0xffffffff
+    lfh = struct.pack('<4s5H3L2H', b'PK\x03\x04', 20, 0x9, 99, 0, 0,
+                      crc, len(data), len(plain), len(nameb), len(aesextra)) + nameb + aesextra + data
+    cd = struct.pack('<4s6H3L5H2L', b'PK\x01\x02', 20, 20, 0x9, 99, 0, 0,
+                     crc, len(data), len(plain), len(nameb), len(aesextra),
+                     0, 0, 0, 0, 0) + nameb + aesextra
+    eocd = struct.pack('<4s4H2LH', b'PK\x05\x06', 0, 0, 1, 1, len(cd), len(lfh), 0)
+    return write_file(path, lfh + cd + eocd, 'wb')
+
+
+def _test_aes_rare_methods_native():
+    """AES ZIP 的罕见压缩方式（bzip2/LZMA）同样由 Rust 内核解压。"""
+    pw = 'pw-rare'
+    plain = (b'rare-method-payload-' * 4096) + bytes(range(256))
+    for method, tag in ((12, 'bzip2'), (14, 'lzma')):
+        zpath = _build_aes_zip_method(ROOT + '/aes-rare-%s.zip' % tag,
+                                      'rare/%s.txt' % tag, plain, pw, method)
+        dest = new_dir(ROOT + '/aes-rare-%s-out' % tag)
+        r = server.do_extract(job(), {'path': zpath, 'dest': dest, 'password': pw,
+                                      'overwrite': True})
+        assert r['files'] == 1 and r['method'] == 'zipfile-aes', r
+        got = open(os.path.join(r['dest'], '%s.txt' % tag), 'rb').read()
+        assert got == plain, tag
+    return 'AES bzip2/LZMA 成员由原生内核正确解出'
+
+
+check('AES rare methods via native kernel', _test_aes_rare_methods_native)
+
+
+def _test_plain_rare_zip_via_7z():
+    """普通 ZIP 的 bzip2/LZMA 成员交给 7-Zip（成熟内核优先），不占用自研内核。"""
+    import zipfile
+    for method, tag in ((zipfile.ZIP_BZIP2, 'bzip2'), (zipfile.ZIP_LZMA, 'lzma')):
+        zpath = ROOT + '/plain-rare-%s.zip' % tag
+        plain = (b'plain-rare-' * 3000) + bytes(range(256))
+        with zipfile.ZipFile(zpath, 'w', method) as zf:
+            zf.writestr('rare/%s.txt' % tag, plain)
+        dest = new_dir(ROOT + '/plain-rare-%s-out' % tag)
+        r = server.do_extract(job(), {'path': zpath, 'dest': dest})
+        assert r.get('method') == '7zzs', r
+        got = open(os.path.join(r['dest'], '%s.txt' % tag), 'rb').read()
+        assert got == plain, tag
+    return '普通 ZIP 罕见压缩方式由 7-Zip 解压'
+
+
+check('plain rare zip methods via 7z', _test_plain_rare_zip_via_7z)

@@ -6,8 +6,6 @@ import re
 import threading
 
 _CACHE_LOCK = threading.RLock()
-_EVP_AES = None
-_EVP_AES_FAILED = False   # 初始化失败后不再重试，避免每次解密都去 dlopen
 
 # 魔数集中定义，避免散落各难以调参。
 LOG_CHUNK = 1 << 16

@@ -2,7 +2,6 @@
 
 import os
 import struct
-import zlib
 
 from . import config as _yz_config
 
@@ -46,23 +45,19 @@ def is_tar_header(header):
     return stored == unsigned or stored == signed
 
 def is_gzip_tar(path):
-    """gzip/bzip2/xz 流解压后是 tar 时为 True；只解前 512 字节。"""
+    """gzip/bzip2/xz 流解压后是 tar 时为 True；只解前 512 字节（Rust 内核）。"""
     # 必须读满 6 字节，xz 魔数就是 6 字节。
     head = _head_bytes(path, 6)
     if head[:2] == b"\x1f\x8b":
-        import gzip
-        opener = gzip.open
+        kind = 0
     elif head[:3] == b"BZh":
-        import bz2
-        opener = bz2.open
+        kind = 1
     elif head[:6] == b"\xfd7zXZ\x00":
-        import lzma
-        opener = lzma.open
+        kind = 2
     else:
         return ""
     try:
-        with opener(path, "rb") as f:
-            inner = f.read(512)
+        inner = _yz_extract._native_stream_head(path, kind, 512)
     except Exception:
         return ""
     return "tar" if is_tar_header(inner) else ""
@@ -161,7 +156,7 @@ def _prefixed_7z_offset(path):
                     crc, offset, length = struct.unpack_from("<IQQ", data, start + 8)
                     end = f.tell() - len(data) + start + 32
                     if (data[start + 6] == 0 and end + offset + length <= size
-                            and crc == zlib.crc32(data[start + 12:start + 32])):
+                            and crc == _yz_extract._native_crc32(data[start + 12:start + 32])):
                         return f.tell() - len(data) + start
                     start = data.find(SEVENZ_SIGNATURE, start + 1)
                 tail = data[-31:]

@@ -32,7 +32,7 @@ jobs:
           # 测试默认找 7zz；CI 统一指向 7zzs。
           echo "YUZIP_7Z=/tmp/7zmac/7zzs" >> "$GITHUB_ENV"
 
-      - name: 构建 Rust AES 内核
+      - name: 构建 Rust ZIP 内核
         run: |
           set -euo pipefail
           if ! command -v cargo >/dev/null 2>&1; then
@@ -115,7 +115,7 @@ jobs:
       - name: 回归测试
         env:
           YUZIP_DEV_NO_ACL: '1'
-          EXPECTED_REGRESS: '233'
+          EXPECTED_REGRESS: '235'
           SKIP_MAX: '5'
           YUZIP_TMP: /tmp/yuzip-ci
         run: |
@@ -228,7 +228,7 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: 构建 Rust 解压内核
+      - name: 构建 Rust ZIP 内核
         run: |
           set -euo pipefail
           if ! command -v cargo >/dev/null 2>&1; then

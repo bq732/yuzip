@@ -1,11 +1,8 @@
-# —— 职责：ZIP 写入：自研编码器与 AES ZIP 写入 ——
+# —— 职责：ZIP 写入：准备条目并由 Rust 原生内核完成压缩/加密/ZIP64 ——
 
-import hashlib
-import hmac
+import ctypes
 import os
-import struct
 import time
-import zlib
 
 def _dos_datetime(ts):
     t = time.localtime(ts)
@@ -16,6 +13,7 @@ def _dos_datetime(ts):
     ddate = ((year - 1980) << 9) | (t.tm_mon << 5) | t.tm_mday
     dtime = (t.tm_hour << 11) | (t.tm_min << 5) | (t.tm_sec // 2)
     return dtime, ddate
+
 
 def _zip_entries_from_sources(sources):
     """把待压缩路径展开为 (源路径, 成员名, 是否目录) 列表。"""
@@ -40,28 +38,6 @@ def _zip_entries_from_sources(sources):
             entries.append((src, os.path.basename(src), False))
     return entries
 
-def _deflate_stream(job, full, level, emit):
-    """流式 deflate 单个文件，emit 写出压缩块；返回 (crc, usize, csize)。"""
-    co = zlib.compressobj(level, zlib.DEFLATED, -15)
-    crc = usize = csize = 0
-    with open(full, "rb") as sf:
-        while True:
-            chunk = sf.read(1024 * 1024)
-            if not chunk:
-                break
-            if job.get("cancelled"):
-                raise RuntimeError("任务已取消")
-            usize += len(chunk)
-            crc = zlib.crc32(chunk, crc)
-            data = co.compress(chunk)
-            if data:
-                emit(data)
-                csize += len(data)
-    tail = co.flush()
-    if tail:
-        emit(tail)
-    return crc & 0xFFFFFFFF, usize, csize + len(tail)
-
 
 _MAX32 = 0xFFFFFFFE
 # 文件接近 4 GB 时提前用 ZIP64 本地头（deflate 最坏多约 0.03%）。
@@ -85,85 +61,114 @@ def _prepare_entries(sources):
     return entries, total_bytes
 
 
-def _write_local_header(fh, name, flags, method, dtime, ddate, usize, extra=b"", zip64=False):
-    """写本地文件头；zip64 时用 0x0001 扩展块存 64 位大小，返回回填位置。"""
-    start = fh.tell()
-    extra_full = extra
-    z64_pos = None
-    if zip64:
-        extra_full = extra + struct.pack("<HHQQ", 0x0001, 16, usize, 0)
-        z64_pos = start + 30 + len(name) + len(extra) + 4
-        csize_field = usize_field = 0xFFFFFFFF
-        version = 45
+class _WriteEntry(ctypes.Structure):
+    _fields_ = [
+        ("path", ctypes.c_void_p),
+        ("path_len", ctypes.c_size_t),
+        ("name", ctypes.c_void_p),
+        ("name_len", ctypes.c_size_t),
+        ("is_dir", ctypes.c_int),
+        ("dtime", ctypes.c_uint16),
+        ("ddate", ctypes.c_uint16),
+    ]
+
+
+class _WriteOptions(ctypes.Structure):
+    _fields_ = [
+        ("level", ctypes.c_int),
+        ("encrypt", ctypes.c_int),
+        ("password", ctypes.c_void_p),
+        ("password_len", ctypes.c_size_t),
+        ("zip64_threshold", ctypes.c_uint64),
+    ]
+
+
+_WRITE_CALLBACK = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                                   ctypes.c_uint64, ctypes.c_void_p)
+
+
+def _native_zip_write(job, out, prepared, level, password=None):
+    """调用 Rust 内核写 ZIP；prepared 为 (源路径, 成员名 bytes, 是否目录, dtime, ddate, 展示名)。"""
+    lib = _yz_extract._require_native_lib()
+    void_p = ctypes.c_void_p
+    size_t = ctypes.c_size_t
+    lib.yuzip_zip_write.argtypes = [
+        void_p, size_t, void_p, size_t, void_p, _WRITE_CALLBACK, void_p, void_p, size_t,
+    ]
+    lib.yuzip_zip_write.restype = ctypes.c_int
+    refs = []
+    entries_arr = (_WriteEntry * len(prepared))()
+    for i, (full, name, is_dir, dtime, ddate, _arc) in enumerate(prepared):
+        raw_path = os.fsencode(full)
+        pbuf = ctypes.create_string_buffer(raw_path)
+        nbuf = ctypes.create_string_buffer(name, max(1, len(name)))
+        refs.extend([pbuf, nbuf])
+        entries_arr[i] = _WriteEntry(
+            ctypes.cast(pbuf, void_p), len(raw_path),
+            ctypes.cast(nbuf, void_p), len(name),
+            1 if is_dir else 0, int(dtime), int(ddate))
+    out_raw = os.fsencode(out)
+    out_buf = ctypes.create_string_buffer(out_raw)
+    refs.append(out_buf)
+    pw_bytes = bytes(password or b"")
+    if pw_bytes:
+        pw_buf = ctypes.create_string_buffer(pw_bytes, len(pw_bytes))
+        refs.append(pw_buf)
+        opts = _WriteOptions(level, 1, ctypes.cast(pw_buf, void_p), len(pw_bytes),
+                             int(_LOCAL_ZIP64_THRESHOLD))
     else:
-        csize_field = usize_field = 0
-        version = 20
-    fh.write(struct.pack("<4s5H3L2H", b"PK\x03\x04", version, flags, method, dtime, ddate,
-                         0, csize_field, usize_field, len(name), len(extra_full)) + name + extra_full)
-    return {"offset": start, "zip64": zip64, "z64_pos": z64_pos}
+        opts = _WriteOptions(level, 0, None, 0, int(_LOCAL_ZIP64_THRESHOLD))
+    callback_error = []
+    total = max(1, len(prepared))
+
+    def on_event(event, index, _value, _ctx):
+        try:
+            if job is not None and job.get("cancelled"):
+                return 1
+            if event == 1:
+                idx = int(index)
+                _yz_core._job_progress(job, int((idx + 1) * 100 / total))
+                full, name, is_dir, _dt, _dd, arc = prepared[idx]
+                if not is_dir:
+                    _yz_core._job_log(job, arc)
+            return 0
+        except BaseException as exc:
+            callback_error.append(exc)
+            return 2
+
+    callback = _WRITE_CALLBACK(on_event)
+    error_buf = ctypes.create_string_buffer(512)
+    code = lib.yuzip_zip_write(
+        ctypes.cast(out_buf, void_p), len(out_raw),
+        ctypes.cast(entries_arr, void_p), len(prepared),
+        ctypes.byref(opts), callback, None,
+        ctypes.cast(error_buf, void_p), len(error_buf))
+    if code != 0:
+        if callback_error:
+            raise callback_error[0]
+        if code == 4:
+            raise RuntimeError("任务已取消")
+        raise RuntimeError(error_buf.value.decode("utf-8", "replace") or "ZIP 写入失败")
 
 
-def _finish_local_entry(fh, hdr, crc, csize, usize):
-    """压缩流写完后回填本地头 CRC 与大小。"""
-    end = fh.tell()
-    if hdr["zip64"]:
-        fh.seek(hdr["offset"] + 14)
-        fh.write(struct.pack("<L", crc))
-        fh.seek(hdr["z64_pos"])
-        fh.write(struct.pack("<QQ", usize, csize))
-    else:
-        if csize > _MAX32 or usize > _MAX32:
-            raise ValueError("文件在压缩过程中超过 4 GB，请重试")
-        fh.seek(hdr["offset"] + 14)
-        fh.write(struct.pack("<3L", crc, csize, usize))
-    fh.seek(end)
+def _encode_entry_name(arc, codec):
+    try:
+        return arc.encode(codec)
+    except UnicodeEncodeError:
+        raise ValueError("文件名「%s」含有 %s 无法表示的字符（如 emoji），请改用 UTF-8 编码" % (arc, codec))
 
 
-def _write_eocd(fh, count, cd_size, cd_offset):
-    """写中央目录结束记录；任一 32 位字段越界时追加 ZIP64 EOCD 与 locator。"""
-    if count > 0xFFFF or cd_size > _MAX32 or cd_offset > _MAX32:
-        z64_off = fh.tell()
-        fh.write(struct.pack("<4sQ2H2L4Q", b"PK\x06\x06", 44, 45, 45, 0, 0,
-                             count, count, cd_size, cd_offset))
-        fh.write(struct.pack("<4sLQL", b"PK\x06\x07", 0, z64_off, 1))
-    eocd_count = 0xFFFF if count > 0xFFFF else count
-    eocd_size = 0xFFFFFFFF if cd_size > _MAX32 else cd_size
-    eocd_offset = 0xFFFFFFFF if cd_offset > _MAX32 else cd_offset
-    fh.write(struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, eocd_count, eocd_count,
-                         eocd_size, eocd_offset, 0))
-
-
-def _write_central_and_end(fh, central):
-    """写中央目录与结束记录。"""
-    cd_start = fh.tell()
-    for name, crc, csize, usize, offset, dtime, ddate, method, flags, extra, local_zip64 in central:
-        values = []
-        usize_field, csize_field, offset_field = usize, csize, offset
-        if usize > _MAX32:
-            usize_field = 0xFFFFFFFF
-            values.append(usize)
-        if csize > _MAX32:
-            csize_field = 0xFFFFFFFF
-            values.append(csize)
-        if offset > _MAX32:
-            offset_field = 0xFFFFFFFF
-            values.append(offset)
-        if values:
-            extra = (struct.pack("<HH", 0x0001, 8 * len(values))
-                     + struct.pack("<" + "Q" * len(values), *values) + extra)
-        need45 = bool(values) or local_zip64
-        version = 45 if need45 else 20
-        made_by = (3 << 8) | version
-        ext_attr = ((0o40755 if method == 0 else 0o100644) & 0xFFFF) << 16
-        fh.write(struct.pack("<4s6H3L5H2L", b"PK\x01\x02", made_by, version, flags, method,
-                             dtime, ddate, crc, csize_field, usize_field, len(name), len(extra),
-                             0, 0, 0, ext_attr, offset_field) + name + extra)
-    cd_size = fh.tell() - cd_start
-    _write_eocd(fh, len(central), cd_size, cd_start)
+def _build_prepared(entries, encoder):
+    prepared = []
+    for full, arc, is_dir in entries:
+        st = os.stat(full)
+        dtime, ddate = _dos_datetime(st.st_mtime)
+        prepared.append((full, encoder(arc), is_dir, dtime, ddate, arc))
+    return prepared
 
 
 def zip_archive_with_codec(job, sources, out, codec, level=6, volume=None):
-    """用 Python 直接写 ZIP 头，使成员名保持 GBK/Big5 等原始字节。"""
+    """用 Rust 原生内核写 ZIP；成员名按指定编码转成原始字节，不置 UTF-8 标志。"""
     try:
         "测试".encode(codec)
     except (UnicodeEncodeError, LookupError):
@@ -184,107 +189,35 @@ def zip_archive_with_codec(job, sources, out, codec, level=6, volume=None):
         os.makedirs(parent, exist_ok=True)
 
     try:
-        _write_zip(fh_path=out, entries=entries, codec=codec, level=level, job=job,
-                   total=total)
+        prepared = _build_prepared(entries, lambda arc: _encode_entry_name(arc, codec))
+        _native_zip_write(job, out, prepared, level)
     except Exception:
         _yz_vault._cleanup_truncated_zip(out, job)
         raise
     return {"output": out, "format": "zip", "filenameEncoding": codec,
             "method": "raw-zip-headers(deflate)", "count": len(entries)}
 
-def _write_zip(fh_path, entries, codec, level, job, total):
-    with open(fh_path, "wb") as fh:
-        central = []
-        for i, (full, arc, is_dir) in enumerate(entries):
-            if job.get("cancelled"):
-                raise RuntimeError("任务已取消")
-            try:
-                name = arc.encode(codec)
-            except UnicodeEncodeError:
-                raise ValueError("文件名「%s」含有 %s 无法表示的字符（如 emoji），请改用 UTF-8 编码" % (arc, codec))
-            st = os.stat(full)
-            if is_dir:
-                dtime, ddate = _dos_datetime(st.st_mtime)
-                offset = fh.tell()
-                _write_local_header(fh, name, 0, 0, dtime, ddate, 0)
-                central.append((name, 0, 0, 0, offset, dtime, ddate, 0, 0, b"", False))
-                _yz_core._job_progress(job, int((i + 1) * 100 / total))
-                continue
-            dtime, ddate = _dos_datetime(st.st_mtime)
-            offset = fh.tell()
-            # 本地文件头：deflate，不设置 UTF-8 标志，占位符稍后修补
-            hdr = _write_local_header(fh, name, 0, 8, dtime, ddate, st.st_size,
-                                      zip64=st.st_size > _LOCAL_ZIP64_THRESHOLD)
-            crc, usize, csize = _deflate_stream(job, full, level, fh.write)
-            _finish_local_entry(fh, hdr, crc, csize, usize)
-            central.append((name, crc, csize, usize, offset, dtime, ddate, 8, 0, b"", hdr["zip64"]))
-            _yz_core._job_progress(job, int((i + 1) * 100 / total))
-            _yz_core._job_log(job, arc)
-
-        _write_central_and_end(fh, central)
 
 def zip_archive_aes(job, sources, out, password, encoding="gbk", level=6):
-    """用 WinZip AES-256 写加密 ZIP，密码按指定编码派生密钥（7-Zip 的 -p 只按 UTF-8）。"""
+    """用 Rust 原生内核写 WinZip AES-256 加密 ZIP，密码按指定编码派生密钥。"""
     try:
         pwbytes = password.encode(encoding)
     except (UnicodeEncodeError, LookupError):
         raise ValueError("密码编码 %s 无效或无法表示输入的密码" % encoding)
 
     entries, total_bytes = _prepare_entries(sources)
-    total = max(1, len(entries))
     level = max(1, min(9, int(level or 6)))
     uid = job.get("uid") if job else None
     if _yz_acl.acl_denied(out, uid, "write"):
         raise ValueError("当前用户没有写入目标目录的权限")
     _yz_acl._check_free_space(out, total_bytes, job=job)
-    # WinZip AES-256：salt 16 字节，派生 66 字节 = key32 + mac32 + verifier2。
-    aes_extra = struct.pack("<HHH2sBH", 0x9901, 7, 1, b"AE", 3, 8)
     parent = os.path.dirname(out)
     if parent:
         os.makedirs(parent, exist_ok=True)
 
     try:
-        with open(out, "wb") as fh:
-            central = []
-            for i, (full, arc, is_dir) in enumerate(entries):
-                if job.get("cancelled"):
-                    raise RuntimeError("任务已取消")
-                # 成员名按 UTF-8 存并置 0x800：加密包不需要乱码修复。
-                name = arc.encode("utf-8")
-                st = os.stat(full)
-                dtime, ddate = _dos_datetime(st.st_mtime)
-                if is_dir:
-                    offset = fh.tell()
-                    _write_local_header(fh, name, 0x800, 0, dtime, ddate, 0)
-                    central.append((name, 0, 0, 0, offset, dtime, ddate, 0, 0x800, b"", False))
-                    _yz_core._job_progress(job, int((i + 1) * 100 / total))
-                    continue
-                offset = fh.tell()
-                salt = os.urandom(16)
-                key, mac, verifier = _yz_extract.derive_aes_key_mac_verifier(pwbytes, salt, 32)
-                # 本地头 method=99；compress_size 先占位后回填。
-                hdr = _write_local_header(fh, name, 0x801, 99, dtime, ddate, st.st_size,
-                                          extra=aes_extra,
-                                          zip64=st.st_size > _LOCAL_ZIP64_THRESHOLD)
-                fh.write(salt + verifier)
-                ctr = _yz_extract._AES_CTR(key)
-                hm = hmac.new(mac, digestmod=hashlib.sha1)
-                def _emit(data):
-                    # HMAC 覆盖密文，与解压端一致；CTR 加密与解密是同一操作。
-                    enc = ctr.decrypt(data)
-                    hm.update(enc)
-                    fh.write(enc)
-                crc, usize, deflated = _deflate_stream(job, full, level, _emit)
-                csize = len(salt) + len(verifier) + deflated
-                fh.write(hm.digest()[:10])
-                csize += 10
-                _finish_local_entry(fh, hdr, crc, csize, usize)
-                central.append((name, crc, csize, usize, offset, dtime, ddate, 99, 0x801,
-                                aes_extra, hdr["zip64"]))
-                _yz_core._job_progress(job, int((i + 1) * 100 / total))
-                _yz_core._job_log(job, arc)
-
-            _write_central_and_end(fh, central)
+        prepared = _build_prepared(entries, lambda arc: arc.encode("utf-8"))
+        _native_zip_write(job, out, prepared, level, password=pwbytes)
     except Exception:
         _yz_vault._cleanup_truncated_zip(out, job)
         raise
