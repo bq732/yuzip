@@ -721,6 +721,18 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
                 run["skipped"] += 1
                 run["reasons"].append(problem)
                 task_pending.append((rule["id"], problem))
+        folder_active = False
+        if (not task_pending and not queue_full and provider == "baidu"
+                and row.get("isDir") in (True, 1)):
+            try:
+                folder_active = sources.baidu_folder_active(uid, row)
+            except (ValueError, OSError) as exc:
+                message = str(exc) if isinstance(exc, ValueError) else "下载明细暂不可用"
+                for rule in eligible:
+                    run = runs[rule["id"]]
+                    run["skipped"] += 1
+                    run["reasons"].append(message)
+                    task_pending.append((rule["id"], message))
         if task_pending:
             next_tries = tries + 1
             keep_pending = next_tries < _MAX_PENDING_TRIES
@@ -733,6 +745,12 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
         elif queue_full:
             # 队列暂满不消耗重试次数，保留为待处理，下一轮继续提交。
             if entry[1] == _TASK_PENDING:
+                entry[1] = _TASK_NEW
+                entry[2:] = []
+                dirty = True
+        elif folder_active:
+            # 百度文件夹任务整体未完成时，完成组已返回的子文件先处理，后续子文件继续检查。
+            if entry[1] != _TASK_NEW or len(entry) > 2:
                 entry[1] = _TASK_NEW
                 entry[2:] = []
                 dirty = True
