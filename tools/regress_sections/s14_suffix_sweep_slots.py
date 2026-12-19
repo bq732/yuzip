@@ -175,6 +175,26 @@ def _test_slot_kind():
 check('slot kind by format', _test_slot_kind)
 
 
+def _test_auto_thread_count():
+    """自动线程数：至少 1、优先留一个核、上限 4，并同步到 ZIP/AES 自动并发。"""
+    extract = server._OWNERS['_auto_threads']
+    cases = {1: 1, 2: 1, 3: 2, 4: 3, 5: 4, 8: 4, 64: 4}
+    for cores, expected in cases.items():
+        with reassign(extract._yz_core, cpu_count=lambda c=cores: c):
+            assert server._auto_threads() == expected, (cores, server._auto_threads())
+            assert server._zip_worker_count(0, 99) == expected, cores
+            assert server._zip_worker_count(0, 1) == 1, cores
+            assert extract._aes_worker_count(0, 8 * 1024 * 1024) == expected, cores
+    with reassign(extract._yz_core, cpu_count=lambda: 8):
+        assert server._zip_worker_count(3, 99) == 3
+        assert extract._aes_worker_count(3, 8 * 1024 * 1024) == 3
+        assert extract._aes_worker_count(0, 1024) == 1
+    return '自动线程数按 CPU-1 且上限 4 计算'
+
+
+check('auto thread count', _test_auto_thread_count)
+
+
 def _test_parse_threads():
     """线程数参数收敛：有效数字原样，0/空/非法归为自动（0）。"""
     assert [server.parse_threads(v) for v in (0, '0', '', None)] == [0, 0, 0, 0]

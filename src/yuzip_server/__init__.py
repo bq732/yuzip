@@ -412,6 +412,7 @@ for _name, _names in {
         '_aes_expand_key',
         '_already_present',
         '_archive_stem',
+        '_auto_threads',
         '_ask_extract_password',
         '_auto_rename_note',
         '_claim_extract_name',

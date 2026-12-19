@@ -103,7 +103,7 @@ jobs:
       - name: 回归测试
         env:
           YUZIP_DEV_NO_ACL: '1'
-          EXPECTED_REGRESS: '226'
+          EXPECTED_REGRESS: '228'
           SKIP_MAX: '5'
           YUZIP_TMP: /tmp/yuzip-ci
         run: |
@@ -125,6 +125,9 @@ jobs:
             grep '^SKIP ' /tmp/regress.out || true
             [ "$skip" -le "$SKIP_MAX" ] || { echo "跳过 ${skip} 项超过上限 ${SKIP_MAX}"; exit 1; }
           fi
+
+      - name: 下载联动回归
+        run: python3 tools/test_downloads.py
 
       - name: 可选功能与自解压包回归
         env:

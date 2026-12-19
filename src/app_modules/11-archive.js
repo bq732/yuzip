@@ -75,8 +75,8 @@ async function startExtractNow(automatic = false) {
       payload.selection = { id: listing.listingId, ids: exclude ? excluded : included, exclude };
       delete payload.members;
     }
-    // 等任务启动再复位，避免探测间隙重复点击起第二个任务
-    await startJob('/api/extract', payload, '解压 ' + path.split('/').pop());
+    // 等任务启动再复位，避免探测间隙重复点击起第二个任务；提交成功后切到任务页查看进度。
+    await startJob('/api/extract', payload, '解压 ' + path.split('/').pop(), () => showTab('tasks'));
   } finally {
     extracting = false;
     syncExtractMode();
@@ -303,6 +303,7 @@ async function onBatchExtract() {
     startMonitor(); // 内部会首次 refreshTasks，勿重复轮询
     const count = (res && res.count) || ids.length;
     toast('任务已提交 ' + count + ' 个' + (batchPayload.autoRename ? '；同名文件将自动重命名' : ''));
+    if (count > 0) showTab('tasks');
   } finally {
     batchExtracting = false;
     syncExtractMode();

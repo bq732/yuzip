@@ -143,8 +143,8 @@ def sevenz_type_for(fmt):
 SEVENZ_SIGNATURE = b"7z\xbc\xaf\x27\x1c"
 SEVENZ_PREFIX_LIMIT = 16 * 1024 * 1024
 
-def _has_prefixed_7z(path):
-    """分块查找自解压头后的 7z（校验 Start Header CRC，跳过签名常量）。"""
+def _prefixed_7z_offset(path):
+    """返回自解压/隐写 7z 的起始偏移（同时校验 Start Header CRC），无则返回 -1。"""
     try:
         with open(path, "rb") as f:
             size = os.fstat(f.fileno()).st_size
@@ -162,12 +162,16 @@ def _has_prefixed_7z(path):
                     end = f.tell() - len(data) + start + 32
                     if (data[start + 6] == 0 and end + offset + length <= size
                             and crc == zlib.crc32(data[start + 12:start + 32])):
-                        return True
+                        return f.tell() - len(data) + start
                     start = data.find(SEVENZ_SIGNATURE, start + 1)
                 tail = data[-31:]
     except OSError:
         pass
-    return False
+    return -1
+
+
+def _has_prefixed_7z(path):
+    return _prefixed_7z_offset(path) >= 0
 
 def _detect_format_uncached(path):
     """真正执行魔数嗅探（无缓存）：先 O(1) 头部判断，带前缀包才读尾部或扫描。"""

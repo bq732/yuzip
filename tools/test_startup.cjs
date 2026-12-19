@@ -108,6 +108,8 @@ const server = http.createServer(async (req, res) => {
     assert.equal(count('api/list'),1);
     grant();
     await wait(() => jobs.length === 1);
+    await next.locator('#panel-tasks').waitFor({state:'visible'});
+    assert.equal(await next.locator('#panel-extract').isHidden(),true);
     assert.equal(count('api/config'),3);
     assert.equal(count('api/list'),2);
     assert.equal(await next.locator('html').getAttribute('data-ui-version'),version);

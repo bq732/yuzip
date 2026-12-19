@@ -458,7 +458,10 @@ async function refreshTasks() {
     // 请求发出后才提交的新任务可能不在本次响应中，必须保留其密码重试参数。
     const tracked = [...jobParams.keys()];
     const since = [...historyRows.keys()].join(',');
-    const r = await api('/api/jobs?compact=1&limit=' + historyLimit + '&since=' + since, 'GET', null, 20000);
+    const revision = downloadRevision;
+    const snapshot = activeTab === 'tasks' ? '&downloads=' + encodeURIComponent(revision) : '';
+    const r = await api('/api/jobs?compact=1&limit=' + historyLimit + '&since=' + since + snapshot, 'GET', null, 20000);
+    if (r.downloads && !downloadBusy && revision === downloadRevision) renderDownloads(r.downloads);
     batchTotals = r.batches || {};
     setStatus(true, '', 'jobs');
     const changed = new Map((r.jobs || []).map(j => [j.id,j]));
@@ -641,11 +644,14 @@ function startMonitor(skipRefresh) {
   scheduleMonitor(monitorDelay);
 }
 
-async function startJob(endpoint, payload, title) {
+async function startJob(endpoint, payload, title, onSubmitted) {
   try {
     const r = await api(endpoint, 'POST', Object.assign({}, payload, { title }));
-    if (r.id) jobParams.set(r.id, { endpoint, payload: {path: payload.path}, title });
-    startMonitor();  // 内部会首次 refreshTasks，勿再重复轮询
+    if (r.id) {
+      jobParams.set(r.id, { endpoint, payload: {path: payload.path}, title });
+      startMonitor();  // 内部会首次 refreshTasks，勿再重复轮询
+      if (typeof onSubmitted === 'function') onSubmitted();
+    }
     return r.id || null;
   } catch (e) {
     if (e.needPassword) {
@@ -654,7 +660,7 @@ async function startJob(endpoint, payload, title) {
       askPassword(e.message, (pwd, encoding) => {
         
         setSessionPassword(pwd, encoding, bindPath);
-        startJob(endpoint, withPassword(payload, pwd, encoding), title);
+        startJob(endpoint, withPassword(payload, pwd, encoding), title, onSubmitted);
       }, passwordModeForEndpoint(endpoint));
       return null;
     }

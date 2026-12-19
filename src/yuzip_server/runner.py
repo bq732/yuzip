@@ -70,8 +70,8 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
     if stdin_data is not None:
         try:
-            proc.stdin.write(stdin_data)
-            proc.stdin.close()
+            with proc.stdin:
+                proc.stdin.write(stdin_data)
         except (BrokenPipeError, OSError):
             pass
     _yz_core._job_update(job, proc=proc)
@@ -79,11 +79,12 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
 
     def _reader():
         try:
-            while True:
-                chunk = proc.stdout.read(_yz_config.LOG_CHUNK)
-                if not chunk:
-                    break
-                queue.put(chunk)
+            with proc.stdout:
+                while True:
+                    chunk = proc.stdout.read(_yz_config.LOG_CHUNK)
+                    if not chunk:
+                        break
+                    queue.put(chunk)
         except Exception as exc:
             _yz_http_helpers.log("reader thread failed: %s" % exc)  # 静默吞异常会掩盖中途读失败
         finally:

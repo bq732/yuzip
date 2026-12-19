@@ -5,21 +5,27 @@ AES_SALT = bytes.fromhex('0ec4af175245330f51a7c65b609daf65')
 
 
 def build_aes_zip(path, name, plain, pw, pw_enc='utf-8', corrupt_mac=False,
-                  aes_version=1, crc_in_header=True):
+                  aes_version=1, crc_in_header=True, stored=False):
     """手工构造单条目 WinZip AES 包；corrupt_mac 写全零 HMAC 验校验失败不污染目标；aes_version=2+crc_in_header 复现 AE-2 却写真实 CRC 的非规范包。"""
     import struct, hashlib, hmac, zlib
     derived = hashlib.pbkdf2_hmac('sha1', pw.encode(pw_enc), AES_SALT, 1000, 66)
     key, mac, ver = derived[:32], derived[32:64], derived[64:66]
-    co = zlib.compressobj(9, zlib.DEFLATED, -15)
+    if stored:
+        method = 0
+        plain_payload = plain
+    else:
+        method = 8
+        co = zlib.compressobj(9, zlib.DEFLATED, -15)
+        plain_payload = co.compress(plain) + co.flush()
     # 包内是 AES-CTR 密文（加解密同一操作），HMAC 覆盖这份密文字节。
-    enc_ct = server._AES_CTR(key).decrypt(co.compress(plain) + co.flush())
+    enc_ct = server._AES_CTR(key).decrypt(plain_payload)
     if corrupt_mac:
         auth = b'\x00' * 10
     else:
         auth = hmac.new(mac, enc_ct, hashlib.sha1).digest()[:10]
     data = AES_SALT + ver + enc_ct + auth
     nameb = name.encode('utf-8')
-    aesextra = struct.pack('<HHH2sBH', 0x9901, 7, aes_version, b'AE', 3, 8)
+    aesextra = struct.pack('<HHH2sBH', 0x9901, 7, aes_version, b'AE', 3, method)
     crc = zlib.crc32(plain) & 0xffffffff
     if not crc_in_header:
         crc = 0
@@ -140,6 +146,23 @@ def _test_parallel_zip_extract():
 
 
 check('parallel zip extraction', _test_parallel_zip_extract)
+
+def _test_aes_stored_parallel():
+    """AES 存储成员（无压缩）大文件在 1/3 线程下分块并行解密，结果与单线程一致。"""
+    pw = 'pw1234'
+    plain = (bytes(range(256)) * ((5 * 1024 * 1024 + 7) // 256 + 1))[:5 * 1024 * 1024 + 7]
+    zpath = build_aes_zip(ROOT + '/aes-stored.zip', 'big.bin', plain, pw, stored=True)
+    for threads in (1, 3):
+        dest = new_dir(ROOT + '/aes-stored-%d' % threads)
+        r = server.do_extract(job(), {'path': zpath, 'dest': dest, 'password': pw,
+                                      'threads': threads, 'overwrite': True})
+        assert r['files'] == 1 and r['method'] == 'zipfile-aes', r
+        assert open(os.path.join(r['dest'], 'big.bin'), 'rb').read() == plain, threads
+    return 'AES 存储成员分块并行解密正确'
+
+
+check('AES stored member parallel decryption', _test_aes_stored_parallel)
+
 
 def _test_aes_wrong_password():
     """密码或编码不对时应在校验阶段明确报密码错误。"""
