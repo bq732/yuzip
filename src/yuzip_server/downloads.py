@@ -420,6 +420,42 @@ def verify_download(path, dest, uid, expected=None, remove=False):
     if remove and not acl.may_remove_original(path, uid):
         raise DownloadPermissionError("缺少原包写入、删除或所在目录写入权限")
     identity = listing.selection_identity(path)
+    if path.lower().endswith(".001"):
+        try:
+            parts = splitstream.split_volume_parts(path)
+        except (ValueError, OSError):
+            raise ValueError("分卷压缩包不完整，请手动检查") from None
+        if not parts or len(parts) < 2 or os.path.realpath(parts[0]) != os.path.realpath(path):
+            raise ValueError("分卷压缩包不完整，请手动检查")
+        for part in parts:
+            if pathutil.safe_path(part, must_exist=True) != part or os.path.islink(part):
+                raise ValueError("分卷文件指向链接")
+            pst = os.lstat(part)
+            if not stat.S_ISREG(pst.st_mode) or pst.st_nlink != 1:
+                raise ValueError("分卷文件不是独立的普通文件")
+            if not pst.st_size:
+                raise ValueError("分卷文件为空")
+            if acl._within_authorized(part, uid, "write") is False:
+                raise DownloadPermissionError("没有下载分卷读写权限")
+            if (acl.acl_denied(part, uid) or acl.check_acl(part, uid, fresh=True) is False
+                    or not os.access(part, os.R_OK)):
+                raise DownloadPermissionError("没有下载分卷读取权限")
+            if remove and not acl.may_remove_original(part, uid):
+                raise DownloadPermissionError("缺少分卷原包写入、删除或所在目录写入权限")
+        fmt = formats.detect_format(path)
+        if not fmt or fmt == "iso":
+            raise ValueError("未能按内容识别压缩包，请手动检查")
+        if fmt in ("zip", "7z"):
+            head = formats._head_bytes(path, 6)
+            if fmt == "zip":
+                at_start = head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"))
+            else:
+                at_start = head.startswith(formats.SEVENZ_SIGNATURE)
+            if not at_start or not splitstream.verified_volume_span(parts):
+                raise ValueError("分卷归档边界不完整，请手动检查")
+        if identity != listing.selection_identity(path):
+            raise ValueError("下载文件已经变化")
+        return identity
     if acl._needs_siblings(path):
         raise ValueError("请手动处理分卷压缩包")
     fmt = formats.detect_format(path)

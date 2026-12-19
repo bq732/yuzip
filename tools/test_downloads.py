@@ -1733,5 +1733,63 @@ class DownloadTest(unittest.TestCase):
         self.assertTrue(dl.verify_download(str(path), str(self.output), self.uid))
 
 
+    def test_fnos_bt_split_volume_group_uses_first_volume(self):
+        rid = self.add("fnos", True, self.output)
+        folder = self.source / "BT分卷"
+        folder.mkdir()
+        zpath = self.archive(folder, "pack.zip")
+        data = zpath.read_bytes()
+        cut = max(1, len(data) // 2)
+        p1, p2 = folder / "pack.zip.001", folder / "pack.zip.002"
+        p1.write_bytes(data[:cut])
+        p2.write_bytes(data[cut:])
+        zpath.unlink()
+        row = dict(id=len(self.rows) + 1, type="qbt", save_dir=str(self.source).rstrip("/") + "/",
+                   name=folder.name, size=99999, total_size=99999,
+                   state="complete", error_code=0, error_message="",
+                   addition_time=1710000000, completion_time=1710100000)
+        self.rows.append(row)
+        self.task_files[str(row["id"])] = [
+            dict(name="/pack.zip.001", size=p1.stat().st_size, progress=1, priority=1),
+            dict(name="/pack.zip.002", size=p2.stat().st_size, progress=1, priority=1),
+        ]
+        with patch.object(jobs, "submit_job") as submit:
+            rule = self.action("check", id=rid)["rules"][0]
+            self.assertFalse(rule.get("error"), rule)
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(p1))
+            self.assertEqual(submit.call_args.args[2]["_downloadSize"], p1.stat().st_size)
+            self.action("check", id=rid)
+            self.assertEqual(submit.call_count, 1)
+
+    def test_baidu_folder_split_volume_waits_for_task_and_submits_first(self):
+        rid = self.add("baidu", True, self.output)
+        folder = self.source / "百度分卷"
+        folder.mkdir()
+        zpath = self.archive(folder, "pack.zip")
+        data = zpath.read_bytes()
+        cut = max(1, len(data) // 2)
+        p1, p2 = folder / "pack.zip.001", folder / "pack.zip.002"
+        p1.write_bytes(data[:cut])
+        p2.write_bytes(data[cut:])
+        zpath.unlink()
+        self.cloud.append(dict(id="folder-vol", isDir=True, status=5, name=folder.name,
+                               targetPath=str(self.source), size=2, currentSize=0))
+        self.baidu_details["folder-vol"] = [
+            dict(id=1, isDir=False, status="5", name=p1.name, savePath=str(p1), size=p1.stat().st_size),
+            dict(id=2, isDir=False, status="5", name=p2.name, savePath=str(p2), size=p2.stat().st_size),
+        ]
+        self.baidu_running["folder-vol"] = [dict(id=2, isDir=True, name=folder.name,
+                                                 savePath=str(folder), status=3)]
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            submit.assert_not_called()
+            self.baidu_running.pop("folder-vol")
+            rule = self.action("check", id=rid)["rules"][0]
+            self.assertFalse(rule.get("error"), rule)
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(p1))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
