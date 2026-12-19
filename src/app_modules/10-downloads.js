@@ -136,12 +136,13 @@ function hideDownloadLogin() {
   $('download-url').removeAttribute('href');
 }
 
-function renderDownloads({connected, sessionSaved = connected, rules = [], providerErrors = {}, revision, loginError}) {
+function renderDownloads({connected, sessionSaved = connected, rules = [], providerErrors = {}, revision, loginError, checkInterval = 3}) {
   downloadRevision = revision || 'initial';
   downloadProviderErrors = {...providerErrors};
   $('download-test-baidu').hidden = !sessionSaved;
   $('download-test-fnos').hidden = !sessionSaved;
-  $('download-diagnostics').hidden = !sessionSaved;
+  $('download-interval-row').hidden = !sessionSaved;
+  if (sessionSaved && document.activeElement !== $('download-interval')) $('download-interval').value = checkInterval;
   const available = [];
   for (const key of Object.keys(downloadNames)) {
     if (!downloadProviderErrors[key]) available.push(downloadNames[key]);
@@ -240,14 +241,11 @@ async function refreshDownloads(request = {action:'list'}, rule) {
     } else if (rule && ['resume','check','history'].includes(action)) {
       await checkDownloadDirs({...rule,deleteOriginal:action !== 'history' && rule.deleteOriginal});
     }
-    panel.inert = true;
+    if (action !== 'interval') panel.inert = true;
     if (action !== 'list') notice.textContent = '正在处理…';
+    if (action !== 'probe') $('download-report').textContent = '';
     const result = await api('/api/downloads', 'POST', request, 60000);
     notice.textContent = '';
-    if (action === 'diagnose') {
-      $('download-report').textContent = result.report;
-      return;
-    }
     if (action === 'authorize') {
       const url = new URL(result.url, location.origin);
       if (url.origin !== location.origin || url.pathname !== '/signin') throw Error('授权地址无效');
@@ -269,15 +267,20 @@ async function refreshDownloads(request = {action:'list'}, rule) {
       editingDownload = '';
     }
     renderDownloads(result);
-    if (action === 'probe') notice.textContent = (result.probeSummary ||
-      downloadNames[request.provider] + '连接正常，读取到 ' + result.probeCount + ' 条已完成记录') +
-      '。检测不会触发解压。';
+    if (action === 'probe') {
+      notice.textContent = (result.probeSummary ||
+        downloadNames[request.provider] + '连接正常，读取到 ' + result.probeCount + ' 条已完成记录') +
+        '。检测不会触发解压。';
+      $('download-report').textContent = result.probeReport || '';
+    }
+    if (action === 'interval') notice.textContent = '检查间隔已保存';
     if (action === 'check' || action === 'history') startMonitor(true);
     if (action === 'save') notice.textContent = '目录权限已确认，监控配置已保存';
   } catch (e) {
     notice.textContent = e.message;
     notice.classList.add('download-error');
     if (action === 'save') $('download-form-error').textContent = e.message;
+    if (action === 'interval') $('download-interval-status').textContent = e.message;
     if (action === 'connect') {
       hideDownloadLogin();
       try {
@@ -304,12 +307,12 @@ $('download-new').onclick = () => editDownload();
 $('download-cancel').onclick = () => { $('download-form').hidden = true; editingDownload = ''; applyProviderAvailability(); };
 $('download-refresh').onclick = () => refreshDownloads();
 for (const provider of Object.keys(downloadNames)) {
-  $('download-diagnose-' + provider).onclick = () => {
-    $('download-report').textContent = '';
-    refreshDownloads({action:'diagnose',provider});
-  };
   $('download-test-' + provider).onclick = () => refreshDownloads({action:'probe',provider});
 }
+$('download-interval').onchange = () => {
+  $('download-interval-status').textContent = '';
+  refreshDownloads({action:'interval', seconds: $('download-interval').value.trim()});
+};
 $('download-save').onclick = () => refreshDownloads({action:'save', id:editingDownload});
 $('download-auth').onclick = () => refreshDownloads({action:'authorize'});
 $('download-cancel-auth').onclick = hideDownloadLogin;

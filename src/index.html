@@ -326,7 +326,7 @@
             <button class="primary" id="download-new" hidden>添加监控</button>
           </div>
         </div>
-        <p class="hint">通过飞牛 AI Agent 接口查询下载进度，约每 3 秒检查一次。同一账号的多个监控任务共享每个下载器的查询结果；未填写监控目录时监控所选下载器的全部下载，仅处理当前账号有读写权限的目录。</p>
+        <p class="hint">通过飞牛 AI Agent 接口查询下载进度，默认约每 3 秒检查一次，可在下方设置所有监控共用的检查间隔。同一账号的多个监控任务共享每个下载器的查询结果；未填写监控目录时监控所选下载器的全部下载，仅处理当前账号有读写权限的目录。检测按钮会全量读取完成记录并核对文件是否存在及读取权限。</p>
         <p id="download-alert" class="hint" role="alert"></p>
         <details id="download-limited" hidden>
           <summary id="download-available"></summary>
@@ -338,6 +338,12 @@
           <button class="ghost" id="download-test-baidu" hidden>检测百度网盘</button>
           <button class="ghost" id="download-test-fnos" hidden>检测下载中心</button>
         </div>
+        <div class="path-row" id="download-interval-row" hidden>
+          <label class="inline-field" for="download-interval">检查间隔（秒，所有监控共用）
+            <input type="number" id="download-interval" min="1" max="3600" step="1" inputmode="numeric" autocomplete="off" aria-label="检查间隔秒数">
+          </label>
+          <span id="download-interval-status" class="hint" role="status"></span>
+        </div>
         <div id="download-login" hidden>
           <p id="download-consent">雨压缩通过飞牛 AI Agent 接口查询下载进度。<strong>请按需勾选「下载中心」「百度网盘」，可只选一项，无需授予其他权限。</strong></p>
           <p class="hint">请使用当前飞牛账号。重新授权会替换原选择，授权码 5 分钟内有效。文件读写仍按当前用户的目录授权和文件权限校验。</p>
@@ -348,16 +354,8 @@
             <button class="ghost" id="download-cancel-auth">取消</button>
           </div>
         </div>
-        <details id="download-diagnostics" hidden>
-          <summary>只读诊断</summary>
-          <p class="hint">读取任务列表首页和记录字段。只显示统计和字段关系，不展示账号、文件名或路径。不会读写下载文件、触发解压或修改检查进度。</p>
-          <div class="path-row">
-            <button class="ghost" id="download-diagnose-baidu">诊断百度网盘</button>
-            <button class="ghost" id="download-diagnose-fnos">诊断下载中心</button>
-          </div>
-          <p class="hint" id="download-report" role="status"></p>
-        </details>
         <p id="download-notice" role="status" class="hint"></p>
+        <p id="download-report" class="hint" role="status"></p>
         <div id="download-form" hidden>
           <h3 id="download-form-title">添加监控</h3>
           <fieldset class="download-providers" id="download-providers">

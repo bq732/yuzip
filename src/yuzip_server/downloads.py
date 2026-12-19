@@ -22,6 +22,9 @@ _TASK_NEW, _TASK_DONE, _TASK_PENDING = 0, 1, 2
 _MAX_TASKS = 4096
 _MAX_PENDING_TRIES = 10
 _CHECK_INTERVAL = 3
+_CHECK_INTERVAL_MIN, _CHECK_INTERVAL_MAX = 1, 3600
+_DOWNLOAD_NEXT = {}
+_DOWNLOAD_FULL_ONCE = set()
 _SEED_POLICIES = ("keep", "skip", "normal")
 _RULE_OPTIONS = (
     "defaultPolicy", "defaultThreads", "autoPassword", "passwordOrder",
@@ -36,6 +39,17 @@ _FULL_DISK_SKIP_MARKERS = (
 
 class DownloadPermissionError(ValueError):
     """下载路径或目标目录缺少读写授权。全盘监控下这类记录静默跳过。"""
+
+
+class DownloadQueueFull(RuntimeError):
+    """任务队列达到准入上限，等已提交任务完成后继续提交。"""
+
+
+def _download_interval(state, default=_CHECK_INTERVAL):
+    value = state.get("checkInterval", default) if isinstance(state, dict) else default
+    if isinstance(value, bool) or not isinstance(value, int) or not _CHECK_INTERVAL_MIN <= value <= _CHECK_INTERVAL_MAX:
+        return default
+    return value
 
 
 def _rule_options(data, uid):
@@ -242,7 +256,8 @@ def _save_downloads(uid, state):
     state["version"] = _DOWNLOAD_VERSION
     _write_downloads(uid, state)
     with _DOWNLOAD_GUARD:
-        if state.get("connected") and any(r.get("enabled") for r in state.get("rules", [])):
+        if (("providerErrors" in state or state.get("connected"))
+                and any(r.get("enabled") for r in state.get("rules", []))):
             _DOWNLOAD_USERS.add(uid)
         else:
             _DOWNLOAD_USERS.discard(uid)
@@ -361,7 +376,7 @@ def _queue_download(uid, rule, state, path, size, prefs, task_key, provider):
     if fingerprint in state["submitted"]:
         return False
     if not http_server._reserve(uid, 1):
-        raise RuntimeError("任务队列已满，稍后重试")
+        raise DownloadQueueFull("任务队列已满，稍后重试")
     try:
         policy = prefs["defaultPolicy"]
         params = {"uid": int(uid), "path": path, "dest": dest, "_download": True,
@@ -397,13 +412,17 @@ def _check_error(exc):
     return "监控检查失败，请检查目录、下载器及应用数据权限"
 
 
+def _missing_error(exc):
+    message = str(exc)
+    return "不存在" in message or "No such file" in message or "not found" in message.lower()
+
+
 def _task_text(run):
     text = "本次检查 %d 条完成记录，提交 %d 个压缩包" % (run["inspected"], run["added"])
     if run["seeding"]:
         text += "，跳过 %d 个做种中的任务（BT 做种策略）" % run["seeding"]
     if run["skipped"]:
         text += "，未提交 %d 个（%s）" % (run["skipped"], run["reasons"][-1])
-        text += "，下次重试" if run["pending"] else "，可在处理后补查历史"
     elif not run["matched"]:
         if run["seeding"]:
             pass
@@ -411,20 +430,30 @@ def _task_text(run):
             text += "，匹配文件由范围更具体的监控处理"
         else:
             text += "，未匹配到监控范围内有完整路径和大小的独立压缩包"
-    elif not run["added"] and not (run["permission"] or run["invalid"]):
-        text += "，匹配文件均已提交"
+    if run["missing"]:
+        text += "，%d 个文件已不存在" % run["missing"]
+    if run["queue_full"]:
+        text += "，%d 个因任务队列暂满待下轮继续" % run["queue_full"]
+    if run["pending"]:
+        text += "，下次重试"
+    elif run["skipped"]:
+        text += "，可在处理后补查历史"
     if run["permission"]:
         text += "，跳过 %d 个无读写权限的下载" % run["permission"]
     if run["invalid"]:
         text += "，跳过 %d 个无法处理的下载" % run["invalid"]
+    if not run["added"] and run["matched"] and not (run["permission"] or run["invalid"]
+                                                   or run["skipped"] or run["missing"]
+                                                   or run["queue_full"] or run["seeding"]):
+        text += "，匹配文件均已提交"
     return text
 
 
 def _new_run():
     return {"inspected": 0, "added": 0, "skipped": 0, "reasons": [], "matched": False,
             "matched_scope": False, "deferred": False, "already": 0, "pending": False,
-            "pending_errors": [], "permission": 0, "invalid": 0, "seeding": 0, "summaries": [],
-            "provider_errors": [], "touched": False}
+            "pending_errors": [], "permission": 0, "invalid": 0, "missing": 0, "queue_full": 0,
+            "seeding": 0, "summaries": [], "provider_errors": [], "touched": False}
 
 
 def _full_disk_skip_kind(exc):
@@ -437,13 +466,13 @@ def _full_disk_skip_kind(exc):
     return ""
 
 
-def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs_cache):
+def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs_cache, *, full=False):
     """获取一次下载器完成记录，按所有订阅该下载器的监控复用并提交。"""
     monitor = _monitor_for(state, provider)
     stats = {}
     done_keys = {key for key, entry in monitor["tasks"].items()
                  if isinstance(entry, list) and len(entry) >= 2 and entry[1] == _TASK_DONE}
-    rows = sources.completed_tasks(uid, provider, stats, known=done_keys)
+    rows = sources.completed_tasks(uid, provider, stats, known=() if full else done_keys)
     dirty = False
     for key in rows:
         monitor_entry = monitor["tasks"].get(key)
@@ -460,9 +489,8 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
     for rule in provider_rules:
         run = runs[rule["id"]]
         run["touched"] = True
-        prefix = (sources.PROVIDERS[provider] + " · ") if len(rule["providers"]) > 1 else ""
         if summary:
-            run["summaries"].append(prefix + summary)
+            run["summaries"].append(sources.PROVIDERS[provider] + " · " + summary)
     rows_keys = set(rows)
     for key, entry in list(monitor["tasks"].items()):
         if (isinstance(entry, list) and len(entry) >= 2 and entry[1] == _TASK_PENDING
@@ -511,6 +539,7 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
         except (ValueError, OSError) as exc:
             problem = str(exc) if isinstance(exc, ValueError) else "下载明细暂不可用"
         task_pending = []
+        queue_full = False
         for path, size in items:
             if _DOWNLOAD_STOP.is_set():
                 return dirty
@@ -545,6 +574,15 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
                 else:
                     run["already"] += 1
             except (ValueError, OSError, RuntimeError) as exc:
+                if isinstance(exc, DownloadQueueFull):
+                    run["queue_full"] += 1
+                    queue_full = True
+                    continue
+                if isinstance(exc, DownloadPermissionError):
+                    run["permission"] += 1
+                    if owner["source"]:
+                        task_pending.append((owner["id"], str(exc)))
+                    continue
                 kind = _full_disk_skip_kind(exc) if not owner["source"] else ""
                 if kind == "permission":
                     run["permission"] += 1
@@ -553,6 +591,10 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
                     run["invalid"] += 1
                     continue
                 message = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else "文件暂不可访问"
+                if _missing_error(exc):
+                    run["missing"] += 1
+                    task_pending.append((owner["id"], message))
+                    continue
                 run["skipped"] += 1
                 run["reasons"].append(message)
                 task_pending.append((owner["id"], message))
@@ -571,6 +613,12 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
             entry[1] = _TASK_PENDING if keep_pending else _TASK_DONE
             entry[2:] = [next_tries] if keep_pending else []
             dirty = True
+        elif queue_full:
+            # 队列暂满不消耗重试次数，保留为待处理，下一轮继续提交。
+            if entry[1] == _TASK_PENDING:
+                entry[1] = _TASK_NEW
+                entry[2:] = []
+                dirty = True
         else:
             if entry[1] != _TASK_DONE:
                 entry[1] = _TASK_DONE
@@ -579,7 +627,7 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
     return dirty
 
 
-def _download_check(uid, state, rules, *, providers=None):
+def _download_check(uid, state, rules, *, providers=None, full=False):
     """每个下载器只取一次完整快照，所有订阅它的启用监控共享处理。"""
     selected = [p for p in sources.PROVIDERS if providers is None or p in providers]
     order = {rule["id"]: index for index, rule in enumerate(rules)}
@@ -592,6 +640,27 @@ def _download_check(uid, state, rules, *, providers=None):
         provider_rules = [r for r in rules if r["enabled"] and provider in r["providers"]]
         if not provider_rules:
             continue
+        stored = state.get("providerErrors", {}).get(provider)
+        if stored:
+            # 已保存的授权/网关错误自动重试，恢复后清除弹窗并继续检查，无需手动检测。
+            try:
+                sources.probe(uid, provider, first_only=True)
+            except ValueError as exc:
+                text = str(exc)
+                if state["providerErrors"].get(provider) != text:
+                    state["providerErrors"][provider] = text
+                    dirty = True
+                for rule in provider_rules:
+                    run = runs[rule["id"]]
+                    run["touched"] = True
+                    run["provider_errors"].append(text)
+                continue
+            state["providerErrors"].pop(provider, None)
+            state["connected"] = True
+            state.pop("loginError", None)
+            for rule in provider_rules:
+                _DOWNLOAD_STATUS.pop((uid, rule["id"]), None)
+            dirty = True
         try:
             _check_provider(state, provider)
         except ValueError as exc:
@@ -602,7 +671,7 @@ def _download_check(uid, state, rules, *, providers=None):
             continue
         try:
             dirty = _reconcile_provider(uid, state, provider, provider_rules,
-                                        runs, order, prefs_cache) or dirty
+                                        runs, order, prefs_cache, full=full) or dirty
         except Exception as exc:
             message = _check_error(exc)
             for rule in provider_rules:
@@ -621,7 +690,7 @@ def _download_check(uid, state, rules, *, providers=None):
             if rule.get("last") != text:
                 rule["last"] = text
                 dirty = True
-            if run["skipped"]:
+            if run["skipped"] or run["missing"]:
                 local_error = text
         errors = list(run["provider_errors"])
         if local_error:
@@ -638,7 +707,7 @@ def _check_history(uid, state, rule):
     """补查历史：读取所选监控全部范围的完成记录，不改共享账本，强制保留原包并另存。"""
     errors = []
     summaries = []
-    inspected = added = skipped = permission = invalid = seeding_skip = 0
+    inspected = added = skipped = permission = invalid = missing = queue_full = seeding_skip = 0
     reason = ""
     matched = False
     for provider in rule["providers"]:
@@ -651,8 +720,7 @@ def _check_history(uid, state, rule):
             rows = sources.completed_tasks(uid, provider, stats)
             summary = sources.task_summary(stats)
             if summary:
-                prefix = (sources.PROVIDERS[provider] + " · ") if len(rule["providers"]) > 1 else ""
-                summaries.append(prefix + summary)
+                summaries.append(sources.PROVIDERS[provider] + " · " + summary)
         except Exception as exc:
             errors.append(_check_error(exc))
             continue
@@ -689,12 +757,21 @@ def _check_history(uid, state, rule):
                 try:
                     added += int(_queue_download(uid, rule, state, path, size, prefs, key, provider))
                 except (ValueError, OSError, RuntimeError) as exc:
+                    if isinstance(exc, DownloadQueueFull):
+                        queue_full += 1
+                        continue
+                    if isinstance(exc, DownloadPermissionError):
+                        permission += 1
+                        continue
                     kind = _full_disk_skip_kind(exc) if not rule["source"] else ""
                     if kind == "permission":
                         permission += 1
                         continue
                     if kind == "invalid":
                         invalid += 1
+                        continue
+                    if _missing_error(exc):
+                        missing += 1
                         continue
                     skipped += 1
                     reason = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else "文件暂不可访问"
@@ -710,8 +787,12 @@ def _check_history(uid, state, rule):
                 text += "，未提交 %d 个（%s），可在处理后补查历史" % (skipped, reason)
             elif not matched:
                 text += "，未匹配到监控范围内有完整路径和大小的独立压缩包"
-            elif not added and not (permission or invalid):
+            elif not added and not (permission or invalid or missing or queue_full):
                 text += "，匹配文件均已提交"
+            if missing:
+                text += "，%d 个文件已不存在" % missing
+            if queue_full:
+                text += "，%d 个因任务队列暂满未提交" % queue_full
             if permission:
                 text += "，跳过 %d 个无读写权限的下载" % permission
             if invalid:
@@ -738,7 +819,8 @@ def _download_view(uid, state):
         item["providers"] = list(rule["providers"])
         result.append({**item, "checked": checked, "error": error, "summary": summary})
     view = {"connected": state["connected"], "sessionSaved": "providerErrors" in state, "rules": result,
-            "providerErrors": dict(state.get("providerErrors", {})), "loginError": state.get("loginError", "")}
+            "providerErrors": dict(state.get("providerErrors", {})), "loginError": state.get("loginError", ""),
+            "checkInterval": _download_interval(state)}
     with _DOWNLOAD_GUARD:
         previous = _DOWNLOAD_VIEWS.get(uid, {})
         if all(previous.get(k) == v for k, v in view.items()):
@@ -788,10 +870,17 @@ def download_action(uid, data):
         rules = state["rules"]
         if action == "list":
             return _download_view(uid, state)
-        if action == "diagnose":
+        if action == "interval":
             if "providerErrors" not in state:
                 raise ValueError("请先连接当前飞牛账号")
-            return {"report": sources.diagnose(uid, data.get("provider"))}
+            raw = data.get("seconds")
+            text = "" if isinstance(raw, bool) or raw is None else str(raw).strip()
+            if not text.isdigit() or not _CHECK_INTERVAL_MIN <= int(text) <= _CHECK_INTERVAL_MAX:
+                raise ValueError("检查间隔需在 %d–%d 秒之间" % (_CHECK_INTERVAL_MIN, _CHECK_INTERVAL_MAX))
+            state["checkInterval"] = int(text)
+            _save_downloads(uid, state)
+            _DOWNLOAD_NEXT.pop(uid, None)
+            return _download_view(uid, state)
         if action == "authorize":
             return {"url": sources.authorize_url(uid)}
         if action in ("connect", "disconnect"):
@@ -821,21 +910,29 @@ def download_action(uid, data):
                 raise ValueError("请选择下载器")
             try:
                 stats = {}
-                count = sources.probe(uid, provider, stats)
+                report = []
+                count = sources.probe(uid, provider, stats, report)
             except ValueError as exc:
                 if provider in state["providerErrors"]:
                     state["providerErrors"][provider] = str(exc)
                     _save_downloads(uid, state)
                     _download_view(uid, state)
                 raise
-            if state["providerErrors"].pop(provider, None):
+            changed = state["providerErrors"].pop(provider, None) is not None
+            if not state["connected"]:
                 state["connected"] = True
+                changed = True
+            if state.get("loginError"):
+                state.pop("loginError", None)
+                changed = True
+            if changed:
                 for rule in rules:
                     if provider in rule["providers"]:
                         _DOWNLOAD_STATUS.pop((uid, rule["id"]), None)
                 _save_downloads(uid, state)
+            _DOWNLOAD_NEXT.pop(uid, None)
             return {**_download_view(uid, state), "probeCount": stats.get("received", count),
-                    "probeSummary": sources.task_summary(stats)}
+                    "probeSummary": sources.task_summary(stats), "probeReport": "\n".join(report)}
         else:
             rid = data.get("id")
             old = next((r for r in rules if r["id"] == rid), None)
@@ -853,7 +950,8 @@ def download_action(uid, data):
                 if action == "history":
                     _check_history(uid, state, old)
                 else:
-                    _download_check(uid, state, rules, providers=old["providers"])
+                    _download_check(uid, state, rules, providers=old["providers"], full=True)
+                _DOWNLOAD_NEXT[uid] = time.time() + _download_interval(state)
                 return _download_view(uid, state)
             elif action in ("save", "resume"):
                 if not old and len(rules) >= 32:
@@ -910,24 +1008,39 @@ def download_action(uid, data):
             if action in ("remove", "pause"):
                 _DOWNLOAD_STATUS.pop((uid, rid), None)
         _save_downloads(uid, state)
+        if action in ("save", "resume", "remove", "pause", "connect", "disconnect"):
+            _DOWNLOAD_NEXT.pop(uid, None)
         return _download_view(uid, state)
 
 
 def _download_loop():
     from . import http_helpers
-    while not _DOWNLOAD_STOP.wait(_CHECK_INTERVAL):
+    while not _DOWNLOAD_STOP.is_set():
         with _DOWNLOAD_GUARD:
             users = list(_DOWNLOAD_USERS)
+        now = time.time()
         for uid in users:
             if _DOWNLOAD_STOP.is_set():
                 return
+            due = _DOWNLOAD_NEXT.get(uid)
+            if due is not None and now < due:
+                continue
             try:
                 with _DOWNLOAD_LOCKS[int(uid) % len(_DOWNLOAD_LOCKS)]:
                     state = _load_downloads(uid)
-                    if state["connected"]:
-                        _download_check(uid, state, state["rules"])
+                    if not (("providerErrors" in state or state.get("connected"))
+                            and any(r.get("enabled") for r in state.get("rules", []))):
+                        _DOWNLOAD_NEXT.pop(uid, None)
+                        continue
+                    full = uid in _DOWNLOAD_FULL_ONCE
+                    _DOWNLOAD_FULL_ONCE.discard(uid)
+                    _download_check(uid, state, state["rules"], full=full)
+                    _DOWNLOAD_NEXT[uid] = time.time() + _download_interval(state)
             except Exception as exc:
+                _DOWNLOAD_NEXT[uid] = time.time() + _download_interval({})
                 http_helpers.log("download check failed (%s)" % type(exc).__name__)
+        if _DOWNLOAD_STOP.wait(1):
+            return
 
 
 def start_downloads():
@@ -942,8 +1055,11 @@ def start_downloads():
             uid = match[1]
             try:
                 state = _load_downloads(uid)
-                if state["connected"] and any(r.get("enabled") for r in state["rules"]):
+                if (("providerErrors" in state or state.get("connected"))
+                        and any(r.get("enabled") for r in state["rules"])):
                     _DOWNLOAD_USERS.add(uid)
+                    _DOWNLOAD_FULL_ONCE.add(uid)
+                    _DOWNLOAD_NEXT.pop(uid, None)
             except (OSError, ValueError, KeyError, TypeError):
                 continue
     threading.Thread(target=_download_loop, name="download-monitor", daemon=True).start()

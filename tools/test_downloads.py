@@ -16,7 +16,7 @@ ROOT = Path(testlib.make_root("yuzip-download-"))
 testlib.isolate(str(ROOT / "var"), str(Path(__file__).resolve().parents[1] / "src"))
 os.environ.update(YUZIP_DEV_NO_ACL="1", TRIM_API_TOKEN="")
 import server
-from yuzip_server import acl, downloads as dl, download_sources as api, jobs
+from yuzip_server import acl, downloads as dl, download_sources as api, http_server, jobs
 
 testlib.require_7z(server)
 testlib.allow_test_root(server, ROOT)
@@ -178,35 +178,27 @@ class DownloadTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "唯一"):
                 list(api.completed_files(self.uid, "baidu", dict(row, savePath=str(other / path.name))))
 
-    def test_diagnostics_redacted_and_side_effect_free(self):
+    def test_probe_report_redacted_and_side_effect_free(self):
         self.add("baidu")
-        self.add()
         path = self.archive(self.source, "private-file.zip")
         self.report(path)
-        row = dict(id="private-id", status=5, name=path.name, savePath=str(self.source),
+        row = dict(id="private-id", status=5, name=path.name, savePath=str(path),
                    size=path.stat().st_size, currentSize=0, uid="private-user",
                    url="private-url", token="private-token")
         before = Path(dl._download_store(self.uid)).read_bytes()
-        with patch.object(jobs, "submit_job") as submit, patch.object(dl, "verify_download") as verify:
-            with patch.object(api, "fncli", side_effect=[{"list":[row]}]) as calls:
-                a = self.action("diagnose", provider="baidu")["report"]
+        with patch.object(jobs, "submit_job") as submit, patch.object(dl, "verify_download") as verify, \
+                patch.object(acl, "directory_roots", return_value=[str(self.source)]), \
+                patch.object(acl, "acl_denied", return_value=False):
+            with patch.object(api, "fncli", return_value={"list": [row]}) as calls:
+                result = self.action("probe", provider="baidu")
             self.assertEqual(calls.call_count, 1)
-            self.assertEqual(calls.call_args.args[1:3], ("baidu-netdisk", "task"))
-            with patch.object(api, "fncli", side_effect=[{"tasks": self.rows}]) as fns:
-                b = self.action("diagnose", provider="fnos")["report"]
-            self.assertEqual(fns.call_count, 1)
-            self.assertIn("savePath 可与 name 核对完整文件路径", a)
-            self.assertIn("处理条件：满足", a)
-            self.assertNotIn("currentSize", a)
-            self.assertNotIn("非绝对路径", a)
-            self.assertNotIn("账号状态", a)
-            self.assertNotIn("该任务明细", a)
-            self.assertIn("completion_time 为正整数", b)
-            self.assertIn("state=complete", b)
-            self.assertIn("save_dir 规范 NAS 目录", b)
-            self.assertIn("处理条件：满足", b)
-            self.assertNotIn("private-", a+b)
-            self.assertNotIn(str(self.source), a+b)
+            self.assertIn("savePath 可与 name 核对完整文件路径", result["probeReport"])
+            self.assertIn("处理条件：满足", result["probeReport"])
+            self.assertIn("可读取压缩包 1 个；无读取权限 0 个；文件已不存在 0 个；无法处理 0 个",
+                          result["probeReport"])
+            self.assertNotIn("尚未核对路径和文件", result["probeSummary"])
+            self.assertNotIn("private-", result["probeReport"] + result["probeSummary"])
+            self.assertNotIn(str(self.source), result["probeReport"] + result["probeSummary"])
             submit.assert_not_called()
             verify.assert_not_called()
         self.assertEqual(before, Path(dl._download_store(self.uid)).read_bytes())
@@ -436,7 +428,8 @@ class DownloadTest(unittest.TestCase):
         self.cloud.append(dict(id=31, status=5, name=path.name, savePath=str(path),
                                size=path.stat().st_size, currentSize=0))
         with patch.object(acl, "may_remove_original", return_value=False):
-            self.assertIn("原包写入", self.action("check", id=rid)["rules"][0]["error"])
+            rule = self.action("check", id=rid)["rules"][0]
+            self.assertIn("无读写权限的下载", rule["last"])
             self.assertEqual(jobs.list_jobs(self.uid), [])
         self.action("check", id=rid)
         for _ in range(200):
@@ -742,17 +735,17 @@ class DownloadTest(unittest.TestCase):
             submit.assert_called_once()
             self.assertEqual(submit.call_args.args[2]["path"], str(path))
 
-    def test_baidu_probe_first_page_only(self):
+    def test_baidu_probe_reads_all_pages(self):
         rows = [dict(id=str(i), status=5, name="f%d.zip" % i, targetPath="/vol1/1000/a",
-                     size=10, createdAt=i) for i in range(1, 51)]
+                     size=10, createdAt=i) for i in range(1, 61)]
         def mock(uid, *args):
             page = int(args[args.index("--page") + 1])
-            return {"list": rows if page == 1 else []}
+            return {"list": rows[(page - 1) * 50: page * 50]}
         with patch.object(api, "fncli", side_effect=mock) as calls:
             result = self.action("probe", provider="baidu")
-            self.assertEqual(result["probeCount"], 50)
-            self.assertEqual(calls.call_count, 1)
-            self.assertIn("检测仅读取首页", result["probeSummary"])
+            self.assertEqual(result["probeCount"], 60)
+            self.assertEqual(calls.call_count, 2)
+            self.assertNotIn("仅读取首页", result["probeSummary"])
 
     def test_shared_snapshot_and_retry(self):
         self.add()
@@ -805,6 +798,9 @@ class DownloadTest(unittest.TestCase):
             rule = self.action("check", id=rid)["rules"][0]
             self.assertEqual(rule["providers"], ["fnos", "baidu"])
             self.assertFalse(rule["error"])
+            self.assertIn("飞牛下载中心 · 任务列表", rule["summary"])
+            self.assertIn("百度网盘 · 完成列表", rule["summary"])
+            self.assertIn("\n", rule["summary"])
             self.assertEqual(submit.call_count, 2)
             self.assertEqual(sorted(call.args[2]["path"] for call in submit.call_args_list),
                              sorted([str(fnos_path), str(baidu_path)]))
@@ -953,11 +949,16 @@ class DownloadTest(unittest.TestCase):
         path = self.archive(self.source, "cloud.zip")
         self.cloud.append(dict(id="p1", status=5, name=path.name, savePath=str(path),
                                size=path.stat().st_size))
-        with patch.object(jobs, "submit_job") as submit:
+        def flaky(uid, *args):
+            if args[:2] == ("download", "ls"):
+                raise ValueError("下载中心未授权")
+            return self.request(uid, *args)
+        with patch.object(api, "fncli", side_effect=flaky), patch.object(jobs, "submit_job") as submit:
             rule = self.action("check", id=rid)["rules"][0]
             submit.assert_called_once()
             self.assertEqual(submit.call_args.args[2]["path"], str(path))
             self.assertIn("下载中心未授权", rule["error"])
+            self.assertEqual(dl._load_downloads(self.uid)["providerErrors"]["fnos"], "下载中心未授权")
 
     def test_legacy_seen_and_pending_migration(self):
         rid = self.add()
@@ -1064,18 +1065,148 @@ class DownloadTest(unittest.TestCase):
             submit.assert_called_once()
             self.assertFalse(submit.call_args.args[2]["options"]["keepOriginal"])
 
-    def test_fnos_diagnose_states_and_actual_sample(self):
+    def test_fnos_probe_report_states_and_actual_sample(self):
         good = self.report(self.archive(self.source, "good.zip"), state="complete")
         self.report(self.archive(self.source, "err.zip"), state="error", error_code=50331671,
                     error_message="download failed", size=0, completion_time=0)
-        with patch.object(api, "fncli", return_value={"tasks": self.rows}):
-            report = self.action("diagnose", provider="fnos")["report"]
+        with patch.object(api, "fncli", return_value={"tasks": self.rows}), \
+                patch.object(acl, "directory_roots", return_value=[str(self.source)]), \
+                patch.object(acl, "acl_denied", return_value=False):
+            result = self.action("probe", provider="fnos")
+        report = result["probeReport"]
         self.assertIn("state=complete", report)
         self.assertIn("state=error", report)
         self.assertIn("优先可处理压缩包", report)
         self.assertIn("处理条件：满足", report)
+        self.assertIn("可读取压缩包 1 个", report)
         self.assertNotIn("非完成或未知", report)
         self.assertNotIn("good.zip", report)
+
+    def test_probe_audits_missing_and_permission(self):
+        ok = self.archive(self.source, "ok.zip")
+        missing = self.source / "gone.zip"
+        denied = self.archive(self.source, "denied.zip")
+        self.cloud.extend([
+            dict(id=11, status=5, name=ok.name, targetPath=str(self.source), size=ok.stat().st_size),
+            dict(id=12, status=5, name=missing.name, targetPath=str(self.source), size=10),
+            dict(id=13, status=5, name=denied.name, targetPath=str(self.source), size=denied.stat().st_size),
+        ])
+        with patch.object(api, "fncli", return_value={"list": self.cloud}), \
+                patch.object(acl, "directory_roots", return_value=[str(self.source)]), \
+                patch.object(acl, "acl_denied", side_effect=lambda p, u, m="read": p == str(denied)):
+            result = self.action("probe", provider="baidu")
+        self.assertIn("可读取压缩包 1 个；无读取权限 1 个；文件已不存在 1 个；无法处理 0 个",
+                      result["probeReport"])
+
+    def test_check_interval_shared_setting(self):
+        self.assertEqual(self.action("list")["checkInterval"], 3)
+        view = self.action("interval", seconds=7)
+        self.assertEqual(view["checkInterval"], 7)
+        self.assertEqual(dl._download_interval(dl._load_downloads(self.uid)), 7)
+        for bad in (0, 3601, "abc", True, None, 1.5):
+            with self.assertRaisesRegex(ValueError, "检查间隔"):
+                self.action("interval", seconds=bad)
+        self.assertEqual(self.action("list")["checkInterval"], 7)
+
+    def test_stored_provider_error_auto_recovers_in_background(self):
+        rid = self.add("fnos")
+        path = self.archive(self.source)
+        self.report(path)
+        state = dl._load_downloads(self.uid)
+        state["providerErrors"]["fnos"] = "飞牛网关拒绝访问（403）"
+        state["connected"] = False
+        dl._save_downloads(self.uid, state)
+        self.assertIn(self.uid, dl._DOWNLOAD_USERS)
+        with patch.object(jobs, "submit_job") as submit:
+            state = dl._load_downloads(self.uid)
+            dl._download_check(self.uid, state, state["rules"])
+            submit.assert_called_once()
+        state = dl._load_downloads(self.uid)
+        self.assertEqual(state["providerErrors"], {})
+        self.assertTrue(state["connected"])
+        rule = self.action("list")["rules"][0]
+        self.assertFalse(rule["error"])
+
+    def test_poll_skips_providers_without_enabled_rules(self):
+        self.add("fnos")
+        self.action("save", source=str(self.sub), providers=["baidu"], recursive=False)
+        baidu_id = self.action("list")["rules"][1]["id"]
+        self.action("pause", id=baidu_id)
+        state = dl._load_downloads(self.uid)
+        with patch.object(api, "fncli", side_effect=self.request) as calls:
+            dl._download_check(self.uid, state, state["rules"])
+        self.assertTrue(calls.call_count >= 1)
+        self.assertTrue(all(c.args[1] == "download" for c in calls.call_args_list))
+
+    def test_more_than_50_new_tasks_all_processed(self):
+        rid = self.add("baidu", True, self.output)
+        paths = [self.archive(self.source, "p%03d.zip" % i) for i in range(120)]
+        self.cloud = [dict(id=str(i + 1), status=5, name=z.name, savePath=str(z),
+                           size=z.stat().st_size, currentSize=0, createdAt=1000 + i)
+                      for i, z in enumerate(paths)]
+        pages = {1: self.cloud[:50], 2: self.cloud[50:100], 3: self.cloud[100:]}
+        def mock(uid, *args):
+            page = int(args[args.index("--page") + 1])
+            return {"list": pages.get(page, [])}
+        with patch.object(api, "fncli", side_effect=mock) as calls, \
+                patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            self.assertEqual(submit.call_count, 120)
+            self.assertEqual(calls.call_count, 3)
+
+    def test_queue_full_waits_without_dropping_tasks(self):
+        rid = self.add("baidu", True, self.output)
+        path = self.archive(self.source)
+        self.cloud.append(dict(id="q1", status=5, name=path.name, savePath=str(path),
+                               size=path.stat().st_size, currentSize=0))
+        with patch.object(http_server, "_reserve", return_value=False), \
+                patch.object(jobs, "submit_job") as submit:
+            for _ in range(12):
+                rule = self.action("check", id=rid)["rules"][0]
+            submit.assert_not_called()
+            self.assertIn("任务队列暂满", rule["last"])
+            self.assertFalse(rule["error"])
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(path))
+
+    def test_manual_check_reports_missing_and_permission(self):
+        rid = self.action("save", provider="fnos", source=str(self.source), dest=str(self.output),
+                          followGlobal=False)["rules"][0]["id"]
+        locked = self.archive(self.source, "locked.zip")
+        missing = self.archive(self.source, "gone.zip")
+        self.report(locked)
+        self.report(missing)
+        missing.unlink()
+        with patch.object(acl, "acl_denied", side_effect=lambda p, u, m="read": p == str(locked)), \
+                patch.object(jobs, "submit_job") as submit:
+            rule = self.action("check", id=rid)["rules"][0]
+            submit.assert_not_called()
+            self.assertIn("1 个文件已不存在", rule["last"])
+            self.assertIn("跳过 1 个无读写权限的下载", rule["last"])
+
+    def test_full_check_ignores_incremental_known_stop(self):
+        rid = self.add("baidu")
+        rows = [dict(id=str(i), status=5, name="f%d.zip" % i, savePath="/vol1/1000/a/f%d.zip" % i,
+                     size=10, createdAt=i) for i in range(1, 51)]
+        pages = {1: rows, 2: [dict(id="51", status=5, name="f51.zip",
+                                   savePath="/vol1/1000/a/f51.zip", size=10, createdAt=51)]}
+        def mock(uid, *args):
+            page = int(args[args.index("--page") + 1])
+            return {"list": pages.get(page, [])}
+        state = dl._load_downloads(self.uid)
+        monitor = dl._monitor_for(state, "baidu")
+        for row in rows:
+            entry = dl._register_task(monitor, api._task_key("baidu", row["id"], row["createdAt"]))
+            entry[1] = dl._TASK_DONE
+        dl._save_downloads(self.uid, state)
+        with patch.object(api, "fncli", side_effect=mock) as calls, \
+                patch.object(jobs, "submit_job") as submit:
+            dl._download_check(self.uid, state, state["rules"])
+            self.assertEqual(calls.call_count, 1)
+            self.action("check", id=rid)
+            self.assertEqual(calls.call_count, 3)
 
     def test_7z(self):
         (self.source / "item").write_bytes(b"test")
