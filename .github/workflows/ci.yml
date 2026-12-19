@@ -243,11 +243,13 @@ jobs:
       - name: 下载并校验 7-Zip (macOS x64)
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 -o /tmp/7z-mac.tar.xz \
-            https://github.com/ip7z/7zip/releases/download/26.06/7z2606-mac-x64.tar.xz
-          echo "3af68b124052da7fc2a246c96b0bea6a68bfee389baa788f4cead1a133445586  /tmp/7z-mac.tar.xz" | shasum -a 256 -c -
+          source ./deps.lock.sh
+          tarfile="7z${SEVENZ_VER//./}-mac-x64.tar.xz"
+          curl -fsSL --retry 3 -o "/tmp/$tarfile" \
+            "https://github.com/ip7z/7zip/releases/download/${SEVENZ_VER}/${tarfile}"
+          echo "${SHA_7Z_MAC}  /tmp/$tarfile" | shasum -a 256 -c -
           mkdir -p "$RUNNER_TEMP/7zmac"
-          tar -xJf /tmp/7z-mac.tar.xz -C "$RUNNER_TEMP/7zmac" 7zz
+          tar -xJf "/tmp/$tarfile" -C "$RUNNER_TEMP/7zmac" 7zz
           chmod +x "$RUNNER_TEMP/7zmac/7zz"
           echo "YUZIP_7Z=$RUNNER_TEMP/7zmac/7zz" >> "$GITHUB_ENV"
 

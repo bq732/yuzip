@@ -40,6 +40,13 @@ function renderChips(containerId, list, withStats, onRemove) {
     if (seen.has(name)) duplicate.add(name);
     seen.add(name);
   }
+  // 按 basename 分组：只有同 basename 的路径才可能共享后缀，消歧时避免每次全表扫描
+  const byBase = new Map();
+  for (const p of list) {
+    const base = p.split('/').pop();
+    if (!byBase.has(base)) byBase.set(base, []);
+    byBase.get(base).push(p);
+  }
   list.forEach((s, i) => {
     const chip = document.createElement('span'); chip.className = 'chip';
     chip.dataset.path = s;   
@@ -52,10 +59,11 @@ function renderChips(containerId, list, withStats, onRemove) {
     name.textContent = short[i] || s;
     if (duplicate.has(short[i])) {
       const parts = s.split('/');
+      const rivals = byBase.get(short[i]) || [];
       for (let count = 2; count <= parts.length; count++) {
         const suffix = parts.slice(-count).join('/');
         name.textContent = suffix;
-        if (!list.some(p => p !== s && p.endsWith('/' + suffix))) break;
+        if (!rivals.some(p => p !== s && p.endsWith('/' + suffix))) break;
       }
     }
     chip.appendChild(name);

@@ -2,8 +2,6 @@
 let treeRoot = null;
 let treeNodes = new Map();
 let treeCountsStale = false;
-// 按路径读取节点勾选态的自定义视图：始终由节点计数或全选标志实时推导
-const treeStates = { get(path) { const n = treeNodes.get(path); return n ? nodeState(n) : undefined; } };
 // 复用 Collator，万级成员每次新建太贵
 const NAME_COLLATOR = new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' });
 
@@ -293,9 +291,13 @@ function renderTree(reset = false) {
 }
 $('filelist').onscroll = () => { if (treeRoot) paintTree(); };
 $('tree-search').oninput = $('tree-sort').onchange = $('tree-only').onchange = () => {
-  if (!listing?.paged) return renderTree(true);
   clearTimeout(searchDelay);
   const current = listing;
+  if (!listing?.paged) {
+    // 本地过滤同样短防抖，避免每个字符都全树遍历重建；排序/勾选单次事件几乎无感
+    searchDelay = setTimeout(() => { if (current === listing) renderTree(true); }, 120);
+    return;
+  }
   searchDelay = setTimeout(() => { if (current === listing) loadPage(0); }, 200);
 };
 for (const id of ['tree-expand','tree-collapse']) $(id).onclick = () => {
