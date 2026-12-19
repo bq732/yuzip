@@ -417,6 +417,29 @@ class DownloadTest(unittest.TestCase):
             submit.assert_not_called()
             self.assertIn("未完成", (rule.get("last") or "") + (rule.get("error") or ""))
 
+    def test_manual_check_overwrites_old_result_when_no_new_records(self):
+        rid = self.add("fnos", True, self.output)
+        folder = self.source / "BT多文件"
+        folder.mkdir()
+        archives = [self.archive(folder, name) for name in ("a.zip", "b.zip", "c.zip")]
+        row = dict(id=len(self.rows) + 1, type="qbt", save_dir=str(self.source).rstrip("/") + "/",
+                   name=folder.name, size=99999, total_size=99999,
+                   state="complete", error_code=0, error_message="",
+                   addition_time=1710000000, completion_time=1710100000)
+        self.rows.append(row)
+        self.task_files[str(row["id"])] = [
+            dict(name="/" + path.name, size=path.stat().st_size, progress=1, priority=1)
+            for path in archives
+        ]
+        with patch.object(jobs, "submit_job") as submit:
+            rule = self.action("check", id=rid)["rules"][0]
+            self.assertEqual(submit.call_count, 3)
+            self.assertEqual(rule["last"], "本次检查 1 条完成记录，提交 3 个压缩包")
+            rule = self.action("check", id=rid)["rules"][0]
+            self.assertEqual(submit.call_count, 3)
+            self.assertEqual(rule["last"], "本次检查没有新的完成记录")
+            self.assertFalse(rule.get("error"), rule)
+
     def test_baidu_cloud_account_does_not_replace_gateway_user(self):
         rid = self.add("baidu")
         path = self.archive(self.source)
