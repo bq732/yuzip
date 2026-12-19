@@ -1,17 +1,27 @@
 {
   "7z-big": {
-    "seconds": 0.052
+    "child_cpu": 0.041,
+    "cpu": 0.003,
+    "seconds": 0.063
   },
   "targz-big": {
-    "seconds": 0.056
+    "child_cpu": 0.052,
+    "cpu": 0.005,
+    "seconds": 0.064
   },
   "zip-aes": {
-    "seconds": 0.016
+    "child_cpu": 0.011,
+    "cpu": 0.004,
+    "seconds": 0.015
   },
   "zip-big": {
-    "seconds": 0.036
+    "child_cpu": 0.022,
+    "cpu": 0.004,
+    "seconds": 0.055
   },
   "zip-many": {
-    "seconds": 0.159
+    "child_cpu": 0.12,
+    "cpu": 0.036,
+    "seconds": 0.157
   }
 }

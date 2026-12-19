@@ -221,13 +221,30 @@ fi
 build_one() {
   local st=$1 arch=$2
   # 只移走本次新生成的 .fpk，不误删无关文件。
-  local before
-  before=$(ls ./*.fpk 2>/dev/null || true)
-  "$FNPACK" build -d "$st" $SIGN_OPT >/dev/null
-  local out="" f
+  # 用「文件名 + sha256」逐项精确比对（不能把文件名拼成字符串再 case 匹配：双引号内的
+  # \n 是字面量，且文件名含通配符/空格时会误判；同名覆盖场景靠内容变化识别）。
+  # 不用关联数组，兼容 macOS 自带 bash 3.2。
+  local f b i hit
+  local -a before_names=() before_shas=() new_pkgs=()
   for f in ./*.fpk; do
     [ -f "$f" ] || continue
-    case "\n$before\n" in *"\n$f\n"*) continue ;; esac
+    before_names+=("$f")
+    before_shas+=("$(file_sha "$f")")
+  done
+  "$FNPACK" build -d "$st" $SIGN_OPT >/dev/null
+  for f in ./*.fpk; do
+    [ -f "$f" ] || continue
+    hit=0
+    for ((i = 0; i < ${#before_names[@]}; i++)); do
+      if [ "${before_names[$i]}" = "$f" ] && [ "${before_shas[$i]}" = "$(file_sha "$f")" ]; then
+        hit=1
+        break
+      fi
+    done
+    [ "$hit" = 1 ] || new_pkgs+=("$f")
+  done
+  local out=""
+  for f in "${new_pkgs[@]}"; do
     out=$f
   done
   [ -n "$out" ] && [ -s "$out" ] || die "fnpack produced no package for $arch"

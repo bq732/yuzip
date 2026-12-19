@@ -427,6 +427,14 @@ def _run_zip_concurrent(job, entries, workers, stop, prepare, run_member):
     seen_targets = set()
     count = 0
     total = len(entries) or 1
+    logged_pct = -1
+
+    def _log_member(name, pct):
+        # 进度百分比不变时不重记日志，GB 级多成员包不再逐成员刷屏。
+        nonlocal logged_pct
+        if pct != logged_pct:
+            logged_pct = pct
+            _yz_core._job_log(job, "解出 %s" % name)
 
     def finish(fut, name, progress_idx):
         nonlocal count
@@ -436,8 +444,9 @@ def _run_zip_concurrent(job, entries, workers, stop, prepare, run_member):
             stop.set()
             raise
         count += 1
-        _yz_core._job_progress(job, min(99, int(progress_idx * 100 / total)))
-        _yz_core._job_log(job, "解出 %s" % name)
+        pct = min(99, int(progress_idx * 100 / total))
+        _yz_core._job_progress(job, pct)
+        _log_member(name, pct)
 
     def drain_all():
         while pending:
@@ -462,8 +471,9 @@ def _run_zip_concurrent(job, entries, workers, stop, prepare, run_member):
             else:
                 run_member(*args)
                 count += 1
-                _yz_core._job_progress(job, min(99, int((idx + 1) * 100 / total)))
-                _yz_core._job_log(job, "解出 %s" % name)
+                pct = min(99, int((idx + 1) * 100 / total))
+                _yz_core._job_progress(job, pct)
+                _log_member(name, pct)
         drain_all()
     except Exception:
         stop.set()
@@ -675,12 +685,18 @@ class _EvpAes:
             self._ctx_free(ctx)
 
 def _load_evp_aes():
-    """尝试加载一个可用的 EVP 实现；失败时返回 None 并记住失败。"""
-    if _yz_config._EVP_AES is not None or _yz_config._EVP_AES_FAILED:
+    """尝试加载一个可用的 EVP 实现；失败进入冷却期，到期后重探（避免进程早期失败导致永久回退）。"""
+    if _yz_config._EVP_AES is not None:
         return _yz_config._EVP_AES
+    if (_yz_config._EVP_AES_FAILED and
+            time.monotonic() - _yz_config._EVP_AES_FAILED_AT < _yz_config._EVP_AES_RETRY_SECONDS):
+        return None
     with _AES_LOCK:
-        if _yz_config._EVP_AES is not None or _yz_config._EVP_AES_FAILED:
+        if _yz_config._EVP_AES is not None:
             return _yz_config._EVP_AES
+        if (_yz_config._EVP_AES_FAILED and
+                time.monotonic() - _yz_config._EVP_AES_FAILED_AT < _yz_config._EVP_AES_RETRY_SECONDS):
+            return None
         for name in _EvpAes._LIB_NAMES:
             try:
                 lib = ctypes.CDLL(name, mode=ctypes.RTLD_GLOBAL) if name else ctypes.CDLL(None)
@@ -689,6 +705,7 @@ def _load_evp_aes():
             except Exception:
                 continue
         _yz_config._EVP_AES_FAILED = True
+        _yz_config._EVP_AES_FAILED_AT = time.monotonic()
         # 纯 Python AES 慢一个数量级，仅提示一次。
         try:
             _yz_http_helpers.log("警告：未找到可用的 OpenSSL EVP，AES 解密回退到纯 Python 实现，大文件会明显变慢")
@@ -1655,15 +1672,18 @@ def _unique_folder_from(number, path, job):
 
 
 def _claim_extract_name(path, job, reuse=False):
-    """在锁内认领输出目录名；被占用或已存在则失败，结束时统一释放。"""
+    """在锁内认领输出目录名；被占用或已存在则失败，结束时统一释放。
+    job=None 表示只读预览：只判断名字是否可用，不写入全局认领集合（否则无人释放，后续真实解压被迫顺延）。"""
     key = os.path.realpath(path)
     with _yz_core.OUTPUT_NAME_LOCK:
         if key in _yz_archive._CLAIMED_OUTPUTS:
             return False
         if os.path.lexists(path) and not (reuse and os.path.isdir(path)):
             return False
+        if job is None:
+            return True
         _yz_archive._CLAIMED_OUTPUTS.add(key)
-        if job is not None and not job.get("_claim"):
+        if not job.get("_claim"):
             job["_claim"] = key
         return True
 

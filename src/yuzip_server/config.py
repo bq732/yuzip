@@ -4,10 +4,13 @@
 import os
 import re
 import threading
+import time
 
 _CACHE_LOCK = threading.RLock()
 _EVP_AES = None
-_EVP_AES_FAILED = False   # 初始化失败后不再重试，避免每次解密都去 dlopen
+_EVP_AES_FAILED = False   # 加载失败后冷却期内不重试，避免每次解密都去 dlopen
+_EVP_AES_FAILED_AT = 0.0
+_EVP_AES_RETRY_SECONDS = 60.0
 
 # 魔数集中定义，避免散落各难以调参。
 LOG_CHUNK = 1 << 16

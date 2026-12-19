@@ -113,8 +113,44 @@ def vault_entry_encoding(item):
     except ValueError:
         return "utf-8"
 
+def _vault_has_encrypted_entries():
+    """磁盘上是否仍有 enc: 密文条目（只读原始 JSON，不触发解密）。"""
+    try:
+        with open(VAULT_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    for items in data.values():
+        if not isinstance(items, list):
+            continue
+        for it in items:
+            if (isinstance(it, dict) and isinstance(it.get("password"), str)
+                    and it["password"].startswith("enc:")):
+                return True
+    return False
+
+
+class VaultKeyError(RuntimeError):
+    """密码库仍有加密条目，但密钥文件缺失/损坏：拒绝静默重建以免历史条目失效。"""
+
+
+def _backup_corrupt_key():
+    """密钥文件损坏时留一份备份，便于用户找回或排查。"""
+    if not os.path.exists(VAULT_KEY_FILE):
+        return
+    backup = "%s.corrupt-%d" % (VAULT_KEY_FILE, int(time.time()))
+    try:
+        os.replace(VAULT_KEY_FILE, backup)
+        _yz_http_helpers.log("密码库密钥文件已损坏，已备份到 %s" % backup)
+    except OSError:
+        pass
+
+
 def _vault_key_bytes():
-    """0600 的随机密钥文件；密钥文件损坏（缺失/过短）时重建，避免启动崩溃。"""
+    """0600 的随机密钥文件；密钥文件损坏（缺失/过短）时重建，避免启动崩溃。
+    但密码库里已有 enc: 密文时绝不重建：新密钥解不开旧条目，等于静默丢失全部已存密码。"""
     global _VAULT_KEY
     if _VAULT_KEY is not None:
         return _VAULT_KEY
@@ -127,8 +163,14 @@ def _vault_key_bytes():
             if len(key) < 32:
                 raise ValueError("短密钥")
         except (OSError, ValueError):
-            # 旧 key 文件残留会让 O_EXCL 抛 FileExistsError，须先删再重建。
+            if _vault_has_encrypted_entries():
+                _yz_http_helpers.log("密码库密钥文件缺失或损坏且仍有加密条目，拒绝重建密钥")
+                raise VaultKeyError(
+                    "密码库密钥文件缺失或损坏，但密码库中仍有加密条目；"
+                    "为避免已存密码全部失效，已拒绝重建密钥，请恢复 .key 文件或备份 passwords.json 后重置")
+            # 旧 key 文件残留会让 O_EXCL 抛 FileExistsError，须备份/删除再重建。
             _yz_http_helpers.log("vault key 文件缺失或已损坏，正在重建")
+            _backup_corrupt_key()
             key = os.urandom(32)
             directory = os.path.dirname(VAULT_KEY_FILE)
             if directory:
@@ -192,6 +234,8 @@ def _vault_dec(value):
         key = _vault_key_bytes()
         iv, body = raw[:16], raw[16:]
         return _vault_ctr_xor(key, iv, body).decode("utf-8")
+    except VaultKeyError:
+        raise
     except Exception as exc:
         _yz_http_helpers.log("密码库条目解密失败，按空密码处理: %s" % exc)
         return ""
@@ -217,7 +261,7 @@ def _flush_vault_hits():
             return
         try:
             _vault_save(_vault_load())
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, VaultKeyError):
             _yz_http_helpers.log("无法保存密码库使用统计")
 
 
@@ -400,7 +444,7 @@ def _record_vault_hit(uid, cand, settings):
                         _hit_timer.daemon = True
                         _hit_timer.start()
                     break
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, VaultKeyError):
         _yz_http_helpers.log("无法保存密码库使用统计")
 
 

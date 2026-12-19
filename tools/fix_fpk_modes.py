@@ -6,7 +6,7 @@
   NTFS 不保存 POSIX 权限位，Windows 上的 fnpack 会把文件打成 0666、目录 0777，
   导致安装后 cmd/* 不可执行、应用无法启动。该脚本用于本地未签名调试包
   （fnpack build --nosign，不含 META-INF）：
-    1. 重写 app.tgz 内权限：bin/7zzs 与 runtime/bin/python3.12 为 0755，其余文件 0644，目录 0755；
+    1. 重写 app.tgz 内权限：bin/7zzs 与 runtime/bin/python3.* 为 0755，其余文件 0644，目录 0755；
     2. 重写外层权限：cmd/* 为 0755，其余文件 0644，目录 0755；
     3. 按 fnOS 包格式（USTAR + gzip）重写 .fpk，并更新 manifest 里的 checksum = md5(app.tgz)。
 
@@ -27,7 +27,6 @@ MODE_FILE = 0o644
 MODE_EXEC = 0o755
 MODE_DIR = 0o755
 
-APP_EXEC_EXACT = {"bin/7zzs", "runtime/bin/python3.12"}
 APP_ARCHIVE = "app.tgz"
 MANIFEST = "manifest"
 
@@ -59,7 +58,8 @@ def _mode_for(name: str, kind: str) -> int:
     if kind == "dir":
         return MODE_DIR
     if kind == "app":
-        return MODE_EXEC if name in APP_EXEC_EXACT else MODE_FILE
+        # 只给两个可执行文件 0755；python 小版本随依赖升级变化，用正则匹配。
+        return MODE_EXEC if (name == "bin/7zzs" or re.fullmatch(r"runtime/bin/python3\.\d+", name)) else MODE_FILE
     return MODE_EXEC if name.startswith("cmd/") else MODE_FILE
 
 

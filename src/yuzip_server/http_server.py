@@ -25,6 +25,7 @@ from . import config as _yz_config
 # 用有上限的 LRU，避免静态文件路径极多时缓存无限增长（其它缓存均有上限，此处补上）。
 _STATIC_CACHE = collections.OrderedDict()
 _STATIC_CACHE_MAX = 128
+_STATIC_CACHE_LOCK = threading.Lock()
 # 同步重接口信号量由 core.HEAVY_SYNC 统一持有，导入后注入 _HEAVY_API。
 # 线程数上限：超过后新连接立即关闭，避免大量慢连接把进程拖进线程风暴。
 _REQUEST_SLOTS = threading.BoundedSemaphore(64)
@@ -41,18 +42,19 @@ def _can_set_parallel(uid):
 
 def _static_file(target):
     """返回 (mtime_ns, size, etag, mime, data) 或 None。"""
-    cached = _STATIC_CACHE.get(target)
+    with _STATIC_CACHE_LOCK:
+        cached = _STATIC_CACHE.get(target)
     try:
         st = os.stat(target)
     except OSError:
         return None
     key = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
     if cached is not None and cached[0] == key:
-        # 多线程下 stat 期间该键可能已被淘汰，忽略 KeyError。
-        try:
-            _STATIC_CACHE.move_to_end(target)
-        except KeyError:
-            pass
+        with _STATIC_CACHE_LOCK:
+            try:
+                _STATIC_CACHE.move_to_end(target)
+            except KeyError:
+                pass
         return cached[1]
     ext = os.path.splitext(target)[1].lower()
     mime = {
@@ -67,13 +69,14 @@ def _static_file(target):
         return None
     etag = _content_tag(data)
     result = (st.st_mtime_ns, st.st_size, etag, mime, data)
-    _STATIC_CACHE[target] = (key, result)
-    try:
-        _STATIC_CACHE.move_to_end(target)
-    except KeyError:
-        pass
-    while len(_STATIC_CACHE) > _STATIC_CACHE_MAX:
-        _STATIC_CACHE.popitem(last=False)
+    with _STATIC_CACHE_LOCK:
+        _STATIC_CACHE[target] = (key, result)
+        try:
+            _STATIC_CACHE.move_to_end(target)
+        except KeyError:
+            pass
+        while len(_STATIC_CACHE) > _STATIC_CACHE_MAX:
+            _STATIC_CACHE.popitem(last=False)
     return result
 
 

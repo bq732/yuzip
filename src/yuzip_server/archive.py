@@ -6,22 +6,27 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 
 from . import config as _yz_config
 
 
 _libzstd = None
-_LIBZSTD_FAILED = False   # 加载失败后不再重试，避免每次压缩都去 dlopen
+_LIBZSTD_FAILED = False   # 加载失败后冷却期内不重试，避免每次压缩都去 dlopen
+_LIBZSTD_FAILED_AT = 0.0
+_LIBZSTD_RETRY_SECONDS = 60.0
 _ZSTD_LIB_NAMES = (
     None,                                  # 当前进程（可能已静态链接 libzstd）
     "libzstd.so.1", "libzstd.so", "libzstd.dylib",
 )
 
 def _load_libzstd():
-    """尝试加载 libzstd 并绑定所需符号；失败时返回 None 并记住失败。"""
-    global _libzstd, _LIBZSTD_FAILED
-    if _libzstd is not None or _LIBZSTD_FAILED:
+    """尝试加载 libzstd 并绑定所需符号；失败进入冷却期，到期后重探。"""
+    global _libzstd, _LIBZSTD_FAILED, _LIBZSTD_FAILED_AT
+    if _libzstd is not None:
         return _libzstd
+    if _LIBZSTD_FAILED and time.monotonic() - _LIBZSTD_FAILED_AT < _LIBZSTD_RETRY_SECONDS:
+        return None
     candidates = list(_ZSTD_LIB_NAMES)
     found = ctypes.util.find_library("zstd")
     if found and found not in candidates:
@@ -47,6 +52,7 @@ def _load_libzstd():
         except Exception:
             continue
     _LIBZSTD_FAILED = True
+    _LIBZSTD_FAILED_AT = time.monotonic()
     return None
 def _first_volume(out):
     """分卷压缩时 7-Zip 实际写 out.001；返回真正先创建的路径。"""
@@ -369,9 +375,19 @@ def _do_archive_impl(job, params):
             p1 = subprocess.Popen([_yz_config.SEVENZ, "a", "-ttar", "-so", "-y", "-bb0", dummy] + srcs,
                                   cwd=stream_dir, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            p2 = subprocess.Popen(p2cmd, stdin=p1.stdout, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, text=True,
-                                  errors="surrogateescape", bufsize=1)
+            try:
+                p2 = subprocess.Popen(p2cmd, stdin=p1.stdout, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, text=True,
+                                      errors="surrogateescape", bufsize=1)
+            except Exception:
+                # p2 启动失败会让 p1 沦为孤儿：关掉其输入管道并终止回收，再抛出。
+                p1.stdout.close()
+                try:
+                    p1.terminate()
+                except Exception:
+                    pass
+                p1.wait()
+                raise
             p1.stdout.close()
             _yz_core._job_update(job, proc=p2)
             # 保留两端，这样取消操作也会停止 tar 生产者。

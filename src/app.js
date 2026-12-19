@@ -1725,7 +1725,7 @@ async function doList(password, passwordEncoding) {
   // 换包只清已绑定其它包的密码；未绑定的保留试用（先设密码后开包）
   if (sessionPassword && sessionPasswordPath && sessionPasswordPath !== path) clearSessionPassword();
   const cached = cachedPasswordFor(path);
-  const usePwd = password || cached.password;
+  const usePwd = password !== undefined ? password : cached.password;
   const useEnc = password !== undefined
     ? (passwordEncoding || '')
     : cached.passwordEncoding;
@@ -1812,8 +1812,6 @@ function jobLogText(j) {
 let treeRoot = null;
 let treeNodes = new Map();
 let treeCountsStale = false;
-// 按路径读取节点勾选态的自定义视图：始终由节点计数或全选标志实时推导
-const treeStates = { get(path) { const n = treeNodes.get(path); return n ? nodeState(n) : undefined; } };
 // 复用 Collator，万级成员每次新建太贵
 const NAME_COLLATOR = new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' });
 
@@ -2103,9 +2101,13 @@ function renderTree(reset = false) {
 }
 $('filelist').onscroll = () => { if (treeRoot) paintTree(); };
 $('tree-search').oninput = $('tree-sort').onchange = $('tree-only').onchange = () => {
-  if (!listing?.paged) return renderTree(true);
   clearTimeout(searchDelay);
   const current = listing;
+  if (!listing?.paged) {
+    // 本地过滤同样短防抖，避免每个字符都全树遍历重建；排序/勾选单次事件几乎无感
+    searchDelay = setTimeout(() => { if (current === listing) renderTree(true); }, 120);
+    return;
+  }
   searchDelay = setTimeout(() => { if (current === listing) loadPage(0); }, 200);
 };
 for (const id of ['tree-expand','tree-collapse']) $(id).onclick = () => {
@@ -2343,6 +2345,13 @@ function renderChips(containerId, list, withStats, onRemove) {
     if (seen.has(name)) duplicate.add(name);
     seen.add(name);
   }
+  // 按 basename 分组：只有同 basename 的路径才可能共享后缀，消歧时避免每次全表扫描
+  const byBase = new Map();
+  for (const p of list) {
+    const base = p.split('/').pop();
+    if (!byBase.has(base)) byBase.set(base, []);
+    byBase.get(base).push(p);
+  }
   list.forEach((s, i) => {
     const chip = document.createElement('span'); chip.className = 'chip';
     chip.dataset.path = s;   
@@ -2355,10 +2364,11 @@ function renderChips(containerId, list, withStats, onRemove) {
     name.textContent = short[i] || s;
     if (duplicate.has(short[i])) {
       const parts = s.split('/');
+      const rivals = byBase.get(short[i]) || [];
       for (let count = 2; count <= parts.length; count++) {
         const suffix = parts.slice(-count).join('/');
         name.textContent = suffix;
-        if (!list.some(p => p !== s && p.endsWith('/' + suffix))) break;
+        if (!rivals.some(p => p !== s && p.endsWith('/' + suffix))) break;
       }
     }
     chip.appendChild(name);
@@ -4424,7 +4434,10 @@ $('open-path').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); onExtractPrimary(); }
 });
 
-for (const id of ['alert-modal', 'browse-modal', 'vault-edit-modal', 'backup-modal', 'size-confirm-modal']) {
+// 点背景关闭复用 03-modal.js 的 MODAL_IDS，避免两处硬编码清单漂移；密码框除外——
+// 密码流程必须用取消按钮明确退出，背景误触不应丢弃输入。
+for (const id of MODAL_IDS) {
+  if (id === 'pwd-modal') continue;
   $(id).addEventListener('mousedown', (e) => {
     if (e.target !== $(id)) return;
     if (id === 'alert-modal') $('alert-ok').click();
