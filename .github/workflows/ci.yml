@@ -115,7 +115,7 @@ jobs:
       - name: 回归测试
         env:
           YUZIP_DEV_NO_ACL: '1'
-          EXPECTED_REGRESS: '231'
+          EXPECTED_REGRESS: '233'
           SKIP_MAX: '5'
           YUZIP_TMP: /tmp/yuzip-ci
         run: |
@@ -227,6 +227,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
+      - name: 构建 Rust 解压内核
+        run: |
+          set -euo pipefail
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain stable
+            . "$HOME/.cargo/env"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          cargo build --release --locked --manifest-path rust/yuzip-aes/Cargo.toml
+          echo "YUZIP_AES_LIB=$PWD/rust/yuzip-aes/target/release/libyuzip_aes.dylib" >> "$GITHUB_ENV"
 
       - name: 下载并校验 7-Zip (macOS x64)
         run: |

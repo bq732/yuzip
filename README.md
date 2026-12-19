@@ -86,7 +86,7 @@
 - **加密**支持 7z 和 ZIP。7z 设置密码后会同时加密文件名，ZIP 使用 WinZip AES-256，可指定密码编码。加密 ZIP 不支持分卷。ZIP 支持 ZIP64（超过 4 GB 或 65535 项时自动启用）。
 - **分卷**可选 10 MB 至 4 GB 的预设，也可自定义大小。是否可用取决于格式和加密选项。
 - **线程数**可选自动或 1、2、3、4、8、16；自动模式取「CPU 核数减 1、上限 4、至少 1」（给系统与解压主线程留出余量），并统一作用于 7-Zip 的 `-mmt`、多成员 ZIP 并发和 AES 成员并行解密；手动选择时严格按所选线程数执行。7-Zip 支持任意线程数（含 3 线程）。
-- **WinZip AES 内核**：大于 4 MiB 的 WinZip AES ZIP 成员由内置 Rust 原生内核处理，读盘、AES-CTR 分块并行解密（存储成员）、deflate 解压、HMAC-SHA1 / CRC32 校验与写盘均在原生代码内完成，不再受 Python GIL 限制；小成员保持内存内校验后一次写盘。按分卷拆开的 ZIP 或原生库缺失时自动回退 Python 实现。
+- **ZIP 数据解压内核**：WinZip AES ZIP（小成员写入内存缓冲后一次落盘、大成员写临时文件、分卷 `.001/.002…` 跨卷直读、混合普通成员）以及旧式代码页 ZIP 的 stored/deflate 成员，读盘、AES-CTR 分块并行解密、deflate 解压、HMAC-SHA1 / CRC32 校验与写盘均由内置 Rust 原生内核完成，不再受 Python GIL 限制。Python 仅负责 ZIP 中央目录与文件名解码、密码派生/预检、暂存提交和任务调度；极罕见的 ZIP bzip2/LZMA 成员仍回退 stdlib `zipfile`。
 - **同名处理**默认自动重命名，也可改为覆盖。压缩先写入临时文件，全部成功后再替换目标文件。
 - **tar.zst** 优先使用系统 `libzstd`，缺少该库时尝试调用 `zstd` 命令。
 
@@ -232,7 +232,7 @@
 
 ## 构建
 
-在仓库根目录运行构建脚本。需要 Bash、curl、tar、gzip、xz、Python 3、Rust（`cargo`）和飞牛 [fnpack](https://developer.fnnas.com/docs/cli/fnpack)。构建脚本会在本机 Linux 架构上编译 `rust/yuzip-aes` 的 WinZip AES 原生库；若 `workdir/deps/yuzip-aes/lib/x64/libyuzip_aes.so` 或 `.../arm64/libyuzip_aes.so` 已存在则直接复用，便于 Windows 交叉或离线打包。脚本优先使用系统路径中的 `fnpack` 和 `python3`，找不到 `fnpack` 时再检查 `workdir/fnpack`。如果工具位于其他位置，可设置 `FNPACK` 和 `YUZIP_PY` 指向可执行文件。
+在仓库根目录运行构建脚本。需要 Bash、curl、tar、gzip、xz、Python 3、Rust（`cargo`）和飞牛 [fnpack](https://developer.fnnas.com/docs/cli/fnpack)。构建脚本会在本机 Linux 架构上编译 `rust/yuzip-aes` 的 ZIP 解压原生库；若 `workdir/deps/yuzip-aes/lib/x64/libyuzip_aes.so` 或 `.../arm64/libyuzip_aes.so` 已存在则直接复用，便于 Windows 交叉或离线打包。脚本优先使用系统路径中的 `fnpack` 和 `python3`，找不到 `fnpack` 时再检查 `workdir/fnpack`。如果工具位于其他位置，可设置 `FNPACK` 和 `YUZIP_PY` 指向可执行文件。
 
 ```bash
 # 默认同时构建 x86 和 ARM64
@@ -327,7 +327,7 @@ src/                 应用源码
   icons/             自备静态图标（ICON.PNG 64px、ICON_256.PNG 256px），替换后重新构建即生效
 template/cmd/        fnpack 项目骨架的各生命周期脚本（含卸载保留/删除数据）
 template/wizard/     卸载向导（选择保留/删除配置与数据）
-rust/yuzip-aes/      WinZip AES 原生解密内核（Rust cdylib，安装为 app/bin/libyuzip_aes.so）
+rust/yuzip-aes/      ZIP 数据解压原生内核（Rust cdylib，安装为 app/bin/libyuzip_aes.so）
 build.sh             下载依赖 → 构建原生内核 → 裁剪 Python → 生成 stage → 打包
 tools/               测试脚本（功能回归、契约、分卷、卸载、拆包完整性）、基准脚本（bench-extract.py）与裁剪/生成工具
 docs/screenshots/    README 界面截图（不参与打包）
@@ -345,7 +345,7 @@ app/server.py         HTTP 后端兼容入口（纯标准库，转发到 app/yuz
 app/yuzip_server/     HTTP 后端模块包（随 server.py 一并安装）
 app/www/              前端页面（app.js 已由源码分片生成）与 vendor/trimjs.js
 app/bin/7zzs          静态 7-Zip（默认 26.06）
-app/bin/libyuzip_aes.so  WinZip AES 原生解密内核（Rust，按架构构建）
+app/bin/libyuzip_aes.so  ZIP 数据解压原生内核（Rust，按架构构建）
 app/runtime/          内置 Python 3.12（对应架构）
 wizard/uninstall      卸载数据处理选择
 ```

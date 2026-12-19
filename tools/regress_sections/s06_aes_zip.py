@@ -198,6 +198,73 @@ def _test_aes_large_corrupt_cleans_temp():
 check('AES large corrupt via native kernel', _test_aes_large_corrupt_cleans_temp)
 
 
+def _test_aes_split_volumes_native():
+    """分卷 AES ZIP（.001/.002/.003）由 Rust 多卷读取器直接解压，无需合并临时大包。"""
+    pw = 'pw-split-aes'
+    plain = (bytes(range(256)) * (5 * 1024 * 1024 // 256 + 1))[:5 * 1024 * 1024 + 99]
+    src = build_aes_zip(ROOT + '/aes-split-src.zip', 'split.bin', plain, pw, stored=True)
+    data = open(src, 'rb').read()
+    chunks = [data[:2_000_000], data[2_000_000:4_000_000], data[4_000_000:]]
+    parts = [ROOT + '/aes-split.zip.%03d' % (i + 1) for i in range(len(chunks))]
+    for path, blob in zip(parts, chunks):
+        write_file(path, blob, 'wb')
+    dest = new_dir(ROOT + '/aes-split-out')
+    r = server.do_extract(job(), {'path': parts[0], 'dest': dest, 'password': pw,
+                                  'threads': 3, 'overwrite': True})
+    assert r['files'] == 1 and r['method'] == 'zipfile-aes', r
+    assert open(os.path.join(r['dest'], 'split.bin'), 'rb').read() == plain
+    return '分卷 AES ZIP 多卷读取正确'
+
+
+check('AES split volumes via native kernel', _test_aes_split_volumes_native)
+
+
+def _test_mixed_aes_plain_members():
+    """同一 ZIP 同时含 AES 加密成员与普通未加密成员，两条成员路径都由 Rust 原生内核解出。"""
+    import struct, hashlib, hmac, zlib
+    pw = 'pw-mixed'
+    salt = AES_SALT
+    derived = hashlib.pbkdf2_hmac('sha1', pw.encode(), salt, 1000, 66)
+    key, mac, ver = derived[:32], derived[32:64], derived[64:66]
+    enc_plain = (b'encrypted-member-' * 4000)
+    plain_plain = (b'plain-member-' * 4000)
+    enc_payload = server._AES_CTR(key).decrypt(enc_plain)
+    auth = hmac.new(mac, enc_payload, hashlib.sha1).digest()[:10]
+    enc_data = salt + ver + enc_payload + auth
+    enc_crc = zlib.crc32(enc_plain) & 0xffffffff
+    plain_crc = zlib.crc32(plain_plain) & 0xffffffff
+    enc_extra = struct.pack('<HHH2sBH', 0x9901, 7, 1, b'AE', 3, 0)
+    entries = [
+        (b'encrypted.bin', enc_crc, enc_data, enc_extra, 0x9, 99),
+        (b'plain.bin', plain_crc, plain_plain, b'', 0, 0),
+    ]
+    lfh_parts, cd_parts = [], []
+    offset = 0
+    for name, crc, data, extra, flags, method in entries:
+        lfh = struct.pack('<4s5H3L2H', b'PK\x03\x04', 20, flags, method, 0, 0,
+                          crc, len(data), len(data) if method == 0 and flags == 0 else len(enc_plain),
+                          len(name), len(extra)) + name + extra + data
+        cd = struct.pack('<4s6H3L5H2L', b'PK\x01\x02', 20, 20, flags, method, 0, 0,
+                         crc, len(data), len(data) if method == 0 and flags == 0 else len(enc_plain),
+                         len(name), len(extra), 0, 0, 0, 0, offset) + name + extra
+        lfh_parts.append(lfh); cd_parts.append(cd); offset += len(lfh)
+    cd_blob = b''.join(cd_parts)
+    eocd = struct.pack('<4s4H2LH', b'PK\x05\x06', 0, 0, len(entries), len(entries),
+                       len(cd_blob), offset, 0)
+    zpath = ROOT + '/mixed-aes-plain.zip'
+    write_file(zpath, b''.join(lfh_parts) + cd_blob + eocd, 'wb')
+    dest = new_dir(ROOT + '/mixed-aes-plain-out')
+    r = server.do_extract(job(), {'path': zpath, 'dest': dest, 'password': pw,
+                                  'overwrite': True, 'threads': 3})
+    assert r['files'] == 2 and r['method'] == 'zipfile-aes', r
+    assert open(os.path.join(r['dest'], 'encrypted.bin'), 'rb').read() == enc_plain
+    assert open(os.path.join(r['dest'], 'plain.bin'), 'rb').read() == plain_plain
+    return '混合 AES/普通成员均由原生内核正确解出'
+
+
+check('mixed AES and plain ZIP members via native kernel', _test_mixed_aes_plain_members)
+
+
 def _test_native_aes_loaded_when_configured():
     """配置了原生 AES 库时确认确实加载，避免 CI 静默回退 Python 实现。"""
     if os.environ.get('YUZIP_AES_LIB'):
