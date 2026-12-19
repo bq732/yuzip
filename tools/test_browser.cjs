@@ -62,8 +62,8 @@ const path = require('node:path');
       return true;
     });
     page.on('pageerror', e => {
-      // WebKit 在页面跳转时中断装饰性的 /api/stat 请求会报访问控制错误；业务调用已捕获并允许重试。
-      if (/^\/yuzip\.test\/api\/stat due to access control checks\.$/.test(e.message)) return;
+      // WebKit 在页面跳转时中断装饰性的状态/任务轮询请求会报访问控制错误；业务调用已捕获并允许重试。
+      if (/^\/yuzip\.test\/api\/(?:stat|jobs) due to access control checks\.$/.test(e.message)) return;
       errors.push(e.message);
     });
     await page.route('**/*', async r => {
