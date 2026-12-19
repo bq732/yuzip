@@ -9,6 +9,10 @@ let downloadCollapsed = false;
 let downloadHistoryPreview = null;
 let downloadHistoryRule = '';
 let downloadHistoryBusy = false;
+let downloadRules = [];
+let downloadStatus = null;
+let downloadPollTimer = null;
+let downloadPollInFlight = false;
 
 function applyDownloadCollapsed() {
   const body = $('download-body'), toggle = $('download-toggle');
@@ -16,6 +20,75 @@ function applyDownloadCollapsed() {
   body.hidden = downloadCollapsed;
   toggle.textContent = downloadCollapsed ? '展开' : '收起';
   if (typeof toggle.setAttribute === 'function') toggle.setAttribute('aria-expanded', String(!downloadCollapsed));
+}
+
+function sameDownloadProviders(a, b) {
+  return [...a].sort().join(',') === [...b].sort().join(',');
+}
+
+function duplicateDownloadRule(config) {
+  return downloadRules.some(rule => rule.id !== editingDownload &&
+    (rule.source || '') === config.source && (rule.dest || '') === config.dest &&
+    sameDownloadProviders(rule.providers || [], config.providers));
+}
+
+function clearDownloadPoll() {
+  if (downloadPollTimer != null) { clearTimeout(downloadPollTimer); downloadPollTimer = null; }
+}
+
+function downloadPollActive(view) {
+  return !!view && (view.connected || view.sessionSaved) &&
+    (view.rules || []).some(rule => rule.enabled);
+}
+
+function scheduleDownloadPoll(view = downloadStatus, overrideDelay) {
+  clearDownloadPoll();
+  const state = view;
+  if (!state || (typeof document !== 'undefined' && document.hidden)) return;
+  if (typeof activeTab !== 'undefined' && activeTab !== 'tasks') return;
+  if (!downloadPollActive(state)) return;
+  const interval = Math.max(1, Math.min(3600, Number(state.checkInterval) || 3)) * 1000;
+  let delay;
+  if (typeof overrideDelay === 'number') delay = overrideDelay;
+  else if (typeof state.serverNow !== 'number') return;
+  else if (typeof state.nextCheck === 'number') {
+    const remaining = (state.nextCheck - state.serverNow) * 1000;
+    delay = remaining > 80 ? remaining + 180 : 250;
+  } else {
+    // 刚启用或刚修改间隔时后台会在下一轮登记 nextCheck。
+    delay = 300;
+  }
+  delay = Math.max(120, Math.min(delay, interval + 1000));
+  downloadPollTimer = setTimeout(() => { downloadPollTimer = null; pollDownloadStatus(); }, delay);
+}
+
+async function pollDownloadStatus() {
+  if (downloadPollInFlight) return;
+  if ((typeof document !== 'undefined' && document.hidden) ||
+      (typeof activeTab !== 'undefined' && activeTab !== 'tasks')) return;
+  if (!downloadStatus || !downloadPollActive(downloadStatus)) return;
+  if (downloadBusy) { scheduleDownloadPoll(downloadStatus, 250); return; }
+  downloadPollInFlight = true;
+  const revision = downloadRevision;
+  try {
+    const result = await api('/api/downloads', 'POST', {action:'list'});
+    if ((typeof document !== 'undefined' && document.hidden) ||
+        (typeof activeTab !== 'undefined' && activeTab !== 'tasks')) return;
+    if (downloadBusy || revision !== downloadRevision) {
+      if (downloadStatus) scheduleDownloadPoll(downloadStatus);
+      return;
+    }
+    if (result.revision !== downloadRevision) { renderDownloads(result); return; }
+    downloadStatus = result;
+    scheduleDownloadPoll(result);
+  } catch (e) {
+    if (downloadStatus) {
+      const interval = Math.max(1, Math.min(3600, Number(downloadStatus.checkInterval) || 3)) * 1000;
+      scheduleDownloadPoll({...downloadStatus, nextCheck: null}, Math.min(5000, interval));
+    }
+  } finally {
+    downloadPollInFlight = false;
+  }
 }
 
 function closeHistoryModal() {
@@ -182,9 +255,12 @@ function hideDownloadLogin() {
   $('download-url').removeAttribute('href');
 }
 
-function renderDownloads({connected, sessionSaved = connected, rules = [], providerErrors = {}, revision, loginError, checkInterval = 3}) {
+function renderDownloads({connected, sessionSaved = connected, rules = [], providerErrors = {}, revision, loginError, checkInterval = 3, nextCheck = null, serverNow}) {
   downloadRevision = revision || 'initial';
   downloadProviderErrors = {...providerErrors};
+  downloadRules = rules;
+  downloadStatus = {connected, sessionSaved, rules, checkInterval, nextCheck, serverNow};
+  clearDownloadPoll();
   $('download-test-baidu').hidden = !sessionSaved;
   $('download-test-fnos').hidden = !sessionSaved;
   $('download-interval-row').hidden = !sessionSaved;
@@ -212,6 +288,13 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
   if (!connected) $('download-form').hidden = true;
   const list = $('download-list');
   list.replaceChildren();
+  if (rules.length > 1) {
+    const priority = document.createElement('p');
+    priority.className = 'hint download-priority-hint';
+    priority.id = 'download-priority-hint';
+    priority.textContent = '多个监控同时命中同一压缩包时，按下列顺序由排在最前的监控处理（仅提交一次）；可用「上移」「下移」调整优先级。';
+    list.append(priority);
+  }
   for (const [ruleIndex, rule] of rules.entries()) {
     const row = document.createElement('article');
     const title = document.createElement('strong');
@@ -226,22 +309,32 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
       : '全部下载（仅处理有读写权限的目录）\n→ ') + (rule.dest || '各压缩包所在目录');
     const prefs = document.createElement('p');
     prefs.className = 'hint';
-    const seedLabels = {keep:'BT 做种保留原包', skip:'跳过 BT 做种', normal:'BT 做种按设置'};
+    const seedLabels = {keep:'BT 做种：解压并保留原包', skip:'BT 做种：等待做种完成后再处理', normal:'BT 做种：解压并按监控的删除原包设置'};
     prefs.textContent = [rule.followGlobal === false ? '独立设置' : '跟随全局设置',
       rule.deleteOriginal ? '成功后删除原包' : '保留原包',
       (rule.providers || []).includes('fnos') ? seedLabels[rule.seedPolicy || 'keep'] : ''
     ].filter(Boolean).join(' · ');
-    const details = document.createElement('p');
-    details.className = rule.error ? 'hint download-error' : 'hint';
-    details.textContent = (rule.checked ? '最近检查 ' + new Date(rule.checked * 1000).toLocaleString() + ' · ' : '') +
-      [rule.error, rule.summary, rule.last].filter(Boolean).join('\n');
+    const details = document.createElement('div');
+    details.className = 'hint download-details';
+    const addDetail = (text, error) => {
+      if (!text) return;
+      const line = document.createElement('div');
+      line.className = error ? 'download-detail download-error' : 'download-detail';
+      line.textContent = text;
+      details.append(line);
+    };
+    if (rule.checked) addDetail('最近检查 ' + new Date(rule.checked * 1000).toLocaleString(), false);
+    for (const line of String(rule.error || '').split('\n')) addDetail(line, true);
+    for (const line of String(rule.summary || '').split('\n')) addDetail(line, false);
+    for (const line of String(rule.last || '').split('\n')) addDetail(line, false);
     const actions = document.createElement('div');
     actions.className = 'path-row';
-    function add(label, click, disabled = false) {
+    function add(label, click, disabled = false, title = '') {
       const b = document.createElement('button');
       b.className = 'ghost';
       b.textContent = label;
       b.disabled = disabled;
+      if (title) b.title = title;
       b.onclick = click;
       actions.append(b);
     }
@@ -253,8 +346,10 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
     if (connected && rule.enabled) add('补查历史', () => run('history'));
     if (connected) add('编辑', () => editDownload(rule));
     if (connected && rules.length > 1) {
-      add('上移', () => refreshDownloads({action:'move', id:rule.id, direction:'up'}), ruleIndex === 0);
-      add('下移', () => refreshDownloads({action:'move', id:rule.id, direction:'down'}), ruleIndex === rules.length - 1);
+      add('上移', () => refreshDownloads({action:'move', id:rule.id, direction:'up'}), ruleIndex === 0,
+        '提高优先级：多个监控同时命中同一文件时，由列表靠前的监控处理');
+      add('下移', () => refreshDownloads({action:'move', id:rule.id, direction:'down'}), ruleIndex === rules.length - 1,
+        '降低优先级：多个监控同时命中同一文件时，由列表靠前的监控处理');
     }
     if (connected || rule.enabled) add(rule.enabled ? '暂停' : '启用', () => run(rule.enabled ? 'pause' : 'resume'));
     add('移除', () => showConfirm('移除对' + scopeText + '的监控？已提交的任务和文件不受影响。',
@@ -262,6 +357,7 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
     row.append(title, paths, prefs, details, actions);
     list.append(row);
   }
+  scheduleDownloadPoll(downloadStatus);
 }
 
 async function refreshDownloads(request = {action:'list'}, rule) {
@@ -275,10 +371,12 @@ async function refreshDownloads(request = {action:'list'}, rule) {
   const action = request.action;
   try {
     if (action === 'save') {
-      $('download-form-error').textContent = '';
       const config = downloadConfig();
       if (!config.providers.length) throw Error('请至少选择一个下载器');
       if (config.providers.some(key => downloadProviderErrors[key])) throw Error('请先授权或检测所选下载器');
+      if (duplicateDownloadRule(config))
+        throw Error('已存在相同的监控任务（监控目录、输出目录和下载器选择完全相同），无法重复添加');
+      $('download-form-error').textContent = '';
       const version = downloadEditVersion;
       notice.textContent = '正在确认监控和输出目录权限…';
       await checkDownloadDirs(config);
@@ -325,9 +423,14 @@ async function refreshDownloads(request = {action:'list'}, rule) {
     if (action === 'check') startMonitor(true);
     if (action === 'save') notice.textContent = '目录权限已确认，监控配置已保存';
   } catch (e) {
-    notice.textContent = e.message;
-    notice.classList.add('download-error');
-    if (action === 'save') $('download-form-error').textContent = e.message;
+    if (action === 'save') {
+      notice.textContent = '';
+      notice.classList.remove('download-error');
+      $('download-form-error').textContent = e.message;
+    } else {
+      notice.textContent = e.message;
+      notice.classList.add('download-error');
+    }
     if (action === 'interval') $('download-interval-status').textContent = e.message;
     if (action === 'connect') {
       hideDownloadLogin();
@@ -387,6 +490,11 @@ $('download-history-ok').onclick = async () => {
   }
 };
 applyDownloadCollapsed();
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && downloadStatus) scheduleDownloadPoll(downloadStatus, 120);
+  });
+}
 $('download-interval').onchange = () => {
   $('download-interval-status').textContent = '';
   refreshDownloads({action:'interval', seconds: $('download-interval').value.trim()});

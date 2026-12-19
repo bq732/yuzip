@@ -96,7 +96,7 @@ def download_snapshot(uid, revision):
     with _DOWNLOAD_GUARD:
         view = _DOWNLOAD_VIEWS.get(str(int(uid)))
         if view and view["revision"] != revision:
-            return view
+            return {**view, "serverNow": time.time()}
 
 
 def _check_provider(state, provider):
@@ -423,7 +423,7 @@ def _missing_error(exc):
 def _task_text(run):
     text = "本次检查 %d 条完成记录，提交 %d 个压缩包" % (run["inspected"], run["added"])
     if run["seeding"]:
-        text += "，跳过 %d 个做种中的任务（BT 做种策略）" % run["seeding"]
+        text += "，%d 个做种中的任务等待做种完成后再处理" % run["seeding"]
     if run["skipped"]:
         text += "，未提交 %d 个（%s）" % (run["skipped"], run["reasons"][-1])
     elif not run["matched"]:
@@ -708,7 +708,7 @@ def _download_check(uid, state, rules, *, providers=None, full=False):
 
 
 def _history_preview(uid, state, rule):
-    """只读预览补查历史结果：检测每个下载器并列出可添加压缩包，不提交任务。"""
+    """只读预览补查历史结果：只列出相关错误、可添加压缩包和做种等待提示。"""
     lines = []
     internal = []
     candidates = []
@@ -722,19 +722,14 @@ def _history_preview(uid, state, rule):
             lines.append(label + " · " + _check_error(exc))
             continue
         stats = {}
-        report = []
         try:
-            result = sources.scan(uid, provider, stats, report)
+            result = sources.scan(uid, provider, stats)
         except Exception as exc:
             lines.append(label + " · " + _check_error(exc))
             continue
-        summary = sources.task_summary(stats)
-        if summary:
-            lines.append(label + " · " + summary)
-        for line in report:
-            lines.append(label + " · " + line)
         roots = acl.directory_roots(uid, fresh=True) if not rule["source"] else None
         seed_skipped = 0
+        found = 0
         for key, row in result.items():
             if (provider == "fnos" and sources.is_seeding(provider, row)
                     and rule.get("seedPolicy", "keep") == "skip"):
@@ -767,10 +762,13 @@ def _history_preview(uid, state, rule):
                 index = len(internal)
                 internal.append({"provider": provider, "key": key, "path": path, "size": size})
                 candidates.append({"id": str(index), "provider": label, "path": path, "size": size})
+                found += 1
+        if found:
+            lines.append(label + " · 发现 %d 个可添加的压缩包" % found)
         if seed_skipped:
-            lines.append(label + " · 跳过 %d 个做种中的任务（BT 做种策略）" % seed_skipped)
+            lines.append(label + " · %d 个做种中的任务等待做种完成后再处理" % seed_skipped)
     if candidates:
-        lines.append("共 %d 个可添加的压缩包；补查不会自动提交，确认后仅添加所选任务（保留原包，重名自动另存）。" % len(candidates))
+        lines.append("共 %d 个可添加的压缩包；勾选后点击「添加所选任务」仅提交所选压缩包（保留原包，重名自动另存）。" % len(candidates))
     else:
         lines.append("没有可添加的压缩包。")
     token = ""
@@ -851,14 +849,15 @@ def _download_view(uid, state):
         result.append({**item, "checked": checked, "error": error, "summary": summary})
     view = {"connected": state["connected"], "sessionSaved": "providerErrors" in state, "rules": result,
             "providerErrors": dict(state.get("providerErrors", {})), "loginError": state.get("loginError", ""),
-            "checkInterval": _download_interval(state)}
+            "checkInterval": _download_interval(state), "nextCheck": _DOWNLOAD_NEXT.get(uid)}
     with _DOWNLOAD_GUARD:
         previous = _DOWNLOAD_VIEWS.get(uid, {})
         if all(previous.get(k) == v for k, v in view.items()):
-            return previous
-        view["revision"] = uuid.uuid4().hex
-        _DOWNLOAD_VIEWS[uid] = view
-    return view
+            view = previous
+        else:
+            view["revision"] = uuid.uuid4().hex
+            _DOWNLOAD_VIEWS[uid] = view
+    return {**view, "serverNow": time.time()}
 
 
 def _baseline_provider(uid, state, provider, other_rules=()):
@@ -1066,12 +1065,14 @@ def _download_loop():
     while not _DOWNLOAD_STOP.is_set():
         with _DOWNLOAD_GUARD:
             users = list(_DOWNLOAD_USERS)
-        now = time.time()
+        wake = 1.0
         for uid in users:
             if _DOWNLOAD_STOP.is_set():
                 return
             due = _DOWNLOAD_NEXT.get(uid)
+            now = time.time()
             if due is not None and now < due:
+                wake = min(wake, due - now)
                 continue
             try:
                 with _DOWNLOAD_LOCKS[int(uid) % len(_DOWNLOAD_LOCKS)]:
@@ -1083,11 +1084,17 @@ def _download_loop():
                     full = uid in _DOWNLOAD_FULL_ONCE
                     _DOWNLOAD_FULL_ONCE.discard(uid)
                     _download_check(uid, state, state["rules"], full=full)
-                    _DOWNLOAD_NEXT[uid] = time.time() + _download_interval(state)
+                    interval = _download_interval(state)
+                    _DOWNLOAD_NEXT[uid] = time.time() + interval
+                    # 让界面按下一轮检查时间精确刷新，而不是跟随任务轮询的退避间隔。
+                    _download_view(uid, state)
+                    wake = min(wake, interval)
             except Exception as exc:
-                _DOWNLOAD_NEXT[uid] = time.time() + _download_interval({})
+                interval = _download_interval({})
+                _DOWNLOAD_NEXT[uid] = time.time() + interval
+                wake = min(wake, interval)
                 http_helpers.log("download check failed (%s)" % type(exc).__name__)
-        if _DOWNLOAD_STOP.wait(1):
+        if _DOWNLOAD_STOP.wait(max(0.02, min(wake, 1.0))):
             return
 
 

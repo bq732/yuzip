@@ -326,7 +326,7 @@
           </div>
         </div>
         <div id="download-body">
-        <p class="hint">通过飞牛 AI Agent 接口查询下载进度，默认约每 3 秒检查一次，可在下方设置所有监控共用的检查间隔。同一账号的多个监控任务共享每个下载器的查询结果；未填写监控目录时监控所选下载器的全部下载，仅处理当前账号有读写权限的目录。检测按钮会全量读取完成记录并核对文件是否存在及读取权限。</p>
+        <p class="hint">通过飞牛 AI Agent 接口查询下载进度，默认约每 3 秒检查一次，可在下方设置所有监控共用的检查间隔，界面文字也会按该间隔刷新。同一账号的多个监控任务共享每个下载器的查询结果；未填写监控目录时监控所选下载器的全部下载，仅处理当前账号有读写权限的目录。检测按钮会全量读取完成记录并核对文件是否存在及读取权限。</p>
         <details id="download-limited" hidden>
           <summary id="download-available"></summary>
           <p class="hint" id="download-unavailable"></p>
@@ -379,10 +379,10 @@
             <label for="download-seed-policy">BT 做种任务（飞牛下载中心）</label>
             <select id="download-seed-policy">
               <option value="keep">解压并保留原包（不影响做种）</option>
-              <option value="skip">跳过，不做处理</option>
-              <option value="normal">按监控的删除原包设置</option>
+              <option value="skip">等待做种完成后再处理</option>
+              <option value="normal">解压并按监控的删除原包设置</option>
             </select>
-            <small class="hint">对仍处于做种状态（seeding、uploading、stalledUP 等）的 BT 压缩包生效；选择保留原包时不会删除正在做种的文件。</small>
+            <small class="hint">对仍处于做种状态（seeding、uploading、stalledUP 等）的 BT 压缩包生效：解压并保留原包不会删除正在做种的文件；等待做种完成后再处理会暂不提交，做种结束后再按监控处理；解压并按监控的删除原包设置会立即解压，并遵循下方「全部解压成功后删除原始压缩包」设置。</small>
           </div>
           <div class="download-options">
             <div class="path-row">
@@ -422,7 +422,7 @@
             <label class="check"><input type="checkbox" id="download-delete"> 全部解压成功后删除原始压缩包</label>
             <p class="hint" id="download-risk" hidden></p>
           </div>
-          <p class="hint">新建、切换监控范围或重新启用时登记历史记录。仅修改解压设置或输出目录会保留待处理记录。同一文件命中多个监控时，按列表从上到下的顺序决定优先级，可用任务上的「上移」「下移」调整。</p>
+          <p class="hint">新建、切换监控范围或重新启用时登记历史记录。仅修改解压设置或输出目录会保留待处理记录。同一文件命中多个监控时，由列表最靠前的监控处理且只提交一次，可用任务上的「上移」「下移」调整优先级。</p>
           <p class="hint download-error" role="alert" id="download-form-error"></p>
           <div class="path-row"><button class="primary" id="download-save">保存并启用</button><button class="ghost" id="download-cancel">取消</button></div>
         </div>

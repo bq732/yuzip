@@ -1114,13 +1114,17 @@ input[type=checkbox]{accent-color:#1869e3}
 #download-form .download-error{color:var(--danger)}
 #download-list .download-path{margin-block:6px}
 #download-list .hint{margin-block:4px}
+#download-list .download-priority-hint{margin:0 0 8px;line-height:1.55}
+.download-details{display:flex;flex-direction:column;gap:2px}
+#download-list .download-detail{white-space:pre-wrap}
+#download-list .download-detail.download-error{color:var(--danger)}
 #download-body[hidden]{display:none}
 #download-panel .card-head .path-row{gap:8px}
 .history-box{width:min(560px,100%)}
 #download-history-report{white-space:pre-wrap;margin:0;max-height:min(30vh,220px);overflow:auto}
 .history-list{display:flex;flex-direction:column;max-height:min(38vh,320px);overflow:auto;border:1px solid var(--line);border-radius:8px}
 .history-list[hidden]{display:none}
-.history-item{display:flex;align-items:flex-start;gap:8px;padding:8px 10px;border-top:1px solid var(--line);font-size:13px;line-height:1.45}
+.history-item{display:flex;flex-direction:row;align-items:flex-start;gap:8px;padding:8px 10px;border-top:1px solid var(--line);font-size:13px;line-height:1.45;min-width:0}
 .history-item:first-child{border-top:0}
 .history-item input{margin-top:2px;flex:none}
 .history-item .history-path{flex:1;min-width:0;overflow-wrap:anywhere;white-space:pre-wrap}

@@ -453,7 +453,9 @@ class DownloadTest(unittest.TestCase):
             submit.assert_not_called()
             self.assertTrue(preview["token"])
             self.assertEqual([c["path"] for c in preview["candidates"]], [str(self.source / "old.zip")])
-            self.assertTrue(any("飞牛下载中心 · 文件核对" in line for line in preview["lines"]))
+            self.assertTrue(any("飞牛下载中心 · 发现 1 个可添加的压缩包" in line for line in preview["lines"]))
+            self.assertFalse(any("文件核对" in line or "任务列表" in line or "state=" in line
+                                 for line in preview["lines"]))
             result = self.action("history_add", id=rid, token=preview["token"],
                                  ids=[c["id"] for c in preview["candidates"]])
             self.assertEqual((result["added"], result["already"]), (1, 0))
@@ -1063,7 +1065,7 @@ class DownloadTest(unittest.TestCase):
             rule = self.action("check", id=rid)["rules"][0]
             submit.assert_not_called()
             self.assertFalse(rule["error"])
-            self.assertIn("跳过 1 个做种中的任务", rule["last"])
+            self.assertIn("1 个做种中的任务等待做种完成后再处理", rule["last"])
             saved = store.read_bytes()
             self.action("check", id=rid)
             submit.assert_not_called()
@@ -1122,10 +1124,21 @@ class DownloadTest(unittest.TestCase):
         view = self.action("interval", seconds=7)
         self.assertEqual(view["checkInterval"], 7)
         self.assertEqual(dl._download_interval(dl._load_downloads(self.uid)), 7)
+        supported = {k for k, v in view.items() if k not in ("serverNow",)}
         for bad in (0, 3601, "abc", True, None, 1.5):
             with self.assertRaisesRegex(ValueError, "检查间隔"):
                 self.action("interval", seconds=bad)
-        self.assertEqual(self.action("list")["checkInterval"], 7)
+        listed = self.action("list")
+        self.assertEqual(listed["checkInterval"], 7)
+        self.assertEqual({k for k in listed if k not in ("serverNow",)}, supported)
+        self.assertIsInstance(listed["serverNow"], float)
+        self.assertIsNone(listed["nextCheck"])
+        dl._DOWNLOAD_NEXT[self.uid] = listed["serverNow"] + 7
+        scheduled = self.action("list")
+        self.assertAlmostEqual(scheduled["nextCheck"], dl._DOWNLOAD_NEXT[self.uid], places=3)
+        snapshot = dl.download_snapshot(self.uid, "stale")
+        self.assertIsInstance(snapshot["serverNow"], float)
+        self.assertEqual(snapshot["nextCheck"], scheduled["nextCheck"])
 
     def test_stored_provider_error_auto_recovers_in_background(self):
         rid = self.add("fnos")
@@ -1257,6 +1270,9 @@ class DownloadTest(unittest.TestCase):
             submit.assert_not_called()
             self.assertEqual(len(preview["candidates"]), 2)
             self.assertIn("共 2 个可添加的压缩包", preview["lines"][-1])
+            self.assertTrue(any("发现 2 个可添加的压缩包" in line for line in preview["lines"]))
+            self.assertFalse(any("任务列表" in line or "文件核对" in line or "字段可用性" in line
+                                 for line in preview["lines"]))
             chosen = preview["candidates"][1]
             result = self.action("history_add", id=rid, token=preview["token"], ids=[chosen["id"]])
             self.assertEqual((result["added"], result["already"]), (1, 0))

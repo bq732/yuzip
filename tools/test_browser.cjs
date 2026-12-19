@@ -25,6 +25,8 @@ const path = require('node:path');
     const errors = [];
     let paged = false, recovered = false, taskRows = [];
     let connected = false, monitors = [], monitorSeq = 0, downloadSnapshot, checks = [], checkInterval = 3;
+    let autoPoll = false, pollCount = 0;
+    const pollTimes = [];
     const historyAdded = [];
     let loginURL = '/signin?scope=trim.user.all';
     let downloadLists = 0;
@@ -95,7 +97,18 @@ const path = require('node:path');
         }
         if (name === 'api/downloads') {
           const arg = r.request().postDataJSON();
-          if (arg.action === 'list') downloadLists++;
+          if (arg.action === 'list') {
+            downloadLists++;
+            if (autoPoll) {
+              pollCount++;
+              pollTimes.push(Date.now());
+              const now = Date.now() / 1000;
+              return r.fulfill({json:{ok:true, revision:'poll-' + pollCount, connected:true, sessionSaved:true,
+                rules:monitors.map(m => ({...m, checked:now, error:'',
+                  summary:'飞牛下载中心 · 轮询 ' + pollCount, last:'本次检查 1 条完成记录'})),
+                providerErrors:{}, checkInterval:1, nextCheck:now + 1, serverNow:now}});
+            }
+          }
           if (arg.action === 'validate') {
             checks.push(arg);
             if (arg.dest === '/vol2/只读') return r.fulfill({status:400,json:{ok:false,error:'输出目录不可写'}});
@@ -131,8 +144,8 @@ const path = require('node:path');
           if (arg.action === 'history') {
             return r.fulfill({json:{ok:true,history:{
               token:'hist-token',
-              lines:['飞牛下载中心 · 任务列表 2 条，确认完成 1 条','飞牛下载中心 · 文件核对：可读取压缩包 1 个；无读取权限 0 个；文件已不存在 0 个；无法处理 0 个',
-                '共 1 个可添加的压缩包；补查不会自动提交，确认后仅添加所选任务（保留原包，重名自动另存）。'],
+              lines:['飞牛下载中心 · 发现 1 个可添加的压缩包',
+                '共 1 个可添加的压缩包；勾选后点击「添加所选任务」仅提交所选压缩包（保留原包，重名自动另存）。'],
               candidates:[{id:'0',provider:'飞牛下载中心',path:'/vol1/收件/待补查.zip',size:2048}]
             }}});
           }
@@ -1179,7 +1192,10 @@ const path = require('node:path');
     assert.equal(monitors[0].recursive,true);
     assert.deepEqual(monitors[0].providers,['fnos','baidu']);
     assert.equal(monitors[0].seedPolicy,'skip');
-    assert.match(await page.locator('#download-list article').first().innerText(),/跳过 BT 做种/);
+    assert.match(await page.locator('#download-list article').first().innerText(),/BT 做种：等待做种完成后再处理/);
+    assert.equal(await page.locator('#download-seed-policy option[value=skip]').textContent(),'等待做种完成后再处理');
+    assert.equal(await page.locator('#download-seed-policy option[value=normal]').textContent(),'解压并按监控的删除原包设置');
+    assert.equal(await page.locator('#download-priority-hint').count(),0);
     await page.locator('#download-list article').first().getByText('编辑').click();
     assert.equal(await page.isVisible('#download-seed-row'),true);
     assert.equal(await page.inputValue('#download-seed-policy'),'skip');
@@ -1207,19 +1223,25 @@ const path = require('node:path');
     await page.waitForFunction(() => document.querySelectorAll('#download-list article').length === 2);
     assert.deepEqual(asked.slice(beforeSave).sort(),['/vol1/网盘','/vol2/解包']);
     assert.deepEqual(monitors[1].providers,['baidu']);
+    assert.match(await page.locator('#download-priority-hint').textContent(),/多个监控同时命中同一压缩包.*上移.*下移/);
+    assert.match(await page.locator('#download-list article').first().getByText('上移').getAttribute('title'),/提高优先级/);
     assert.equal(monitors[1].recursive,false);
     assert.equal(monitors[1].options.recursiveLimit,36);
     assert.equal(monitors[1].options.keepHiddenCarriers,true);
     assert.equal(monitors[1].options.defaultThreads,'2');
     assert.equal(monitors[1].options.autoPassword,true);
     assert.equal(checks.at(-1).deleteOriginal,true);
-    // 相同监控目录、输出目录和下载器选择的项目不能重复添加。
+    // 相同监控目录、输出目录和下载器选择的项目不能重复添加；重复在本地拦截，不显示权限确认进度或额外校验。
     await page.click('#download-new');
     await page.fill('#download-source','/vol1/收件');
+    const duplicateChecks = checks.length, duplicateLists = downloadLists;
     await page.click('#download-save');
     await page.waitForSelector('#download-form-error:visible');
     assert.match(await page.textContent('#download-form-error'), /已存在相同的监控任务/);
     assert.equal(monitors.length,2);
+    assert.equal(checks.length,duplicateChecks);
+    assert.equal(downloadLists,duplicateLists);
+    assert.equal(await page.textContent('#download-notice'),'');
     await page.click('#download-cancel');
     // 上移/下移调整优先级；移动不改变项目内容。
     await page.locator('#download-list article').last().getByText('上移').click();
@@ -1239,10 +1261,16 @@ const path = require('node:path');
     await page.locator('#download-list article').first().getByText('补查历史').click();
     await page.waitForSelector('#download-history-modal:visible');
     assert.equal(await page.isVisible('#size-confirm-modal'),false);
-    assert.match(await page.textContent('#download-history-report'), /任务列表 2 条[\s\S]*文件核对：可读取压缩包 1 个/);
-    assert.match(await page.textContent('#download-history-report'), /补查不会自动提交/);
+    assert.match(await page.textContent('#download-history-report'), /飞牛下载中心 · 发现 1 个可添加的压缩包[\s\S]*共 1 个可添加的压缩包/);
+    assert.doesNotMatch(await page.textContent('#download-history-report'), /任务列表|文件核对|字段可用性|state=/);
     assert.equal(await page.locator('#download-history-list input[type=checkbox]').count(),1);
     assert.match(await page.textContent('#download-history-list'), /待补查\.zip/);
+    const historyBox = await page.locator('#download-history-list .history-item').boundingBox();
+    const checkBox = await page.locator('#download-history-list .history-item input[type=checkbox]').boundingBox();
+    const pathBox = await page.locator('#download-history-list .history-item .history-path').boundingBox();
+    assert(pathBox.x > checkBox.x && pathBox.y < checkBox.y + checkBox.height,
+      '补查历史的选择框与路径应在同一行');
+    assert(historyBox.height < 48, '补查历史条目不应因选择框换行而增高');
     assert.equal(historyAdded.length,0);
     await page.uncheck('#download-history-list input[type=checkbox]');
     await page.click('#download-history-ok');
@@ -1264,12 +1292,19 @@ const path = require('node:path');
     await page.click('#download-new');
     await page.fill('#download-source','/vol1/草稿');
     downloadSnapshot = {revision:'expired',connected:true,providerErrors:{fnos:'下载中心未授权'},
-      rules:monitors.map(m => ({...m,error:'百度网盘 · 飞牛授权失效，请重新授权',
-        summary:'飞牛下载中心 · 任务列表 2 条',last:'本次检查 1 条完成记录'}))};
+      rules:monitors.map(m => ({...m,checked:1710100000,error:'百度网盘 · 飞牛授权失效，请重新授权',
+        summary:'飞牛下载中心 · 任务列表 2 条\n百度网盘 · 完成列表返回 1 条',
+        last:'本次检查 1 条完成记录'}))};
     await page.waitForFunction(() => !document.getElementById('download-limited').hidden &&
       document.getElementById('download-unavailable').textContent.includes('下载中心未授权'));
     assert.equal(await page.locator('#download-alert').count(),0);
     assert.match(await page.textContent('#download-list article'), /检查失败[\s\S]*百度网盘 · 飞牛授权失效[\s\S]*飞牛下载中心 · 任务列表 2 条/);
+    const detailLines = await page.locator('#download-list article').first().locator('.download-detail').evaluateAll(els => els.map(el => ({text:el.textContent, red:el.classList.contains('download-error')})));
+    assert.deepEqual(detailLines.map(x => x.text), ['最近检查 ' + new Date(1710100000 * 1000).toLocaleString(),
+      '百度网盘 · 飞牛授权失效，请重新授权','飞牛下载中心 · 任务列表 2 条','百度网盘 · 完成列表返回 1 条',
+      '本次检查 1 条完成记录']);
+    assert.deepEqual(detailLines.map(x => x.red), [false,true,false,false,false]);
+    assert.equal(await page.locator('#download-list article').first().locator('.download-details.download-error').count(),0);
     assert.match(await page.textContent('#download-summary'),/1 项异常/);
     assert.equal(await page.inputValue('#download-source'),'/vol1/草稿');
     assert.match(await page.textContent('#download-available'),/百度网盘/);
@@ -1310,6 +1345,20 @@ const path = require('node:path');
     await checkConfirmation('移除监控','移除');
     await page.click('#size-confirm-ok');
     await page.waitForFunction(() => document.querySelectorAll('#download-list article').length === 1);
+    // 界面文字按配置的检查间隔与下一轮检查时间刷新，不再落后于任务轮询的空闲退避。
+    downloadSnapshot = null;
+    autoPoll = true;
+    await page.click('#tab-extract');
+    await page.click('#tab-tasks');
+    await page.waitForFunction(() => document.getElementById('download-list').textContent.includes('轮询 1'));
+    await page.waitForFunction(() => document.getElementById('download-list').textContent.includes('轮询 2'));
+    assert.equal(pollTimes.length, 2);
+    assert(pollTimes[1] - pollTimes[0] >= 900 && pollTimes[1] - pollTimes[0] < 2200,
+      '检查间隔 1 秒时界面应在下一轮检查后刷新');
+    autoPoll = false;
+    await page.click('#tab-extract');
+    await page.click('#tab-tasks');
+    await page.waitForFunction(() => !document.getElementById('download-list').textContent.includes('轮询 '));
     console.log('PASS download full-disk monitor UI, provider checkboxes and responsive layout');
     const complete = {done:true,ok:true,progress:100,state:'success',clearable:true};
     const dest = '/vol1/解压 结果/资料.2026';
