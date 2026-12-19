@@ -875,6 +875,9 @@ const path = require('node:path');
     await page.setViewportSize({width:1366,height:768});
     await Promise.all([page.waitForResponse('**/api/extract'), page.waitForResponse('**/api/jobs?**'),
       page.click('#btn-extract')]);
+    await page.waitForSelector('#panel-tasks:not([hidden])');
+    assert(await page.isHidden('#panel-extract'));
+    assert.equal(await page.textContent('#tab-tasks').then(t => t.includes('任务')), true);
     assert.equal(submitted.options.keepOriginal,true);
     assert.deepEqual(submitted.selection,{id:'test-ref',ids:[29999],exclude:true});
     assert(!('members' in submitted));

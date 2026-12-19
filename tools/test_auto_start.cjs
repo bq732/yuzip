@@ -20,11 +20,17 @@ function setup() {
     cachedPasswordFor: () => ({ password: '', passwordEncoding: '' }),
     syncArchiveButton() {}, renderListing() {}, toast() {},
     showAlert: assert.fail, asks: [], jobs: [], probe: {}, result: {},
+    activeTab: 'extract', tab: null, jobParams: new Map(),
+    showTab(name) { ctx.tab = name; ctx.activeTab = name; },
   });
   ctx.askPassword = (message, ok, mode, cancel) => ctx.asks.push({ ok, cancel });
   ctx.setSessionPassword = pwd => { ctx.sessionPassword = pwd; };
   ctx.clearSessionPassword = () => { ctx.sessionPassword = ''; };
-  ctx.startJob = async (url, payload) => ctx.jobs.push(payload);
+  ctx.startJob = async (url, payload, title, onSubmitted) => {
+    ctx.jobs.push(payload);
+    if (onSubmitted) onSubmitted();
+    return 'job-' + ctx.jobs.length;
+  };
   ctx.api = async url => {
     if (url === '/api/probe') return ctx.probe;
     assert.equal(url, '/api/list');
@@ -55,11 +61,14 @@ test('确认格式时只自动启动一次，提交前再次探测到兜底则�
   const app = setup();
   await app.doList();
   await app.doList();
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(app.jobs.length, 1);
+  assert.equal(app.tab, 'tasks');
   const changed = setup();
   changed.probe.fromSuffix = true;
   await changed.doList();
   assert.equal(changed.jobs.length, 0);
+  assert.equal(changed.tab, null);
 });
 
 test('密码弹窗后仍遵守兜底规则，自动命中时清除先前的错误输入', async () => {
@@ -233,7 +242,10 @@ test('单包预览后可手动解压，探测期间增加第二个包不自动�
 
   // 用户主动点击才进入上游的批量预检和提交逻辑。
   const calls = [];
-  app.api = async (url, method, data) => { calls.push({ url, data }); return {}; };
+  app.api = async (url, method, data) => {
+    calls.push({ url, data });
+    return url === '/api/batch-extract' ? { ids: ['batch-1', 'batch-2'], count: 2 } : {};
+  };
   app.startMonitor = () => {};
   app.$('policy').value = 'overwrite';
   await app.$('btn-extract').onclick();
@@ -241,6 +253,7 @@ test('单包预览后可手动解压，探测期间增加第二个包不自动�
   assert.deepEqual([...calls[1].data.paths], ['/vol1/test.7z', '/vol1/another.zip']);
   assert.equal(calls[1].data.overwrite, true);
   assert.equal(calls[1].data.autoRename, false);
+  assert.equal(app.tab, 'tasks');
 });
 
 test('批次复用启用后由后台逐包验密，默认仍在预检时询问', async () => {
