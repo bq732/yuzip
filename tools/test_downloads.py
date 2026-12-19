@@ -496,6 +496,49 @@ class DownloadTest(unittest.TestCase):
             submit.assert_called_once()
         self.assertEqual(self.action("remove", id=rid)["rules"], [])
 
+    def test_startup_baseline_records_history_without_submit(self):
+        rid = self.add(recursive=True)
+        down = self.archive(self.source, "down.zip")
+        self.report(down)
+        dl._DOWNLOAD_BASELINE_ONCE.add((self.uid, "fnos"))
+        with patch.object(jobs, "submit_job") as submit:
+            state = dl._load_downloads(self.uid)
+            dl._download_check(self.uid, state, state["rules"])
+            submit.assert_not_called()
+        self.assertNotIn((self.uid, "fnos"), dl._DOWNLOAD_BASELINE_ONCE)
+        rule = self.action("list")["rules"][0]
+        self.assertIn("启动后登记 1 条新增完成记录为历史", rule["last"])
+        self.assertIn("补查历史", rule["last"])
+        preview = self.action("history", id=rid)["history"]
+        self.assertEqual([c["path"] for c in preview["candidates"]], [str(down)])
+        after = self.archive(self.source, "after.zip")
+        self.report(after)
+        with patch.object(jobs, "submit_job") as submit:
+            state = dl._load_downloads(self.uid)
+            dl._download_check(self.uid, state, state["rules"])
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(after))
+        self.assertNotIn("启动后登记", self.action("list")["rules"][0]["last"])
+
+    def test_startup_baseline_survives_provider_error(self):
+        rid = self.add("fnos", True, self.output)
+        path = self.archive(self.source, "down.zip")
+        self.report(path)
+        dl._DOWNLOAD_BASELINE_ONCE.add((self.uid, "fnos"))
+        with patch.object(api, "fncli", side_effect=ValueError("飞牛会话缺失或授权失效")), \
+                patch.object(jobs, "submit_job") as submit:
+            state = dl._load_downloads(self.uid)
+            dl._download_check(self.uid, state, state["rules"])
+            submit.assert_not_called()
+        self.assertIn((self.uid, "fnos"), dl._DOWNLOAD_BASELINE_ONCE)
+        with patch.object(jobs, "submit_job") as submit:
+            state = dl._load_downloads(self.uid)
+            dl._download_check(self.uid, state, state["rules"])
+            submit.assert_not_called()
+        self.assertNotIn((self.uid, "fnos"), dl._DOWNLOAD_BASELINE_ONCE)
+        preview = self.action("history", id=rid)["history"]
+        self.assertEqual([c["path"] for c in preview["candidates"]], [str(path)])
+
     def test_fnos_summary_retry_and_file_change_recheck(self):
         rid = self.add(recursive=True)
         path = self.archive(self.sub)

@@ -24,7 +24,7 @@ _MAX_PENDING_TRIES = 10
 _CHECK_INTERVAL = 3
 _CHECK_INTERVAL_MIN, _CHECK_INTERVAL_MAX = 1, 3600
 _DOWNLOAD_NEXT = {}
-_DOWNLOAD_FULL_ONCE = set()
+_DOWNLOAD_BASELINE_ONCE = set()
 _DOWNLOAD_HISTORY = {}
 _HISTORY_TOKEN_TTL = 600
 _HISTORY_TOKEN_MAX = 32
@@ -445,6 +445,8 @@ def _task_text(run):
         text += "，跳过 %d 个无读写权限的下载" % run["permission"]
     if run["invalid"]:
         text += "，跳过 %d 个无法处理的下载" % run["invalid"]
+    if run.get("history"):
+        text += "，启动后另有 %d 条新增完成记录登记为历史（可补查历史）" % run["history"]
     if not run["added"] and run["matched"] and not (run["permission"] or run["invalid"]
                                                    or run["skipped"] or run["missing"]
                                                    or run["queue_full"] or run["seeding"]):
@@ -456,7 +458,7 @@ def _new_run():
     return {"inspected": 0, "added": 0, "skipped": 0, "reasons": [], "matched": False,
             "matched_scope": False, "deferred": False, "already": 0, "pending": False,
             "pending_errors": [], "permission": 0, "invalid": 0, "missing": 0, "queue_full": 0,
-            "seeding": 0, "summaries": [], "provider_errors": [], "touched": False}
+            "seeding": 0, "history": 0, "summaries": [], "provider_errors": [], "touched": False}
 
 
 def _full_disk_skip_kind(exc):
@@ -469,19 +471,33 @@ def _full_disk_skip_kind(exc):
     return ""
 
 
-def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs_cache, *, full=False):
+def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs_cache, *,
+                        full=False, baseline=False):
     """获取一次下载器完成记录，按所有订阅该下载器的监控复用并提交。"""
     monitor = _monitor_for(state, provider)
     stats = {}
     done_keys = {key for key, entry in monitor["tasks"].items()
                  if isinstance(entry, list) and len(entry) >= 2 and entry[1] == _TASK_DONE}
-    rows = sources.completed_tasks(uid, provider, stats, known=() if full else done_keys)
+    rows = sources.completed_tasks(uid, provider, stats, known=() if (full or baseline) else done_keys)
     dirty = False
+    new_keys = []
     for key in rows:
         monitor_entry = monitor["tasks"].get(key)
         if monitor_entry is None:
             _register_task(monitor, key)
+            new_keys.append(key)
             dirty = True
+    if baseline and new_keys:
+        # 程序未运行期间完成的下载只登记历史，不自动提交，由用户补查历史后选择。
+        for key in new_keys:
+            entry = monitor["tasks"].get(key)
+            if isinstance(entry, list) and len(entry) >= 2:
+                entry[1] = _TASK_DONE
+                entry[2:] = []
+        for rule in provider_rules:
+            run = runs[rule["id"]]
+            run["history"] += len(new_keys)
+            run["touched"] = True
     for rule in provider_rules:
         if rule.get("born", {}).get(provider, 0) is None:
             rule.setdefault("born", {})[provider] = monitor["seq"]
@@ -643,6 +659,8 @@ def _download_check(uid, state, rules, *, providers=None, full=False):
             break
         provider_rules = [r for r in rules if r["enabled"] and provider in r["providers"]]
         if not provider_rules:
+            # 没有启用的监控订阅该下载器时不查询，也不保留启动基线标记。
+            _DOWNLOAD_BASELINE_ONCE.discard((uid, provider))
             continue
         stored = state.get("providerErrors", {}).get(provider)
         if stored:
@@ -674,8 +692,11 @@ def _download_check(uid, state, rules, *, providers=None, full=False):
                 run["provider_errors"].append(sources.PROVIDERS[provider] + " · " + str(exc))
             continue
         try:
+            baseline = (uid, provider) in _DOWNLOAD_BASELINE_ONCE
             dirty = _reconcile_provider(uid, state, provider, provider_rules,
-                                        runs, order, prefs_cache, full=full) or dirty
+                                        runs, order, prefs_cache,
+                                        full=full or baseline, baseline=baseline) or dirty
+            _DOWNLOAD_BASELINE_ONCE.discard((uid, provider))
         except Exception as exc:
             message = sources.PROVIDERS[provider] + " · " + _check_error(exc)
             for rule in provider_rules:
@@ -696,6 +717,11 @@ def _download_check(uid, state, rules, *, providers=None, full=False):
                 dirty = True
             if run["skipped"] or run["missing"]:
                 local_error = text
+        elif run.get("history"):
+            text = "启动后登记 %d 条新增完成记录为历史，仅处理后续新下载；如需处理这些记录请点「补查历史」" % run["history"]
+            if rule.get("last") != text:
+                rule["last"] = text
+                dirty = True
         errors = list(run["provider_errors"])
         if local_error:
             errors.append(local_error)
@@ -1112,9 +1138,7 @@ def _download_loop():
                             and any(r.get("enabled") for r in state.get("rules", []))):
                         _DOWNLOAD_NEXT.pop(uid, None)
                         continue
-                    full = uid in _DOWNLOAD_FULL_ONCE
-                    _DOWNLOAD_FULL_ONCE.discard(uid)
-                    _download_check(uid, state, state["rules"], full=full)
+                    _download_check(uid, state, state["rules"])
                     interval = _download_interval(state)
                     _DOWNLOAD_NEXT[uid] = time.time() + interval
                     # 让界面按下一轮检查时间精确刷新，而不是跟随任务轮询的退避间隔。
@@ -1144,7 +1168,10 @@ def start_downloads():
                 if (("providerErrors" in state or state.get("connected"))
                         and any(r.get("enabled") for r in state["rules"])):
                     _DOWNLOAD_USERS.add(uid)
-                    _DOWNLOAD_FULL_ONCE.add(uid)
+                    for rule in state["rules"]:
+                        if rule.get("enabled"):
+                            for provider in rule.get("providers", []):
+                                _DOWNLOAD_BASELINE_ONCE.add((uid, provider))
                     _DOWNLOAD_NEXT.pop(uid, None)
             except (OSError, ValueError, KeyError, TypeError):
                 continue
