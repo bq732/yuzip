@@ -48,6 +48,25 @@ def _load_libzstd():
             continue
     _LIBZSTD_FAILED = True
     return None
+def _source_total_bytes(paths):
+    """估算源文件总字节数（目录递归累加），用于流式压缩的进度百分比。"""
+    total = 0
+    for path in paths:
+        try:
+            if os.path.isdir(path):
+                for root, _dirs, files in os.walk(path):
+                    for name in files:
+                        try:
+                            total += os.path.getsize(os.path.join(root, name))
+                        except OSError:
+                            pass
+            else:
+                total += os.path.getsize(path)
+        except OSError:
+            pass
+    return total
+
+
 def _first_volume(out):
     """分卷压缩时 7-Zip 实际写 out.001；返回真正先创建的路径。"""
     first = out + ".001"
@@ -207,6 +226,7 @@ def archive_default_name(sources, fmt):
 
 def do_archive(job, params):
     """任务入口：无论成功、失败还是取消，都释放输出名占用。"""
+    _yz_core._job_update(job, stage="正在压缩", progress=0)
     try:
         return _do_archive_impl(job, params)
     finally:
@@ -249,6 +269,7 @@ def _do_archive_impl(job, params):
     def _finish(result):
         """收尾：覆盖模式把临时归档换成正式名字，并把说明挂上。"""
         if out != final_out:
+            _yz_core._job_update(job, stage="正在提交文件")
             _promote_output(out, final_out)
             _yz_vault._temp_journal_remove_many((out,))
             result["output"] = final_out
@@ -369,9 +390,9 @@ def _do_archive_impl(job, params):
             p1 = subprocess.Popen([_yz_config.SEVENZ, "a", "-ttar", "-so", "-y", "-bb0", dummy] + srcs,
                                   cwd=stream_dir, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            # 必须二进制块读：text 流 read(n) 会攒满块或等到 EOF 才返回，导致进度积压到进程退出才显示。
             p2 = subprocess.Popen(p2cmd, stdin=p1.stdout, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, text=True,
-                                  errors="surrogateescape", bufsize=1)
+                                  stderr=subprocess.STDOUT, bufsize=0)
             p1.stdout.close()
             _yz_core._job_update(job, proc=p2)
             # 保留两端，这样取消操作也会停止 tar 生产者。
@@ -479,11 +500,8 @@ def _do_archive_impl(job, params):
             try:
                 with open(out, "wb") as dst:
                     # 多源 tar.zst 经 7zz tar 流转出，用所有源文件大小之和估算总输入量，
-                    # 让进度条随 libzstd 已读字节推进；stat 失败则回退为不更新（与原行为一致）。
-                    try:
-                        total = sum(os.path.getsize(p) for p in srcs)
-                    except OSError:
-                        total = 0
+                    # 让进度条随 libzstd 已读字节推进；目录递归估算总字节，stat 失败按 0 处理。
+                    total = _source_total_bytes(srcs)
 
                     def _progress(n):
                         # 进程内压缩逐块轮询取消，点停止立即中断。
@@ -528,8 +546,7 @@ def _do_archive_impl(job, params):
             try:
                 p = subprocess.Popen([zstd_bin, "-q", "-f", zlevel, zthreads, "-o", out, "--", srcs[0]],
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT, text=True,
-                                     errors="surrogateescape", bufsize=1)
+                                     stderr=subprocess.STDOUT, bufsize=0)
                 _yz_core._job_update(job, proc=p, procs=[p])
                 try:
                     out_log = _yz_runner._pump_pipeline(job, [p], stream=p.stdout, log=job["log"],

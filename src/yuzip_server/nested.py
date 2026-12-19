@@ -55,8 +55,9 @@ def _nested_archive_candidates(new_files, settings, job, *, stats=None, depth=1,
     """只检查本次解出的文件。隐写探测复用内容识别，不按后缀猜测格式。"""
     scan_hidden = settings.get("detectHiddenArchives", False)
     out = []
-    if scan_hidden and new_files:
-        _yz_core._job_update(job, stage="正在检查内层压缩包和隐写包")
+    if new_files:
+        _yz_extract._set_stage(job, "正在检查内层压缩包和隐写包" if scan_hidden
+                               else "正在检查内层压缩包")
     for path in new_files or []:
         if job.get("cancelled"):
             raise RuntimeError("任务已取消")
@@ -306,6 +307,8 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
         saved = _save_nested_transients(job)
         sub_result = eff_params = sub_new = None
         ok = cycle = False
+        prev_label = job.get("_nested_label")
+        job["_nested_label"] = "内层第 %d 层：%s" % (depth, rel)
         try:
             try:
                 if not _yz_commit._still_owned(arc, parent_new_files):
@@ -336,6 +339,10 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
                 all_ok = False
         finally:
             _restore_nested_transients(job, saved)
+            if prev_label is None:
+                job.pop("_nested_label", None)
+            else:
+                job["_nested_label"] = prev_label
         if not ok:
             failed = bool(stats["failed"] and stats["failed"][-1][0] == arc)
             reason = stats["failed" if failed else "skipped"][-1][1]
@@ -393,7 +400,6 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
             outcome = "下层处理或清理未全部完成，请检查保留的文件"
             all_ok = False
         _nested_detail(job, stats, arc, depth, "done" if child_ok else "partial", outcome)
-        _yz_core._job_update(job, progress=100)
     return all_ok
 
 

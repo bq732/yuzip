@@ -297,6 +297,16 @@ def _extract_guard(state, plain_bytes, packed_bytes):
     if state["packed"] > 0 and state["plain"] > state["packed"] * _yz_core.EXTRACT_MAX_RATIO:
         raise ExtractLimitExceeded("压缩比异常（疑似压缩炸弹），已中止")
 
+def _set_stage(job, text, **fields):
+    """更新解压阶段文案；候选密码/递归内层包阶段前带上当前上下文标识。"""
+    if job is not None:
+        parts = [job.get("_attempt_label"), job.get("_nested_label")]
+        prefix = " · ".join(x for x in parts if x)
+        if prefix:
+            text = "%s · %s" % (prefix, text)
+    _yz_core._job_update(job, stage=text, **fields)
+
+
 def _zip_plan_from_infos(zinfos, dest, members, name_codec, job, size_confirmed, verify_only=False):
     """两条 Python ZIP 解压路径共用前置：列中央目录、估算体积、体积/空间守卫；wanted 为 None 表示未指定成员（解压全部）。"""
     if not verify_only:
@@ -377,7 +387,8 @@ def _run_zip_concurrent(job, entries, workers, stop, prepare, run_member):
             stop.set()
             raise
         count += 1
-        _yz_core._job_progress(job, min(99, int(progress_idx * 100 / total)))
+        if not (job and job.get("_zip_progress")):
+            _yz_core._job_progress(job, min(99, int(progress_idx * 100 / total)))
         _yz_core._job_log(job, "解出 %s" % name)
 
     def drain_all():
@@ -403,7 +414,8 @@ def _run_zip_concurrent(job, entries, workers, stop, prepare, run_member):
             else:
                 run_member(*args)
                 count += 1
-                _yz_core._job_progress(job, min(99, int((idx + 1) * 100 / total)))
+                if not (job and job.get("_zip_progress")):
+                    _yz_core._job_progress(job, min(99, int((idx + 1) * 100 / total)))
                 _yz_core._job_log(job, "解出 %s" % name)
         drain_all()
     except Exception:
@@ -577,9 +589,23 @@ def _native_callback(stop, job, guard_lock, limit_state):
                 return 1
             if job is not None and job.get("cancelled"):
                 return 1
+            pct = None
             if plain or packed:
+                plain_i = int(plain)
+                packed_i = int(packed)
                 with guard_lock:
-                    _extract_guard(limit_state, int(plain), int(packed))
+                    _extract_guard(limit_state, plain_i, packed_i)
+                    if plain_i and job is not None:
+                        prog = job.get("_zip_progress")
+                        if prog is not None:
+                            prog["done"] += plain_i
+                            total = max(1, int(prog.get("total") or 0))
+                            value = min(99, int(prog["done"] * 100 / total))
+                            if value > prog.get("last", -1):
+                                prog["last"] = value
+                                pct = value
+            if pct is not None:
+                _yz_core._job_bump_progress(job, pct)
             return 0
         except BaseException as exc:
             callback_error.append(exc)
@@ -834,12 +860,14 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
     guard_lock = threading.Lock()
     with _yz_splitstream.zip_open_stream(path) as (zf, f):
         infos = zf.infolist()
-        _need, wanted = _zip_plan_from_infos(infos, dest, members, name_codec, job, size_confirmed, verify_only)
+        need, wanted = _zip_plan_from_infos(infos, dest, members, name_codec, job, size_confirmed, verify_only)
         workers = _zip_worker_count(threads, sum(1 for zi in infos if not zi.is_dir()))
         total = len(infos) or 1
         if not verify_only:
             # 与 7-Zip/tar 主路径一致：真正开始解成员前切到「正在解压」，避免一直停在「正在检查压缩包」。
-            _yz_core._job_update(job, stage="正在解压", progress=0)
+            _set_stage(job, "正在解压", progress=0)
+        if job is not None:
+            job["_zip_progress"] = {"done": 0, "total": max(1, int(need or 0)), "last": -1}
 
         def run_member(zi, name, target, is_aes):
             chunk = _zip_chunk_size(zi.file_size, workers)
@@ -891,7 +919,13 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
                 raise RuntimeError("成员 %s 使用非 AES 加密，请改用默认编码解密" % name)
             return target, name, (zi, name, target, is_aes)
 
-        count = _run_zip_concurrent(job, infos, workers, stop, prepare, run_member)
+        try:
+            count = _run_zip_concurrent(job, infos, workers, stop, prepare, run_member)
+        finally:
+            if job is not None:
+                job.pop("_zip_progress", None)
+        if job is not None:
+            _yz_core._job_bump_progress(job, 99)
     if members and not count and not skipped:
         _raise_no_zip_member_match()
     return count, skipped
@@ -943,7 +977,7 @@ def extract_tar_stream(job, path, dest, members, overwrite, threads, password, c
                               stderr=subprocess.STDOUT, bufsize=0)
         p1.stdout.close()
         _yz_core._job_update(job, procs=[p1, p2], proc=p2)
-        _yz_core._job_update(job, stage="正在解压", progress=0)
+        _set_stage(job, "正在解压", progress=0)
         out = _yz_runner._pump_pipeline(job, [p1, p2], stream=p2.stdout, log=job["log"],
                              collect=True, parse_percent=True)
         if job.get("cancelled"):
@@ -1614,7 +1648,7 @@ def _smart_entries(path, params, job):
         elif _yz_listing._split_direct_ok(path, job, pwd_arg):
             zpath = path
         else:
-            _yz_core._job_update(job, stage="正在合并分卷")
+            _set_stage(job, "正在合并分卷")
             zpath = _yz_splitstream.materialize_split_archive(path, job, preferred_dir=None)
             _yz_core._job_update(job, _smart_merged_path=zpath)
     try:
@@ -1662,7 +1696,7 @@ def _prompt_nested_password(job, path, reason=""):
         if job.get("cancelled"):
             raise RuntimeError("任务已取消")
         job["_pwd_wait"] = wait
-    _yz_core._job_update(job, stage="等待输入压缩包密码：%s" % name)
+    _set_stage(job, "等待输入压缩包密码：%s" % name)
     _yz_core._job_log(job, "压缩包需要密码，等待输入：%s" % name)
     try:
         while True:
@@ -1793,8 +1827,17 @@ def _retry_extract_password(job, params, settings, nested, path, uid, first_exc,
             tried.add(_yz_settings.candidate_raw(cand))
             if job.get("cancelled"):
                 raise RuntimeError("任务已取消")
-            _yz_core._job_update(job, stage="正在尝试候选密码（%d/%d）" % (idx + 1, len(candidates)))
-            got = _extract_attempt_trial(job, params, path, uid, cand, settings=settings)
+            label = "正在尝试候选密码（%d/%d）" % (idx + 1, len(candidates))
+            _set_stage(job, label)
+            prev_attempt = job.get("_attempt_label")
+            job["_attempt_label"] = label
+            try:
+                got = _extract_attempt_trial(job, params, path, uid, cand, settings=settings)
+            finally:
+                if prev_attempt is None:
+                    job.pop("_attempt_label", None)
+                else:
+                    job["_attempt_label"] = prev_attempt
             if got is None:
                 continue
             result, trial, new_files = got
@@ -1806,7 +1849,7 @@ def _retry_extract_password(job, params, settings, nested, path, uid, first_exc,
                                                password=cand.get("password"),
                                                encoding=cand.get("encoding"))
             enc_label = "" if (cand.get("encoding") or "utf-8") == "utf-8" else cand.get("encoding")
-            _yz_core._job_update(job, stage="已自动匹配密码")
+            _set_stage(job, "已自动匹配密码")
             _yz_core._job_log(job, ("内层包" if nested else "") + "已自动匹配密码（来源：%s%s）" % (
                 label, ("，编码：" + enc_label) if enc_label else ""))
             result["autoPassword"] = {"used": True, "source": label,
@@ -1877,7 +1920,7 @@ def _ask_extract_password(job, params, settings, nested, path, uid, first_exc, b
             _yz_batch._verified_hit(job, uid, cand, settings)
             _set_task_password(job, pwd, enc, "manual")
             enc_label = "" if (cand.get("encoding") or "utf-8") == "utf-8" else cand.get("encoding")
-            _yz_core._job_update(job, stage="已匹配内层包密码" if nested else "已匹配压缩包密码")
+            _set_stage(job, "已匹配内层包密码" if nested else "已匹配压缩包密码")
             _yz_core._job_log(job, "压缩包已用手动密码解开（手动输入%s）" % (
                 ("，编码：" + enc_label) if enc_label else ""))
             result["autoPassword"] = {"used": True, "source": "手动输入",
@@ -1889,6 +1932,8 @@ def _ask_extract_password(job, params, settings, nested, path, uid, first_exc, b
 def do_extract(job, params):
     """解压入口：自动密码、失败清理与可选嵌套/清理/删原包后处理。"""
     job.setdefault("uid", params.get("uid"))
+    if not params.get("_nested"):
+        _yz_core._job_update(job, stage="正在检查压缩包", progress=0)
     # 任务提交时固定设置快照，之后修改设置页或不影响已提交任务及其内层处理。
     snapshot = job.get("_settings_snapshot")
     settings = dict(snapshot) if isinstance(snapshot, dict) else _yz_settings.get_settings(params.get("uid"))
@@ -1978,7 +2023,6 @@ def _extract_context(job, params):
     # 避免把十几 GB 分卷拼完（耗时很久）才提示超限。
     # 已确认的任务跳过（用户点继续后的重跑），避免重复弹框。
     if not bool(params.get("sizeConfirmed")):
-        _yz_core._job_update(job, stage="正在检查压缩包")
         _yz_listing._premerge_size_check(path, job, password=pwd_arg)
     layout_entries, zpath = _smart_entries(path, params, job)
     job["_encrypted_input"] = not params.get("members") and any(
@@ -2033,7 +2077,7 @@ def _extract_context(job, params):
             zpath = early_merged
             merged_for_progress = True
         elif not _yz_listing._split_direct_ok(path, job, pwd_arg):
-            _yz_core._job_update(job, stage="正在合并分卷")
+            _set_stage(job, "正在合并分卷")
             merged_for_progress = True
             zpath = _yz_splitstream.materialize_split_archive(path, job, preferred_dir=container)
         else:
@@ -2154,7 +2198,7 @@ def _extract_7z_branch(job, ctx):
         args.insert(1, "-t%s" % forced_type)  # 强制指定真实归档类型
     # 只用一个 --：其后第一个文件名是归档本身，成员过滤器跟在后面。
     # 解压前先按 -slt 列表估算总体积并检查成员安全性，同时拿到成员列表以统计冲突。
-    _yz_core._job_update(job, stage="正在检查压缩包")
+    _set_stage(job, "正在检查压缩包")
     _total, entries = _yz_listing._archive_size_guard(zpath, job=job, password=pwd_arg, forced_type=forced_type,
                                           size_confirmed=size_confirmed, members=members)
     if entries:
@@ -2172,7 +2216,7 @@ def _extract_7z_branch(job, ctx):
     switches, names = _yz_listing._filter_args(job, members, codec) if members else ([], [])
     args += switches + ["--", zpath] + names
     # 进入解压阶段：进度改由 -bsp1 百分比驱动，阶段文字提示用户；合并过的分卷把解压映射到 20→100，直接解压用 0→100。
-    _yz_core._job_update(job, stage="正在解压", progress=20 if merged_for_progress else 0)
+    _set_stage(job, "正在解压", progress=20 if merged_for_progress else 0)
     rc, out = _yz_runner.run7z(args, job=job, stdin_data=pwd_stdin,
                     progress_base=20 if merged_for_progress else 0,
                     progress_span=80 if merged_for_progress else 100)
@@ -2280,7 +2324,7 @@ def do_test_archive(job, params):
     uid = params["uid"]
     if _yz_acl.acl_denied(path, uid, "read"):
         raise ValueError("没有读取权限")
-    _yz_core._job_update(job, stage="正在检查归档完整性")
+    _set_stage(job, "正在检查归档完整性")
     try:
         _yz_settings.auto_list_with_password(job, params)
         cand = _yz_settings.auto_password_cache_get(uid, path, _yz_settings.get_settings(uid), job) or params

@@ -96,7 +96,7 @@ def _job_state(job):
             return "waiting"
         if job.get("queued"):
             return "queued"
-        return "committing" if job.get("stage") == "正在提交文件" else "running"
+        return "committing" if (job.get("stage") or "").endswith("正在提交文件") else "running"
     if job.get("interrupted"):
         return "interrupted"
     if job.get("cancelled"):

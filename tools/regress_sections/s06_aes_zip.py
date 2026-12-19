@@ -480,3 +480,50 @@ def _test_plain_rare_zip_via_7z():
 
 
 check('plain rare zip methods via 7z', _test_plain_rare_zip_via_7z)
+
+class _RecJob(dict):
+    """记录每次 progress 写入的任务字典，用于验证字节级进度不是只在结束时跳到 99。"""
+    def __init__(self, base):
+        super().__init__(base)
+        self.progress_history = []
+
+    def __setitem__(self, key, value):
+        if key == "progress":
+            self.progress_history.append(value)
+        super().__setitem__(key, value)
+
+
+def _test_aes_archive_stage_and_progress():
+    """压缩任务应有「正在压缩」阶段，ZIP 写入大文件时进度应随读取字节推进。"""
+    src = ROOT + '/aes-big-src.bin'
+    write_file(src, os.urandom(3 * 1024 * 1024 + 19), 'wb')
+    out = ROOT + '/aes-big-out.zip'
+    try:
+        os.unlink(out)
+    except OSError:
+        pass
+    j = _RecJob(job())
+    r = server.do_archive(j, {'sources': [src], 'output': out, 'fmt': 'zip',
+                              'password': 'pw-progress', 'level': 1})
+    assert r.get('method') == 'raw-zip-aes(deflate)', r
+    assert j.get('stage') == '正在压缩', j.get('stage')
+    mids = [p for p in j.progress_history if 1 <= p <= 98]
+    assert mids, j.progress_history
+    return 'archive stage + byte progress'
+check('AES archive stage and byte progress', _test_aes_archive_stage_and_progress)
+
+
+def _test_aes_extract_byte_progress():
+    """单成员大文件 AES 解压应按已解出字节更新进度，而不是完成前一直 0%。"""
+    plain = os.urandom(3 * 1024 * 1024 + 17)
+    zpath = build_aes_zip(ROOT + '/aes-progress.zip', 'progress.bin', plain, 'pw-progress',
+                          stored=True)
+    j = _RecJob(job())
+    r = server.do_extract(j, {'path': zpath, 'dest': new_dir(ROOT + '/aes-progress-out'),
+                              'password': 'pw-progress', 'overwrite': True})
+    assert r['files'] == 1, r
+    mids = [p for p in j.progress_history if 1 <= p <= 98]
+    assert mids, j.progress_history
+    assert int(j.progress_history[-1]) == 99, j.progress_history[-3:]
+    return 'extract byte progress'
+check('AES extract reports byte progress', _test_aes_extract_byte_progress)

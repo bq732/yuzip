@@ -87,7 +87,7 @@ _WRITE_CALLBACK = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
                                    ctypes.c_uint64, ctypes.c_void_p)
 
 
-def _native_zip_write(job, out, prepared, level, password=None):
+def _native_zip_write(job, out, prepared, level, password=None, total_bytes=0):
     """调用 Rust 内核写 ZIP；prepared 为 (源路径, 成员名 bytes, 是否目录, dtime, ddate, 展示名)。"""
     lib = _yz_extract._require_native_lib()
     void_p = ctypes.c_void_p
@@ -120,14 +120,24 @@ def _native_zip_write(job, out, prepared, level, password=None):
         opts = _WriteOptions(level, 0, None, 0, int(_LOCAL_ZIP64_THRESHOLD))
     callback_error = []
     total = max(1, len(prepared))
+    total_bytes = max(0, int(total_bytes or 0))
+    done_bytes = [0]
 
-    def on_event(event, index, _value, _ctx):
+    def on_event(event, index, value, _ctx):
         try:
             if job is not None and job.get("cancelled"):
                 return 1
-            if event == 1:
+            if event == 0 and total_bytes:
+                done_bytes[0] += int(value)
+                _yz_core._job_bump_progress(
+                    job, min(99, int(done_bytes[0] * 100 / total_bytes)))
+            elif event == 1:
                 idx = int(index)
-                _yz_core._job_progress(job, int((idx + 1) * 100 / total))
+                if total_bytes:
+                    _yz_core._job_bump_progress(
+                        job, min(99, int(done_bytes[0] * 100 / total_bytes)))
+                else:
+                    _yz_core._job_bump_progress(job, int((idx + 1) * 100 / total))
                 full, name, is_dir, _dt, _dd, arc = prepared[idx]
                 if not is_dir:
                     _yz_core._job_log(job, arc)
@@ -190,7 +200,7 @@ def zip_archive_with_codec(job, sources, out, codec, level=6, volume=None):
 
     try:
         prepared = _build_prepared(entries, lambda arc: _encode_entry_name(arc, codec))
-        _native_zip_write(job, out, prepared, level)
+        _native_zip_write(job, out, prepared, level, total_bytes=total_bytes)
     except Exception:
         _yz_vault._cleanup_truncated_zip(out, job)
         raise
@@ -217,7 +227,8 @@ def zip_archive_aes(job, sources, out, password, encoding="gbk", level=6):
 
     try:
         prepared = _build_prepared(entries, lambda arc: arc.encode("utf-8"))
-        _native_zip_write(job, out, prepared, level, password=pwbytes)
+        _native_zip_write(job, out, prepared, level, password=pwbytes,
+                          total_bytes=total_bytes)
     except Exception:
         _yz_vault._cleanup_truncated_zip(out, job)
         raise
