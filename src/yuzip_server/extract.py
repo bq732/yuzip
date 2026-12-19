@@ -378,6 +378,14 @@ def _run_zip_concurrent(job, entries, workers, stop, prepare, run_member):
     seen_targets = set()
     count = 0
     total = len(entries) or 1
+    logged_pct = -1
+
+    def _log_member(name, pct):
+        # 进度百分比不变时不重记日志，GB 级多成员包不再逐成员刷屏。
+        nonlocal logged_pct
+        if pct != logged_pct:
+            logged_pct = pct
+            _yz_core._job_log(job, "解出 %s" % name)
 
     def finish(fut, name, progress_idx):
         nonlocal count
@@ -387,9 +395,10 @@ def _run_zip_concurrent(job, entries, workers, stop, prepare, run_member):
             stop.set()
             raise
         count += 1
+        pct = min(99, int(progress_idx * 100 / total))
         if not (job and job.get("_zip_progress")):
-            _yz_core._job_progress(job, min(99, int(progress_idx * 100 / total)))
-        _yz_core._job_log(job, "解出 %s" % name)
+            _yz_core._job_progress(job, pct)
+        _log_member(name, pct)
 
     def drain_all():
         while pending:
@@ -414,9 +423,10 @@ def _run_zip_concurrent(job, entries, workers, stop, prepare, run_member):
             else:
                 run_member(*args)
                 count += 1
+                pct = min(99, int((idx + 1) * 100 / total))
                 if not (job and job.get("_zip_progress")):
-                    _yz_core._job_progress(job, min(99, int((idx + 1) * 100 / total)))
-                _yz_core._job_log(job, "解出 %s" % name)
+                    _yz_core._job_progress(job, pct)
+                _log_member(name, pct)
         drain_all()
     except Exception:
         stop.set()

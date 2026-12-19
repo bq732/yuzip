@@ -4,7 +4,10 @@ $('open-path').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); onExtractPrimary(); }
 });
 
-for (const id of ['alert-modal', 'browse-modal', 'vault-edit-modal', 'backup-modal', 'size-confirm-modal', 'download-history-modal']) {
+// 点背景关闭复用 03-modal.js 的 MODAL_IDS，避免两处硬编码清单漂移；密码框除外——
+// 密码流程必须用取消按钮明确退出，背景误触不应丢弃输入。
+for (const id of MODAL_IDS) {
+  if (id === 'pwd-modal') continue;
   $(id).addEventListener('mousedown', (e) => {
     if (e.target !== $(id)) return;
     if (id === 'alert-modal') $('alert-ok').click();
