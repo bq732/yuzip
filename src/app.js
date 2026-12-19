@@ -3529,7 +3529,7 @@ async function refreshTasks() {
     const pl = $('parallel-limit');
     if (pl) {
       pl.disabled = cfg?.canSetParallel === false;
-      pl.title = pl.disabled ? '只有获授权的管理员可以修改全局并发' : '';
+      pl.title = pl.disabled ? '只有飞牛管理员可以修改全局并发' : '';
     }
     if (pl && r.max && Number(pl.value) !== r.max) {
       // 仅下拉存在该选项时赋值，否则空串被后端当成 0
@@ -3544,11 +3544,18 @@ async function refreshTasks() {
 
     for (const j of jobs) {
       if (!j.done) handleActiveJobPrompt(j);
-      if (j.done && j.state !== 'settling' && !seenJobs.has(j.id)) {
+      if (j.done && !seenJobs.has(j.id)) {
+        // 等待批次收尾的任务先跳过，收尾完成后进入终态提示
+        if (j.state === 'settling') continue;
         // 服务端按任务 id 封存参数，待密码/待确认任务即使首刷也要弹框，不依赖本会话 jobParams
         if (j.needPassword && !j.ok) {
           rememberJob(j.id);
-          retryPasswordJob(j.id, j.kind);
+          // 仅当缓存密码属于本任务包才清，否则会清空用户另一个包的密码
+          const taskPath = j.path || '';
+          if (!sessionPasswordPath || sessionPasswordPath === taskPath) clearSessionPassword();
+          askPassword(j.error || '重新输入该任务的密码', (pwd, encoding) => {
+            submitRetryPassword(j.id, pwd, encoding);
+          }, passwordModeForEndpoint(j.kind));
         } else if (j.needConfirm && !j.ok) {
           rememberJob(j.id);
           showSizeConfirm(j.id, j.error);
@@ -3571,43 +3578,29 @@ async function refreshTasks() {
   }
 }
 
-// 重试须拆成单包，否则一次密码错误会重提整批（未出错包也重跑）
-
-function retryTarget(params) {
-  const payload = params.payload || {};
-  if (params.endpoint === '/api/batch-extract' && Array.isArray(payload.paths)) {
-    // 优先用 retryPath：同名文件(不同目录)按 basename 反查会选错包
-    
-    let path = params.retryPath;
-    if (!path) {
-      const wanted = String(params.title || '').replace(/^解压\s*/, '').trim();
-      path = payload.paths.find(p => String(p).split('/').pop() === wanted);
+// 密码重试由服务端按任务 id 取封存参数并新建单任务，不再依赖本会话 jobParams 或整批重提
+async function submitRetryPassword(id, pwd, encoding) {
+  try {
+    const r = await api('/api/retry-password', 'POST', {
+      id, password: pwd, passwordEncoding: encoding || ''
+    });
+    if (r && r.path && (!sessionPasswordPath || sessionPasswordPath === r.path)) {
+      setSessionPassword(pwd, encoding || '', r.path);
     }
-    if (!path) path = payload.paths[0];
-    const single = Object.assign({}, payload, { path, paths: undefined, autoRename: payload.autoRename });
-    delete single.paths;
-    return { endpoint: '/api/extract', payload: single, title: '解压 ' + String(path).split('/').pop() };
+    // 新任务不登记 seenJobs：若密码仍错，下一次轮询仍会弹出输入框
+    startMonitor();
+    return r;
+  } catch (e) {
+    toast('重新提交密码失败: ' + e.message);
+    refreshTasks();
+    return null;
   }
-  return { endpoint: params.endpoint, payload, title: params.title };
 }
 
 function retryPasswordJob(id, kind) {
-  const params = jobParams.get(id);
-  const target = params ? retryTarget(params) : null;
-  const mode = passwordModeForEndpoint(target ? target.endpoint : kind);
-  askPassword('重新输入该任务的密码', async (pwd, encoding) => {
-    try {
-      const r = await api('/api/job-retry', 'POST', { id, password: pwd, passwordEncoding: encoding || '' });
-      if (!r || !r.id) return;
-      const taskPath = (target && target.payload && target.payload.path) || '';
-      // 不覆盖用户为另一个包设置的会话密码；刷新后无参数则作为通用密码
-      if (!sessionPasswordPath || !taskPath || sessionPasswordPath === taskPath) {
-        setSessionPassword(pwd, encoding, taskPath);
-      }
-      jobParams.set(r.id, {endpoint: '/api/' + kind, payload: {path: taskPath}});
-      startMonitor();
-    } catch (e) { toast('重试失败: ' + e.message); }
-  }, mode, null);
+  askPassword('重新输入该任务的密码', (pwd, encoding) => {
+    submitRetryPassword(id, pwd, encoding);
+  }, passwordModeForEndpoint(kind), null);
 }
 
 // 服务端按 id 存参数，前端重开后仍可处理，不依赖 jobParams
