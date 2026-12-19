@@ -1876,6 +1876,143 @@ def _history_contract():
 check("clear completed retains unresolved history", _history_contract)
 
 
+def _stuck_task_cleanup_contract():
+    """失败/等待任务可重试或删除记录；进行中任务删除会停止并移除，旧记录不残留。"""
+    from yuzip_server import jobs as jobs_mod, http_helpers
+    uid = 7015
+
+    def raise_space(job, params):
+        raise server.ExtractLimitExceeded("目标磁盘剩余空间不足，请清理空间后重试")
+
+    jid = server.new_job("extract", "空间不足", uid,
+                         {"path": "/vol1/a.zip", "password": "secret-pw", "uid": uid})
+    server.worker(jid, raise_space, {"path": "/vol1/a.zip", "password": "secret-pw", "uid": uid})
+    view = server.job_view(jid, uid)
+    assert view["done"] and not view["ok"] and view["errorCode"] == "space", view
+    assert view["state"] == "failed" and view["retryable"], view
+    assert "secret-pw" not in json.dumps(view)
+    assert server.JOBS[jid].get("params"), "失败任务应保留提交参数供重试"
+
+    # 失败任务直接重试：按原参数（含封存密码）新建任务，旧记录移除。
+    with patch.object(jobs_mod, "submit_job") as submit:
+        h = _FakeHandler("/api/job-retry", {"id": jid}, str(uid))
+        server.Handler.do_POST(h)
+        assert h.code == 200, h.response_json()
+        new_id = h.response_json()["id"]
+        assert new_id != jid and jid not in server.JOBS
+        assert submit.call_count == 1
+        called_id, called_fn, called_params = submit.call_args[0]
+        assert called_id == new_id and called_fn is server.do_extract, (called_id, called_fn)
+        assert called_params.get("path") == "/vol1/a.zip"
+        assert called_params.get("password") == "secret-pw"
+    server.JOBS.pop(new_id, None)
+
+    # 缺密码任务重试：补新密码，旧记录移除。
+    def raise_password(job, params):
+        raise http_helpers.PasswordRequired("密码错误或压缩包已损坏，请检查密码后重试")
+
+    jid_pw = server.new_job("extract", "缺密码", uid,
+                            {"path": "/vol1/b.zip", "password": "wrong", "uid": uid})
+    server.worker(jid_pw, raise_password, {"path": "/vol1/b.zip", "password": "wrong", "uid": uid})
+    view = server.job_view(jid_pw, uid)
+    assert view["done"] and view["needPassword"] and view["retryable"], view
+    with patch.object(jobs_mod, "submit_job") as submit:
+        h = _FakeHandler("/api/job-retry", {"id": jid_pw, "password": "right-pw",
+                                            "passwordEncoding": "gbk"}, str(uid))
+        server.Handler.do_POST(h)
+        assert h.code == 200, h.response_json()
+        new_pw_id = h.response_json()["id"]
+        assert jid_pw not in server.JOBS
+        _, _, called_params = submit.call_args[0]
+        assert called_params.get("password") == "right-pw"
+        assert called_params.get("passwordEncoding") == "gbk"
+    server.JOBS.pop(new_pw_id, None)
+
+    # 待体积确认任务不能绕过确认直接重试。
+    jid_confirm = server.new_job("extract", "待确认", uid, {"path": "/vol1/c.zip"})
+    server.JOBS[jid_confirm].update(done=True, queued=False, needConfirm=True, error="体积超限")
+    h = _FakeHandler("/api/job-retry", {"id": jid_confirm}, str(uid))
+    server.Handler.do_POST(h)
+    assert h.code == 400 and "确认" in h.response_json().get("error", ""), h.response_json()
+    server.JOBS.pop(jid_confirm, None)
+
+    # 已结束的失败/缺密码记录可单条删除；跨账号与重复删除安全。
+    for target in ("space", "password"):
+        jid_del = server.new_job("extract", "删除-" + target, uid, {"path": "/vol1/d.zip"})
+        if target == "password":
+            server.JOBS[jid_del].update(done=True, needPassword=True, error="需要密码")
+        else:
+            server.JOBS[jid_del].update(done=True, failed=True, error="磁盘空间不足")
+        h = _FakeHandler("/api/job-delete", {"id": jid_del}, str(uid + 1))
+        server.Handler.do_POST(h)
+        assert h.response_json().get("removed") is False and jid_del in server.JOBS
+        h = _FakeHandler("/api/job-delete", {"id": jid_del}, str(uid))
+        server.Handler.do_POST(h)
+        assert h.code == 200 and h.response_json().get("removed") is True
+        assert jid_del not in server.JOBS
+    h = _FakeHandler("/api/job-delete", {"id": "not-exist"}, str(uid))
+    server.Handler.do_POST(h)
+    assert h.code == 200 and h.response_json().get("removed") is False
+
+    # 排队中的任务删除记录：同时移出队列与任务表。
+    jid_q = server.new_job("extract", "排队", uid, {"path": "/vol1/e.zip"})
+    with server.PARALLEL_LOCK:
+        server._JOB_QUEUE.append((jid_q, raise_space, {"path": "/vol1/e.zip"}, "heavy"))
+    h = _FakeHandler("/api/job-delete", {"id": jid_q}, str(uid))
+    server.Handler.do_POST(h)
+    assert h.code == 200 and h.response_json().get("removed") is True
+    assert jid_q not in server.JOBS
+    assert all(item[0] != jid_q for item in server._JOB_QUEUE)
+
+    # 正在运行的任务删除记录：请求停止，worker 收尾后记录移除。
+    started = threading.Event()
+
+    def slow(job, params):
+        started.set()
+        while not job.get("cancelled"):
+            time.sleep(0.01)
+        raise RuntimeError("任务已取消")
+
+    jid_run = server.new_job("extract", "运行中", uid, {"path": "/vol1/f.zip"})
+    th = threading.Thread(target=server.worker, args=(jid_run, slow, {"path": "/vol1/f.zip"}))
+    th.start()
+    assert started.wait(3), "运行中任务未启动"
+    h = _FakeHandler("/api/job-delete", {"id": jid_run}, str(uid))
+    server.Handler.do_POST(h)
+    assert h.code == 200 and h.response_json().get("cancelling") is True, h.response_json()
+    th.join(5)
+    assert not th.is_alive(), "删除记录未能停止运行中任务"
+    assert jid_run not in server.JOBS, "运行中任务停止后记录未移除"
+
+    # 批内先完成的任务结束时会保留 _batch_accounted 标记，已完成后仍应能直接删除记录。
+    jid_done_batch = server.new_job("extract", "批内完成", uid, {"path": "/vol1/g.zip"})
+    server.JOBS[jid_done_batch].update(done=True, ok=True, _batch_accounted=True,
+                                       result={"dest": ROOT, "files": 1})
+    h = _FakeHandler("/api/job-delete", {"id": jid_done_batch}, str(uid))
+    server.Handler.do_POST(h)
+    assert h.code == 200 and h.response_json().get("removed") is True, (h.code, h.response_json())
+    assert jid_done_batch not in server.JOBS
+
+    # 批量清除涵盖成功、已停止与已确认继续/取消的结束记录，待处理记录保持保留。
+    cancelled = server.JOBS.setdefault("clear-cancelled", {
+        "id": "clear-cancelled", "kind": "extract", "title": "已停止", "uid": str(uid),
+        "done": True, "ok": False, "cancelled": True, "error": "任务已取消",
+        "result": None, "log": collections.deque(maxlen=300), "progress": 0})
+    continued = server.JOBS.setdefault("clear-continued", {
+        "id": "clear-continued", "kind": "extract", "title": "已继续", "uid": str(uid),
+        "done": True, "ok": False, "confirmResolved": "continued", "error": "已重新提交",
+        "result": None, "log": collections.deque(maxlen=300), "progress": 0})
+    assert server._clearable(cancelled) and server._clearable(continued)
+    h = _FakeHandler("/api/jobs/clear", {"preview": True}, str(uid))
+    server.Handler.do_POST(h)
+    assert {"clear-cancelled", "clear-continued"} <= set(h.response_json()["ids"])
+    server.JOBS.pop("clear-cancelled", None)
+    server.JOBS.pop("clear-continued", None)
+    return "失败任务可重试且旧记录移除；等待/运行中记录可停止并删除；已完成批内记录可直接删除"
+
+check("failed task retry and delete stuck records", _stuck_task_cleanup_contract)
+
+
 def _slot_contract():
     uid = 7014
     ready, release, ran = threading.Event(), threading.Event(), threading.Event()
@@ -2428,6 +2565,78 @@ def _vault_time_labels():
 
 
 check("vault time labels and legacy migration", _vault_time_labels)
+
+
+def _vault_key_protection_contract():
+    """密钥损坏或缺失但库内仍有密文时拒绝静默重建（避免已存密码全部失效），无密文空库仍可初始化。"""
+    uid = 7017
+    base = fresh_dir(ROOT + "/vault-key")
+    os.makedirs(base, exist_ok=True)
+    saved = (server.VAULT_FILE, server.VAULT_KEY_FILE, server._VAULT_KEY)
+    try:
+        server.VAULT_FILE = base + "/passwords.json"
+        server.VAULT_KEY_FILE = server.VAULT_FILE + ".key"
+        server._VAULT_KEY = None
+        assert server.vault_remember(uid, "keepme", "保留") is True
+        assert os.path.exists(server.VAULT_KEY_FILE)
+        raw = json.loads(Path(server.VAULT_FILE).read_text(encoding="utf-8"))
+        assert raw[str(uid)][0]["password"].startswith("enc:")
+        assert "keepme" not in json.dumps(raw)
+        # 密钥损坏 + 有密文：拒绝重建，备份损坏密钥，密码库文件原样保留。
+        with open(server.VAULT_KEY_FILE, "wb") as fh:
+            fh.write(b"short")
+        server._VAULT_KEY = None
+        raises(server.VaultKeyError, lambda: server.vault_list(uid), "密钥")
+        raises(server.VaultKeyError, lambda: server.vault_remember(uid, "newpass", "x"), "密钥")
+        # 拒绝重建时不改动/不删除损坏密钥，也不覆盖密码库。
+        assert not [n for n in os.listdir(base) if ".corrupt-" in n], os.listdir(base)
+        assert Path(server.VAULT_KEY_FILE).read_bytes() == b"short"
+        raw2 = json.loads(Path(server.VAULT_FILE).read_text(encoding="utf-8"))
+        assert raw2[str(uid)][0]["password"].startswith("enc:")
+        # 密钥缺失 + 有密文：同样拒绝静默重建。
+        os.unlink(server.VAULT_KEY_FILE)
+        server._VAULT_KEY = None
+        raises(server.VaultKeyError, lambda: server.vault_list(uid), "密钥")
+        assert not os.path.exists(server.VAULT_KEY_FILE), "拒绝重建时不应生成新密钥"
+        # 无加密条目的新库允许生成密钥；旧密钥损坏时备份后重建。
+        server.VAULT_FILE = base + "/fresh.json"
+        server.VAULT_KEY_FILE = server.VAULT_FILE + ".key"
+        server._VAULT_KEY = None
+        key = server._vault_key_bytes()
+        assert isinstance(key, bytes) and len(key) >= 32 and os.path.exists(server.VAULT_KEY_FILE)
+        with open(server.VAULT_KEY_FILE, "wb") as fh:
+            fh.write(b"bad")
+        server._VAULT_KEY = None
+        key2 = server._vault_key_bytes()
+        assert len(key2) >= 32
+        assert any(n.startswith("fresh.json.key.corrupt-") for n in os.listdir(base)), os.listdir(base)
+    finally:
+        server.VAULT_FILE, server.VAULT_KEY_FILE, server._VAULT_KEY = saved
+    return "密钥损坏/缺失且含密文时拒绝重建并备份，空库仍可初始化"
+
+check("vault key protection", _vault_key_protection_contract)
+
+
+def _preview_claim_contract():
+    """只读预览不占用输出目录认领；随后真实解压仍可认领同一名称。"""
+    from yuzip_server import archive as archive_mod
+    uid = 7018
+    base = fresh_dir(ROOT + "/preview-claim")
+    container = base + "/out"
+    os.makedirs(container, exist_ok=True)
+    Path(container, "archive").write_bytes(b"occupied")
+    layout = server._smart_layout(base + "/archive.zip", {"autoRename": False}, container,
+                                  [{"Path": "only.txt", "Folder": ""}], None)
+    target = os.path.realpath(layout["final"])
+    assert layout["final"].endswith("/archive_1"), layout
+    assert target not in archive_mod._CLAIMED_OUTPUTS, layout
+    j = job()
+    assert server._claim_extract_name(layout["final"], j) is True and j.get("_claim") == target
+    assert server._claim_extract_name(layout["final"], job()) is False
+    archive_mod._CLAIMED_OUTPUTS.discard(target)
+    return "预览不写认领集合，真实解压可正常认领"
+
+check("preview does not claim output name", _preview_claim_contract)
 
 print("\n%d pass, %d fail" % (len(ok), len(fail)))
 if fail:

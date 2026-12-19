@@ -187,7 +187,7 @@ def _commit_stage(layout, stage, job=None, overwrite=False):
         _yz_pathutil.recheck_path(final)
         if job.get("cancelled"):
             raise RuntimeError("任务已取消")
-        _yz_core._job_update(job, stage="正在提交文件")
+        _yz_extract._set_stage(job, "正在提交文件")
         if not os.path.lexists(final):
             if source == stage:
                 os.chmod(stage, 0o755)

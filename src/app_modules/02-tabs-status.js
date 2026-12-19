@@ -27,9 +27,8 @@ function showTab(name) {
   if (!cfg) return;
   if (name === 'settings') { loadVault(); loadAuthorizations(); }
   else if (changed) maskVaultPasswords();
-  if (name === 'tasks') { startMonitor(); loadRecoveries(); }
-  // 离开 tasks 不主动停轮询：monitorTick 在空闲且不在 tasks 页时自停（10-tasks.js）。
-  // 原 `else if (!monitorRunning) stopMonitor()` 恒不成立（进 tasks 已置 monitorRunning=true），是死代码。
+  if (name === 'tasks') { startMonitor(); loadRecoveries(); refreshDownloads(); }
+  // 离开任务页后，monitorTick 在空闲时自行停止。
 }
 for (const t of document.querySelectorAll('.tab')) {
   t.onclick = () => showTab(t.dataset.tab);

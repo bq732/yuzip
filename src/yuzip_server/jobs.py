@@ -12,11 +12,24 @@ from . import core as _yz_core
 from . import vault as _yz_vault
 
 def _clearable(job):
+    """已结束且无需处理、可随「清除已结束任务」批量移除的记录。"""
     result = job.get("result") or {}
-    return (job.get("done") and job.get("ok") and not job.get("cancelled")
-            and not result.get("partial") and not result.get("nestedPartial")
-            and not result.get("skipped") and not result.get("originalDeleteError")
-            and not result.get("originalDeferred") and not job.get("_nested_retry"))
+    if not job.get("done") or job.get("_nested_retry"):
+        return False
+    if (result.get("partial") or result.get("nestedPartial") or result.get("skipped")
+            or result.get("originalDeleteError") or result.get("originalDeferred")):
+        return False
+    if job.get("ok") and not job.get("cancelled"):
+        return True
+    # 已停止或已确认继续/取消的任务没有待处理动作；失败、中断、待输入与待确认仍需保留。
+    return bool(job.get("cancelled") or job.get("confirmResolved"))
+
+
+def _failed_retryable(job):
+    """失败任务保留了提交参数时允许直接重试（如磁盘空间不足、权限或冲突处理后）。"""
+    return bool(job.get("done") and not job.get("ok") and not job.get("cancelled")
+                and not job.get("interrupted") and not job.get("needPassword")
+                and not job.get("needConfirm") and job.get("params") is not None)
 
 
 def sweep_jobs():
@@ -96,7 +109,7 @@ def _job_state(job):
             return "waiting"
         if job.get("queued"):
             return "queued"
-        return "committing" if job.get("stage") == "正在提交文件" else "running"
+        return "committing" if (job.get("stage") or "").endswith("正在提交文件") else "running"
     if job.get("interrupted"):
         return "interrupted"
     if job.get("cancelled"):
@@ -123,7 +136,8 @@ def _history_maintenance():
 def _job_summary(job):
     result = job.get("result")
     return {"id": job["id"], "kind": job["kind"], "title": job["title"],
-            "retryable": bool(job.get("needPassword") or job.get("needConfirm") or job.get("_nested_retry")),
+            "retryable": bool(job.get("needPassword") or job.get("needConfirm")
+                              or job.get("_nested_retry") or _failed_retryable(job)),
             "errorCode": job.get("errorCode"),
             "state": _job_state(job), "errorType": job.get("errorType"),
             "expiresAt": ((job.get("finished") or 0) + _yz_core.JOB_KEEP_SECONDS
@@ -231,6 +245,10 @@ def worker(jid, fn, params):
         _yz_batch._finish_batch_job(job)
         _yz_core._job_update(job, error="任务已取消", done=True, finished=time.time(),
                     proc=None, procs=[])
+        with _yz_core.JOBS_LOCK:
+            if job.pop("_remove_record", False):
+                _yz_core.JOBS.pop(job.get("id"), None)
+        _activity.set()
         return
     started = time.monotonic()
     try:
@@ -261,13 +279,21 @@ def worker(jid, fn, params):
         _yz_core._job_update(job, runSeconds=round(time.monotonic() - started, 3))
         _yz_acl._release_space(job)
         _yz_core._job_pop(job, "_slot")
-        if not (job.get("needPassword") or job.get("needConfirm")):
+        # 保留失败任务参数，供「重试」按钮直接重提；成功或主动取消的任务不再保留。
+        keep_params = bool(job.get("needPassword") or job.get("needConfirm")
+                           or (not job.get("ok") and not job.get("cancelled")
+                               and not job.get("interrupted")))
+        if not keep_params:
             _yz_core._job_pop(job, "params")
         _yz_core._job_pop(job, "_partial_cleanup")
         _yz_batch._finish_batch_job(job)
         _yz_core._job_update(job, done=True, finished=time.time(), proc=None, procs=[])
         _yz_archive._release_claim(_yz_core._job_pop(job, "_claim"))
         _yz_vault._unlink_many_quiet(_yz_core._job_pop(job, "tempfiles", []))
+        with _yz_core.JOBS_LOCK:
+            if job.pop("_remove_record", False):
+                _yz_core.JOBS.pop(job.get("id"), None)
+        _activity.set()
 
 _worker_local = threading.local()
 _slot_changed = threading.Condition(_yz_core.PARALLEL_LOCK)

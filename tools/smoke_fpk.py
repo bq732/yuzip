@@ -107,6 +107,7 @@ def smoke(package):
             assert code == 200 and headers["Cache-Control"] == "no-store"
             return json.loads(data)
 
+        subprocess.run([app / "bin/fnos-cli", "--version"], check=True)
         subprocess.run([app / "bin/7zzs", "i"], check=True, stdout=subprocess.DEVNULL)
         try:
             service("start")

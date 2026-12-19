@@ -14,6 +14,7 @@ for (const id of MODAL_IDS) {
     else if (id === 'vault-edit-modal') closeVaultEdit();
     else if (id === 'backup-modal') $('backup-cancel').click();
     else if (id === 'size-confirm-modal') $('size-confirm-cancel').click();
+    else if (id === 'download-history-modal') $('download-history-cancel').click();
     else $('browse-cancel').click();
   });
 }
@@ -79,7 +80,7 @@ async function initializeAccount(request) {
   }
   // 文件关联优先，避免恢复后台任务抢走焦点、打断仍在等待授权的打开操作。
   initFromUrl();
-  if (activeTab === 'tasks') startMonitor();
+  if (activeTab === 'tasks') { startMonitor(); refreshDownloads(); }
   else resumeBackgroundJobs();
 }
 

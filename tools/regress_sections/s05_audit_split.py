@@ -78,13 +78,13 @@ check("split zip reads volumes directly", _test_split_zip_direct)
 
 
 def _test_split_zip_codepage():
-    """GBK 名称的 ZIP 分卷走 SplitReader，同样不合并。"""
+    """GBK 名称的 ZIP 分卷交给 7-Zip 解压并修复名称，同样不合并。"""
     n = _split_into_volumes(ROOT + '/gbk.zip', ROOT + '/dg.zip', 4096)
     assert n > 1, n
     dest = fresh_dir(ROOT + '/out_dg')
     result = _no_merge_probe(lambda: server.do_extract(
         job(), {"path": ROOT + '/dg.zip.001', "dest": dest, "filenameEncoding": "gbk"}))
-    assert result.get('method') == 'zipfile-codepage', result
+    assert result.get('method') == '7zzs', result
     assert os.path.exists(os.path.join(dest, 'src', '中文 名称.txt')), os.listdir(dest)
     return '%d 卷直读' % n
 check("split zip codepage path without merge", _test_split_zip_codepage)
@@ -213,6 +213,47 @@ def _test_run7z_silent_process_still_killed():
     return 'killed'
 check('long run7z is not killed by wall-clock timeout', _test_run7z_stall_timeout_not_walltime)
 check('silent run7z still hits stall timeout', _test_run7z_silent_process_still_killed)
+
+
+def _test_tar_pipeline_progress_streams_live():
+    """tar 流压缩管道进度须实时刷新，不能因文本流缓冲拖到进程退出才更新。"""
+    fake = _fake_7z(ROOT + '/fake7z-pipe.sh',
+        'for a in "$@"; do\n'
+        '  if [ "$a" = "-so" ]; then printf tarbytes; exit 0; fi\n'
+        'done\n'
+        'out=""\n'
+        'for a in "$@"; do out="$a"; done\n'
+        'printf "  0%%\\b\\b\\b\\b  50%%\\b\\b\\b\\b 100%%\\n"\n'
+        'sleep 0.6\n'
+        'printf x > "$out"\n')
+    out = ROOT + '/pipe-progress.tar.gz'
+    try:
+        os.unlink(out)
+    except OSError:
+        pass
+    j = job()
+    result = {}
+    import threading, time
+
+    def run():
+        result['r'] = server.do_archive(j, {'sources': [ROOT + '/src/a.txt'], 'output': out,
+                                            'fmt': 'tar.gz', 'level': 1})
+
+    with reassign(server, SEVENZ=fake):
+        th = threading.Thread(target=run)
+        th.start()
+        live = False
+        deadline = time.time() + 1.5
+        while time.time() < deadline and th.is_alive():
+            if j.get('progress', 0) >= 50:
+                live = True
+                break
+            time.sleep(0.01)
+        th.join(timeout=3)
+        assert result.get('r') and not th.is_alive(), 'do_archive 线程未结束'
+        assert live, '压缩管道进度未在进程结束前更新: progress=%r' % j.get('progress')
+    return 'tar 管道实时进度'
+check('tar pipeline progress streams live', _test_tar_pipeline_progress_streams_live)
 
 
 def _test_split_zip_rejects_unsafe_members():

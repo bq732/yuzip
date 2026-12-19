@@ -24,6 +24,14 @@ const path = require('node:path');
     page.setDefaultTimeout(8000);
     const errors = [];
     let paged = false, recovered = false, taskRows = [];
+    let connected = false, monitors = [], monitorSeq = 0, downloadSnapshot, checks = [], checkInterval = 3;
+    let autoPoll = false, pollCount = 0;
+    const pollTimes = [];
+    let probeHold = null, probeHit = null;
+    let failResume = false;
+    const historyAdded = [];
+    let loginURL = '/signin?scope=trim.user.all';
+    let downloadLists = 0;
     let submitted, browsed = 0, failConfirmOnce = false;
     const checkConfirmation = async (title, action, sizeLimit = false) => {
       await page.waitForSelector('#size-confirm-modal:visible');
@@ -55,7 +63,9 @@ const path = require('node:path');
       }
       return true;
     });
-    page.on('pageerror', e => errors.push(e.message));
+    page.on('pageerror', e => {
+      errors.push(e.message);
+    });
     await page.route('**/*', async r => {
       const url = new URL(r.request().url());
       const name = url.pathname.slice(1);
@@ -85,7 +95,96 @@ const path = require('node:path');
           Object.assign(obj,{available:true,admin,sharedAvailable:true,
             items:[...[...grants].map(path=>({path,personal:true})),...[...shared].map(path=>({path,personal:false}))]});
         }
-        if (name === 'api/jobs') obj.jobs = taskRows;
+        if (name === 'api/downloads') {
+          const arg = r.request().postDataJSON();
+          if (arg.action === 'list') {
+            downloadLists++;
+            if (autoPoll) {
+              pollCount++;
+              pollTimes.push(Date.now());
+              const now = Date.now() / 1000;
+              return r.fulfill({json:{ok:true, revision:'poll-' + pollCount, connected:true, sessionSaved:true,
+                rules:monitors.map(m => ({...m, checked:now, error:'',
+                  summary:'飞牛下载中心 · 轮询 ' + pollCount, last:'本次检查 1 条完成记录'})),
+                providerErrors:{}, checkInterval:1, nextCheck:now + 1, serverNow:now}});
+            }
+          }
+          if (arg.action === 'validate') {
+            checks.push(arg);
+            if (arg.dest === '/vol2/只读') return r.fulfill({status:400,json:{ok:false,error:'输出目录不可写'}});
+            return r.fulfill({json:{ok:true,verified:true}});
+          }
+          if (arg.action === 'interval') {
+            const n = Number(arg.seconds);
+            if (!Number.isInteger(n) || n < 1 || n > 3600)
+              return r.fulfill({status:400,json:{ok:false,error:'检查间隔需在 1–3600 秒之间'}});
+            checkInterval = n;
+            obj.checkInterval = n;
+            return r.fulfill({json:{...obj,connected,rules:monitors,checkInterval}});
+          }
+          if (arg.action === 'authorize') return r.fulfill({json:{ok:true,url:loginURL}});
+          if (arg.action === 'connect') {
+            obj.sessionSaved = true;
+            obj.providerErrors = {fnos:'任务列表格式无法识别',baidu:'网关拒绝访问（403）'};
+          }
+          if (arg.action === 'probe') {
+            if (probeHold) {
+              if (probeHit) probeHit();
+              await probeHold;
+            }
+            connected = true;
+            if (arg.provider === 'baidu') {
+              obj.probeCount = 7;
+              obj.probeSummary = '完成列表返回 7 条，去重后确认完成 5 条。已跳过 重复任务 2 条';
+              obj.probeReport = '完成列表：共 7 条（已完成 5 条、其他状态 2 条）\n' +
+                '文件核对：可读取压缩包 3 个；无读取权限 2 个；文件已不存在 1 个；无法处理 1 个';
+            } else {
+              obj.probeCount = 2;
+              obj.probeSummary = '任务列表 2 条，确认完成 1 条，历史已登记 0 条，未确认 1 条';
+              obj.probeReport = '任务列表：共 2 条（已完成 1 条、出错 1 条）\n' +
+                '文件核对：可读取压缩包 1 个；无读取权限 0 个；文件已不存在 0 个；无法处理 0 个';
+            }
+          }
+          if (arg.action === 'history') {
+            return r.fulfill({json:{ok:true,history:{
+              token:'hist-token',
+              lines:['飞牛下载中心 · 发现 2 个可添加的压缩包',
+                '共 2 个可添加的压缩包；勾选后点击「添加所选任务」仅提交所选压缩包，并按当前监控策略处理（跟随全局设置；原包解压成功后保留；同名文件自动重命名；BT 做种：等待做种完成后再处理）。'],
+              candidates:[{id:'0',provider:'飞牛下载中心',path:'/vol1/收件/待补查.zip',size:2048},
+                {id:'1',provider:'飞牛下载中心',path:'/vol1/收件/待补查2.zip',size:4096}]
+            }}});
+          }
+          if (arg.action === 'resume' && failResume) {
+            return r.fulfill({status:400,json:{ok:false,error:'启用监控失败：监控目录权限已失效'}});
+          }
+          if (arg.action === 'history_add') {
+            historyAdded.push(arg);
+            obj.added = arg.ids.length;
+            obj.already = 0;
+            obj.errors = '';
+          }
+          if (arg.action === 'save') {
+            const providersA = [...(arg.providers || [])].sort().join(',');
+            const dup = monitors.find(m => m.id !== arg.id && m.source === arg.source && m.dest === arg.dest &&
+              [...(m.providers || [])].sort().join(',') === providersA);
+            if (dup) return r.fulfill({status:400,json:{ok:false,error:'已存在相同的监控任务（监控目录、输出目录和下载器选择完全相同），无法重复添加'}});
+            if (arg.id) monitors = monitors.filter(m => m.id !== arg.id);
+            monitors.push({...arg,id:arg.id || 'monitor' + (++monitorSeq),enabled:true});
+          }
+          if (arg.action === 'move') {
+            const i = monitors.findIndex(m => m.id === arg.id);
+            const j = arg.direction === 'up' ? i - 1 : i + 1;
+            if (i >= 0 && j >= 0 && j < monitors.length) [monitors[i],monitors[j]] = [monitors[j],monitors[i]];
+          }
+          if (arg.action === 'pause') monitors.find(m => m.id === arg.id).enabled = false;
+          if (arg.action === 'remove') monitors = monitors.filter(m => m.id !== arg.id);
+          Object.assign(obj,{connected,rules:monitors,checkInterval});
+        }
+        if (name === 'api/jobs') {
+          obj.jobs = taskRows;
+          if (downloadSnapshot && url.searchParams.has('downloads') &&
+              url.searchParams.get('downloads') !== downloadSnapshot.revision) obj.downloads = downloadSnapshot;
+        }
         if (name === 'api/resolve-confirm') {
           if (failConfirmOnce) {
             failConfirmOnce = false;
@@ -231,6 +330,7 @@ const path = require('node:path');
             if (window.pickResult) return window.pickResult;
             if (!window.pick) throw {msg:'Cancelled'};
             window.options = opts;
+            if (window.noPickGrant) return {code:0,data:window.pick};
             for (const p of window.pick) {
               if (!await window.authorize(p,true,opts.directory ? 'dir':'file')) return {code:1,msg:'拒绝'};
             }
@@ -241,6 +341,47 @@ const path = require('node:path');
       if (['index.html','app.js','style.css'].includes(name)) return r.fulfill({path:path.resolve('src',name)});
       return r.abort();
     });
+    // 页面跳转前结束任务/下载轮询及在途请求，避免测试自身跳转中断请求制造 WebKit 访问控制报错。
+    const pendingPoll = new Set();
+    page.on('request', r => {
+      try {
+        const u = new URL(r.url());
+        if (u.host === 'yuzip.test' &&
+            ['/api/jobs', '/api/stat', '/api/downloads', '/api/recoveries'].includes(u.pathname))
+          pendingPoll.add(r);
+      } catch {}
+    });
+    const markDone = r => pendingPoll.delete(r);
+    page.on('requestfinished', markDone);
+    page.on('requestfailed', markDone);
+    const rawGoto = page.goto.bind(page);
+    const rawReload = page.reload.bind(page);
+    async function quiescePolling() {
+      for (const frame of page.frames()) {
+        try {
+          await frame.evaluate(() => {
+            if (typeof stopMonitor === 'function') stopMonitor();
+            if (typeof clearDownloadPoll === 'function') clearDownloadPoll();
+            if (typeof extractStatTimer !== 'undefined' && extractStatTimer) {
+              clearTimeout(extractStatTimer);
+              extractStatTimer = null;
+            }
+          });
+        } catch {}
+      }
+      try {
+        await page.waitForFunction(() => !(
+          (typeof jobsInFlight !== 'undefined' && jobsInFlight) ||
+          (typeof downloadPollInFlight !== 'undefined' && downloadPollInFlight) ||
+          (typeof downloadBusy !== 'undefined' && downloadBusy)
+        ), null, {timeout:3000});
+      } catch {}
+      const deadline = Date.now() + 3000;
+      while (pendingPoll.size && Date.now() < deadline) await new Promise(r => setTimeout(r, 10));
+      if (pendingPoll.size) throw new Error('轮询请求未结束，不能开始页面跳转: ' + pendingPoll.size);
+    }
+    async function gotoUrl(url, options) { await quiescePolling(); return rawGoto(url, options); }
+    async function reloadPage(options) { await quiescePolling(); return rawReload(options); }
     // 在首个有可见控件的动画帧取样，避免只检查最终状态而漏掉闪屏。
     await page.addInitScript(() => {
       if (!location.search.includes('startup')) return;
@@ -258,7 +399,7 @@ const path = require('node:path');
     settings.uiStyle = 'glass';
     let releaseConfig;
     configGate = new Promise(resolve => { releaseConfig = resolve; });
-    await page.goto('http://yuzip.test/index.html?startup&mobileHost=1');
+    await gotoUrl('http://yuzip.test/index.html?startup&mobileHost=1');
     await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
     await initial(['dark','flat','flat','flat']);
     assert(await page.locator('#panel-extract[inert]').count());
@@ -280,7 +421,7 @@ const path = require('node:path');
     await page.click('#pref-navStyle button[data-value="flat"]');
     await page.click('.appearance .fold');
     await page.setViewportSize({width:1280,height:800});
-    await page.goto('http://yuzip.test/index.html?startup&slowHost');
+    await gotoUrl('http://yuzip.test/index.html?startup&slowHost');
     await page.waitForFunction(() => window.reads?.length && document.documentElement.dataset.uiStyle === 'glass');
     await initial(['dark','flat','glass','flat']);
     await page.evaluate(() => {
@@ -291,7 +432,7 @@ const path = require('node:path');
     await page.evaluate(() => localStorage.setItem('com.yu.yuzip.theme','dark'));
     settings.navStyle = 'glass';
     settings.uiStyle = 'flat';
-    await page.goto('http://yuzip.test/index.html?startup&slowHost');
+    await gotoUrl('http://yuzip.test/index.html?startup&slowHost');
     await initial(['dark','flat','glass','flat']);
     assert.equal(await page.evaluate(() => window.themeReads || 0),0);
     await page.evaluate(() => localStorage.removeItem('com.yu.yuzip.theme'));
@@ -313,7 +454,7 @@ const path = require('node:path');
     moduleGate = new Promise(resolve => { releaseModule = resolve; });
     await page.emulateMedia({colorScheme:'dark'});
     // 先等宿主页加载完再启动 iframe，避免 WebKit 截图等待被暂停的子页面加载。
-    await page.goto('http://yuzip.test/host.html');
+    await gotoUrl('http://yuzip.test/host.html');
     await page.locator('iframe').evaluate(el => { el.src = el.dataset.src; });
     await page.waitForFunction(() => {
       const doc = document.querySelector('iframe')?.contentDocument;
@@ -336,7 +477,7 @@ const path = require('node:path');
       try {
         const darkHost = theme === 'light';
         await page.emulateMedia({colorScheme:darkHost ? 'dark' : 'light'});
-        await page.goto('http://yuzip.test/host.html?' + (darkHost ? 'dark&darkScheme' : 'light'));
+        await gotoUrl('http://yuzip.test/host.html?' + (darkHost ? 'dark&darkScheme' : 'light'));
         await page.evaluate(([theme,style]) => {
           localStorage.setItem('com.yu.yuzip.theme',theme);
           localStorage.setItem('com.yu.yuzip.uiStyle',style);
@@ -377,7 +518,7 @@ const path = require('node:path');
       // 设备、iframe 配色声明故意与底色相反。飞牛未响应时就应显示正确的第一帧。
       await page.emulateMedia({colorScheme:theme === 'dark' ? 'light' : 'dark'});
       const previous = await page.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme'));
-      await page.goto('http://yuzip.test/host.html?' + (theme === 'dark' ? 'dark' : 'light&darkScheme'));
+      await gotoUrl('http://yuzip.test/host.html?' + (theme === 'dark' ? 'dark' : 'light&darkScheme'));
       const app = page.frame({name:'app'});
       await app.waitForFunction(() => window.reads?.length);
       assert(await app.isVisible('#theme-toggle'), '等待飞牛主题时应能操作界面');
@@ -388,7 +529,7 @@ const path = require('node:path');
       assert.equal(await app.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme')),theme);
     }
     for (const [query,expected] of [['dark&overlay&darkScheme','light'],['clear','light'],['clear&darkScheme','dark']]) {
-      await page.goto('http://yuzip.test/host.html?' + query);
+      await gotoUrl('http://yuzip.test/host.html?' + query);
       const app = page.frame({name:'app'});
       await app.waitForFunction(() => !!window.firstFrame);
       assert.equal(await app.evaluate(() => window.firstFrame[0]),expected,query);
@@ -426,7 +567,7 @@ const path = require('node:path');
         </div>`;
       let releaseFn;
       moduleGate = new Promise(resolve => { releaseFn = resolve; });
-      await page.goto('http://yuzip.test/fnos.html',{waitUntil:'commit'});
+      await gotoUrl('http://yuzip.test/fnos.html',{waitUntil:'commit'});
       await page.waitForFunction(() => document.querySelector('iframe')?.contentDocument?.documentElement?.dataset.starting === 'frame');
       const app = page.frame({name:'app'});
       // 模块与外部样式未就绪时，透明 iframe 保持 normal，不跟随系统深色补黑底或跟随系统浅色补白底。
@@ -448,7 +589,7 @@ const path = require('node:path');
     for (const [body, wrapper] of [['',''], ['theme-mode="auto"','trim-ui__app-layout--window']]) {
       desktop = `<!doctype html><body ${body}><div class="${wrapper}">
         <iframe name="app" src="index.html?startup&mobileHost=1&slowHost"></iframe></div></body>`;
-      await page.goto('http://yuzip.test/fnos.html');
+      await gotoUrl('http://yuzip.test/fnos.html');
       const app = page.frame({name:'app'});
       await app.waitForFunction(() => !!window.firstFrame && window.reads?.length);
       assert.equal(await app.evaluate(() => window.firstFrame[0]),'dark','应保留已确认的深色主题');
@@ -460,7 +601,7 @@ const path = require('node:path');
       await page.emulateMedia({colorScheme:actual});
       await page.evaluate(value => localStorage.setItem('com.yu.yuzip.hostTheme',value),cached);
       moduleGate = new Promise(resolve => { releaseModule = resolve; });
-      await page.goto('http://yuzip.test/index.html?startup&mobileHost=1&slowHost',{waitUntil:'commit'});
+      await gotoUrl('http://yuzip.test/index.html?startup&mobileHost=1&slowHost',{waitUntil:'commit'});
       await page.waitForFunction(() => document.querySelector('link[rel=stylesheet]')?.sheet &&
         document.documentElement.dataset.starting === 'window');
       assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme),cached);
@@ -473,7 +614,7 @@ const path = require('node:path');
     }
     await page.route('http://other.test/mobile.html', r => r.fulfill({contentType:'text/html',
       body:'<body theme-mode="dark"><iframe name="app" src="http://yuzip.test/index.html?startup&mobileHost=1&slowHost"></iframe>'}));
-    await page.goto('http://other.test/mobile.html');
+    await gotoUrl('http://other.test/mobile.html');
     const isolated = page.frame({name:'app'});
     await isolated.waitForFunction(() => !!window.firstFrame && window.reads?.length);
     assert(await isolated.evaluate(() => window.parent !== window &&
@@ -481,11 +622,24 @@ const path = require('node:path');
     await isolated.evaluate(() => window.reads.forEach(resolve => resolve({theme:'dark'})));
     await isolated.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
     console.log('PASS standalone mobile startup, slow SDK and cross-origin iframe');
-    await page.goto('http://yuzip.test/index.html?startup&standalone&noHost');
+    await gotoUrl('http://yuzip.test/index.html?startup&standalone&noHost');
     await page.waitForFunction(() => !!window.firstFrame);
     assert.equal(await page.evaluate(() => !!window.subscribed),false,'独立网页不能订阅宿主事件');
+    // 在配置加载中点进任务页，账号就绪前不能拉取监控，之后无需切页即可看到列表。
+    const previousLists = downloadLists;
+    configGate = new Promise(resolve => { releaseConfig = resolve; });
+    await gotoUrl('http://yuzip.test/index.html?startup&mobileHost=1&slowHost');
+    await page.click('#tab-tasks');
+    assert.equal(await page.locator('#panel-tasks[inert]').count(),1);
+    assert.equal(downloadLists,previousLists);
+    const listed = page.waitForResponse('**/api/downloads');
+    releaseConfig();
+    configGate = null;
+    await listed;
+    assert.equal(downloadLists,previousLists+1);
+    assert.equal(await page.locator('#panel-tasks[inert]').count(),0);
     // 外层为红色，只用于首帧；飞牛返回浅色时以飞牛为准。
-    await page.goto('http://yuzip.test/host.html');
+    await gotoUrl('http://yuzip.test/host.html');
     const frame = page.frame({name:'app'});
     await frame.waitForFunction(() => window.reads?.length);
     await frame.waitForFunction(() => !!window.firstFrame);
@@ -511,7 +665,7 @@ const path = require('node:path');
     }
     failConfig = true;
     const readsBefore = [configReads,rootReads];
-    await page.goto('http://yuzip.test/index.html?startup&noHost');
+    await gotoUrl('http://yuzip.test/index.html?startup&noHost');
     await initial(['light','flat','glass','flat']);
     await page.waitForSelector('#config-retry:visible');
     assert(await page.locator('#panel-extract[inert]').count());
@@ -529,7 +683,7 @@ const path = require('node:path');
     delete settings.uiStyle;
     await page.setViewportSize({width:390,height:844});
     console.log('PASS static first frame, slow/failed config, retry, migration, browser styles, theme and iframe gutter');
-    await page.goto('http://yuzip.test/index.html',{waitUntil:'networkidle'});
+    await gotoUrl('http://yuzip.test/index.html',{waitUntil:'networkidle'});
     const mode = () => page.locator('html').getAttribute('data-theme');
     assert.equal(await mode(),'dark');
     await page.evaluate(() => window.change(window.mode='light'));
@@ -537,7 +691,7 @@ const path = require('node:path');
     await page.click('#theme-toggle');
     assert.equal(await mode(),'dark');
     await page.click('#theme-toggle');
-    await page.reload({waitUntil:'networkidle'});
+    await reloadPage({waitUntil:'networkidle'});
     assert.equal(await mode(),'light');
     await page.click('#theme-toggle');
     assert.equal(await mode(),'dark');
@@ -556,13 +710,13 @@ const path = require('node:path');
     await page.click('#pwd-ok');
     // 保留 Chromium 的传统滚动条，比较短任务页和长设置页的布局。
     for (const width of [1366,960,641,390]) {
-      await page.setViewportSize({width,height:800});
+      await page.setViewportSize({width,height:940});
       // WebKit 改窗口后可能在两个动画帧之后仍沿用旧的 vw。等扁平导航适配新视口，
       // 然后在同一次 evaluate 内连续切页，仍逐项精确比较每次切页后的几何位置。
       await page.waitForFunction(w => innerWidth === w &&
         Math.abs(document.querySelector('.tabs').getBoundingClientRect().width -
           (w > 640 ? Math.min(360, w / 2) : w)) < 1, width);
-      const positions = await page.evaluate(() => ['tasks','settings','tasks'].map(tab => {
+      const positions = await page.evaluate(() => ['extract','settings','extract'].map(tab => {
         document.getElementById('tab-' + tab).click();
         const geometry = ['.tabs','main','#theme-toggle'].flatMap(selector => {
           const rect = document.querySelector(selector).getBoundingClientRect();
@@ -659,7 +813,7 @@ const path = require('node:path');
     }
     await page.click('#pref-navStyle button[data-value="glass"]');
     await page.waitForFunction(() => document.querySelector('#appearance-state').textContent.includes('已保存在此浏览器'));
-    await page.reload({waitUntil:'networkidle'});
+    await reloadPage({waitUntil:'networkidle'});
     assert.deepEqual(await appearance(),[true,false]);
     await page.click('#tab-settings');
     await page.evaluate(() => {
@@ -697,7 +851,7 @@ const path = require('node:path');
     assert(await page.isVisible('#pref-defaultPolicy'));
     assert(await page.isHidden('.defaults .fold-summary'));
     await page.setViewportSize({width:390,height:844});
-    await page.goto('http://yuzip.test/index.html?path=/vol1/1000/pick.zip',{waitUntil:'networkidle'});
+    await gotoUrl('http://yuzip.test/index.html?path=/vol1/1000/pick.zip',{waitUntil:'networkidle'});
     await page.waitForSelector('.tree-row');
     assert(await page.locator('.tree-row').count() < 100);
     assert.equal(await page.inputValue('#archive-fmt'),'zip');
@@ -713,20 +867,26 @@ const path = require('node:path');
     assert(await page.isDisabled('#btn-extract'));
     await page.check('#sel-all');
     await page.fill('#tree-search','029999');
+    // 本地树搜索改为 120ms 防抖，需等过滤结果应用后再操作全选。
+    await page.waitForFunction(() => document.getElementById('select-label').textContent === '全选结果');
     await page.uncheck('#sel-all');
     await page.fill('#tree-search','');
+    await page.waitForFunction(() => document.getElementById('select-label').textContent === '全选');
     assert.match(await page.textContent('#sel-count'),/29999/);
     const cta = await page.locator('#btn-extract').boundingBox();
     assert(cta.y + cta.height <= (await page.locator('#tab-extract').boundingBox()).y);
     await page.setViewportSize({width:1366,height:768});
     await Promise.all([page.waitForResponse('**/api/extract'), page.waitForResponse('**/api/jobs?**'),
       page.click('#btn-extract')]);
+    await page.waitForSelector('#panel-tasks:not([hidden])');
+    assert(await page.isHidden('#panel-extract'));
+    assert.equal(await page.textContent('#tab-tasks').then(t => t.includes('任务')), true);
     assert.equal(submitted.options.keepOriginal,true);
     assert.deepEqual(submitted.selection,{id:'test-ref',ids:[29999],exclude:true});
     assert(!('members' in submitted));
     paged = true;
     await page.setViewportSize({width:390,height:844});
-    await page.goto('http://yuzip.test/index.html?path=/vol1/1000/big.zip',{waitUntil:'networkidle'});
+    await gotoUrl('http://yuzip.test/index.html?path=/vol1/1000/big.zip',{waitUntil:'networkidle'});
     await page.click('#page-next');
     await page.waitForFunction(() => document.querySelector('#page-range').textContent.startsWith('201'));
     await page.locator('.tree-row input').first().uncheck();
@@ -761,7 +921,7 @@ const path = require('node:path');
     });
     // 明确从浅色切换到深色，独立于前面的首屏用例最终使用的设备外观。
     await page.emulateMedia({colorScheme:'light'});
-    await page.goto('http://yuzip.test/index.html?mobileHost=1',{waitUntil:'networkidle'});
+    await gotoUrl('http://yuzip.test/index.html?mobileHost=1',{waitUntil:'networkidle'});
     assert.equal(await mode(),'dark');
     assert.equal(await page.evaluate(() => !!window.subscribed),false,'App 内嵌页不能订阅宿主事件');
     const beforeSwitch = await page.evaluate(() => { window.mode='light'; return window.themeReads; });
@@ -943,11 +1103,11 @@ const path = require('node:path');
     grants.clear(); admin = false;
     await page.click('#grant-refresh');
     await page.waitForSelector('#grant-list button',{state:'detached'});
-    await page.goto('http://yuzip.test/index.html?path=/vol1/u/来自文件管理器/doc.zip',{waitUntil:'networkidle'});
+    await gotoUrl('http://yuzip.test/index.html?path=/vol1/u/来自文件管理器/doc.zip',{waitUntil:'networkidle'});
     assert.equal(asked.at(-1),'/vol1/u/来自文件管理器');
     assert(!asked.includes('/vol1/u/来自文件管理器/doc.zip'));
     assert.match(await page.textContent('#extract-chips'),/doc.zip/);
-    await page.goto('http://yuzip.test/index.html?path=/vol1/u/拒绝/doc.zip',{waitUntil:'networkidle'});
+    await gotoUrl('http://yuzip.test/index.html?path=/vol1/u/拒绝/doc.zip',{waitUntil:'networkidle'});
     assert.equal(await page.textContent('#extract-chips'),'');
     assert.match(await page.textContent('#toast'),/未获得授权，已取消授权/);
     await page.fill('#open-path','/vol1/手输/in.zip');
@@ -999,6 +1159,337 @@ const path = require('node:path');
     assert.deepEqual(errors.slice(errorsBeforeArchivePwd),[],'压缩密码与摘要不应产生页面错误（原 archiveCaps ReferenceError）');
     console.log('PASS archive password summary for 7z and zip without ReferenceError');
     console.log('PASS direct file and folder grants, manual input, old host, shared administration, revoke, per-task options and delete preflight');
+    await page.click('#tab-tasks');
+    const downloadIntro = await page.locator('#download-body > p.hint').first().textContent();
+    assert.match(downloadIntro, /多个监控同时命中同一压缩包时，按列表从上到下的顺序由排在前面的监控优先处理/);
+    assert.match(downloadIntro, /检测按钮用于检测与对应下载器的连接状态/);
+    assert.doesNotMatch(downloadIntro, /约每.*秒|全量读取完成记录/);
+    assert.equal(await page.locator('#download-refresh').count(),0);
+    assert.equal(await page.isVisible('#download-body'),true);
+    assert.equal(await page.textContent('#download-toggle'),'收起');
+    await page.click('#download-toggle');
+    assert.equal(await page.isVisible('#download-body'),false);
+    assert.equal(await page.textContent('#download-toggle'),'展开');
+    await page.click('#download-toggle');
+    assert.equal(await page.isVisible('#download-body'),true);
+    assert.equal(await page.textContent('#download-toggle'),'收起');
+    await page.click('#download-auth');
+    await page.waitForFunction(() => document.querySelector('#download-notice').textContent.includes('授权范围异常'));
+    assert.equal(await page.getAttribute('#download-url','href'),null);
+    loginURL = '/signin?scope=trim.download.all%20trim.baidu_netdisk.all';
+    await page.click('#download-auth');
+    await page.waitForSelector('#download-url:visible');
+    assert.equal(await page.getAttribute('#download-url','href'),'http://yuzip.test' + loginURL);
+    assert.match(await page.innerText('#download-consent'),/飞牛 AI Agent.*按需勾选.*无需授予其他权限/);
+    await page.fill('#download-code','test-code');
+    await page.click('#download-connect');
+    await page.waitForFunction(() => !document.getElementById('download-limited').hidden &&
+      document.getElementById('download-unavailable').textContent.includes('任务列表格式'));
+    assert.equal(await page.locator('#download-alert').count(),0);
+    assert.match(await page.textContent('#download-unavailable'), /飞牛下载中心 · 任务列表格式[\s\S]*百度网盘 · 网关拒绝访问/);
+    assert.match(await page.textContent('#download-summary'), /等待检测/);
+    assert.equal(await page.isVisible('#download-new'),false);
+    assert.equal(await page.isVisible('#download-logout'),true);
+    await page.click('#download-logout');
+    await checkConfirmation('断开下载联动','断开');
+    await page.click('#size-confirm-cancel');
+    await page.click('#download-test-baidu');
+    await page.waitForFunction(() => document.querySelector('#download-notice').textContent.includes('百度网盘连接正常'));
+    assert.match(await page.textContent('#download-notice'), /百度网盘连接正常；检测不会触发解压/);
+    assert.doesNotMatch(await page.textContent('#download-notice'), /返回 7 条|确认完成|重复任务|尚未核对路径和文件/);
+    const baiduProbeReport = await page.textContent('#download-report');
+    assert.match(baiduProbeReport, /完成列表：共 7 条（已完成 5 条、其他状态 2 条）[\s\S]*无读取权限 2 个；文件已不存在 1 个/);
+    assert.doesNotMatch(baiduProbeReport, /name 为|targetPath|savePath|size 为|status=|failCode|处理条件/);
+    assert.equal(await page.locator('#download-alert').count(),0);
+    assert.equal(await page.locator('#download-diagnostics').count(),0);
+    assert.equal(await page.locator('#download-diagnose-baidu').count(),0);
+    // 检测请求进行中保留已有提示、报告和列表位置，不清空导致闪烁/跳动。
+    let releaseProbe;
+    probeHold = new Promise(resolve => { releaseProbe = resolve; });
+    const probeReached = new Promise(resolve => { probeHit = resolve; });
+    const clickingFnos = page.click('#download-test-fnos');
+    await probeReached;
+    const snapshotProbe = () => page.evaluate(() => {
+      const notice = document.getElementById('download-notice');
+      const report = document.getElementById('download-report');
+      const list = document.getElementById('download-list');
+      return {notice:notice.textContent, report:report.textContent,
+        noticeHeight:Math.round(notice.getBoundingClientRect().height),
+        reportHeight:Math.round(report.getBoundingClientRect().height),
+        listTop:Math.round(list.getBoundingClientRect().top)};
+    });
+    const probeBefore = await snapshotProbe();
+    assert.match(probeBefore.notice, /百度网盘连接正常/);
+    assert.match(probeBefore.report, /完成列表：共 7 条/);
+    assert(probeBefore.noticeHeight > 0 && probeBefore.reportHeight > 0);
+    await page.waitForTimeout(120);
+    assert.deepEqual(await snapshotProbe(), probeBefore, '检测请求期间不应清空提示/报告或移动列表');
+    releaseProbe();
+    probeHold = null;
+    probeHit = null;
+    await clickingFnos;
+    await page.waitForFunction(() => document.querySelector('#download-notice').textContent.includes('飞牛下载中心连接正常'));
+    assert.match(await page.textContent('#download-notice'), /飞牛下载中心连接正常；检测不会触发解压/);
+    const fnosProbeReport = await page.textContent('#download-report');
+    assert.match(fnosProbeReport, /任务列表：共 2 条（已完成 1 条、出错 1 条）[\s\S]*可读取压缩包 1 个/);
+    assert.doesNotMatch(fnosProbeReport, /name 为|save_dir|completion_time|size 为|state=|error_code|处理条件/);
+    assert.equal(await page.isVisible('#download-interval-row'),true);
+    await page.fill('#download-interval','9');
+    await page.dispatchEvent('#download-interval','change');
+    await page.waitForFunction(() => document.querySelector('#download-notice').textContent.includes('检查间隔已保存'));
+    assert.equal(checkInterval,9);
+    await page.fill('#download-interval','0');
+    await page.dispatchEvent('#download-interval','change');
+    await page.waitForFunction(() => document.querySelector('#download-interval-status').textContent.includes('检查间隔'));
+    assert.equal(checkInterval,9);
+    await page.fill('#download-interval','9');
+    await page.dispatchEvent('#download-interval','change');
+    await page.waitForFunction(() => document.querySelector('#download-notice').textContent.includes('检查间隔已保存') &&
+      !document.querySelector('#download-interval-status').textContent);
+    assert.equal(monitors.length,0);
+    await page.click('#download-new');
+    assert.equal(await page.isChecked('#download-follow'),false);
+    assert.equal(await page.isChecked('#download-delete'),false);
+    assert.equal(await page.isChecked('#download-provider-fnos'),true);
+    assert.equal(await page.isChecked('#download-provider-baidu'),true);
+    assert.equal(await page.isDisabled('#download-recursive'),true);
+    assert.equal(await page.isVisible('#download-full-hint'),true);
+    assert.match(await page.innerText('#download-full-hint'),/全部下载.*仅处理当前账号有读写权限的目录/);
+    await page.evaluate(() => { window.noPickGrant = true; });
+    await pick('#download-pick-source',['/vol1/收件']);
+    assert.equal(asked.at(-1),'/vol1/收件');
+    assert.equal(checks.at(-1).field,'source');
+    await page.evaluate(() => { window.noPickGrant = false; });
+    assert.equal(await page.isDisabled('#download-recursive'),false);
+    assert.equal(await page.isVisible('#download-full-hint'),false);
+    await pick('#download-pick-dest',['/vol2/只读']);
+    assert.match(await page.innerText('#download-dest-status'),/不可写/);
+    assert.equal(await page.inputValue('#download-dest'),'');
+    assert.equal(await page.isVisible('#download-seed-row'),true);
+    assert.equal(await page.inputValue('#download-seed-policy'),'keep');
+    await page.selectOption('#download-seed-policy','skip');
+    await page.check('#download-follow');
+    assert.equal(await page.isVisible('#download-custom'),false);
+    const beforeSave = asked.length;
+    await page.click('#download-save');
+    await page.waitForSelector('#download-list article');
+    assert.equal(monitors[0].followGlobal,true);
+    assert.equal(checks.at(-1).dest,'');
+    assert.equal(asked.length,beforeSave);
+    assert.equal(monitors[0].dest,'');
+    assert.equal(monitors[0].recursive,true);
+    assert.deepEqual(monitors[0].providers,['fnos','baidu']);
+    assert.equal(monitors[0].seedPolicy,'skip');
+    assert.match(await page.locator('#download-list article').first().innerText(),/BT 做种：等待做种完成后再处理/);
+    assert.equal(await page.locator('#download-seed-policy option[value=skip]').textContent(),'等待做种完成后再处理');
+    assert.equal(await page.locator('#download-seed-policy option[value=normal]').textContent(),'解压并按监控的删除原包设置');
+    assert.equal(await page.locator('#download-priority-hint').count(),0);
+    await page.locator('#download-list article').first().getByText('编辑').click();
+    assert.equal(await page.isVisible('#download-seed-row'),true);
+    assert.equal(await page.inputValue('#download-seed-policy'),'skip');
+    await page.click('#download-cancel');
+    await page.click('#download-new');
+    await page.uncheck('#download-provider-fnos');
+    assert.equal(await page.isVisible('#download-seed-row'),false);
+    assert.equal(await page.isChecked('#download-provider-baidu'),true);
+    await page.fill('#download-source','/vol1/网盘');
+    await page.fill('#download-dest','/vol2/只读');
+    await page.click('#download-save');
+    await page.waitForSelector('#download-form-error:visible');
+    assert.equal(monitors.length,1);
+    await page.fill('#download-dest','/vol2/解包');
+    await page.uncheck('#download-recursive');
+    await page.check('#download-password');
+    await page.check('#download-delete');
+    await page.check('#download-nested');
+    await page.check('#download-hidden');
+    await page.check('[data-dl=keepHiddenCarriers]');
+    await page.fill('[data-dl=recursiveLimit]','36');
+    await page.selectOption('#download-threads','2');
+    assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    await page.click('#download-save');
+    await page.waitForFunction(() => document.querySelectorAll('#download-list article').length === 2);
+    assert.deepEqual(asked.slice(beforeSave).sort(),['/vol1/网盘','/vol2/解包']);
+    assert.deepEqual(monitors[1].providers,['baidu']);
+    assert.match(await page.locator('#download-priority-hint').textContent(),/多个监控同时命中同一压缩包.*上移.*下移/);
+    assert.match(await page.locator('#download-list article').first().getByText('上移').getAttribute('title'),/提高优先级/);
+    assert.equal(monitors[1].recursive,false);
+    assert.equal(monitors[1].options.recursiveLimit,36);
+    assert.equal(monitors[1].options.keepHiddenCarriers,true);
+    assert.equal(monitors[1].options.defaultThreads,'2');
+    assert.equal(monitors[1].options.autoPassword,true);
+    assert.equal(checks.at(-1).deleteOriginal,true);
+    // 相同监控目录、输出目录和下载器选择的项目不能重复添加；重复在本地拦截，不显示权限确认进度或额外校验。
+    await page.click('#download-new');
+    await page.fill('#download-source','/vol1/收件');
+    const duplicateChecks = checks.length, duplicateLists = downloadLists;
+    await page.click('#download-save');
+    await page.waitForSelector('#download-form-error:visible');
+    assert.match(await page.textContent('#download-form-error'), /已存在相同的监控任务/);
+    assert.equal(monitors.length,2);
+    assert.equal(checks.length,duplicateChecks);
+    assert.equal(downloadLists,duplicateLists);
+    assert.equal(await page.textContent('#download-notice'),'');
+    await page.click('#download-cancel');
+    // 上移/下移调整优先级；移动不改变项目内容。
+    await page.locator('#download-list article').last().getByText('上移').click();
+    await page.waitForFunction(() => document.querySelectorAll('#download-list article')[0].textContent.includes('仅本层'));
+    assert.deepEqual(monitors[0].providers,['baidu']);
+    await page.locator('#download-list article').first().getByText('下移').click();
+    await page.waitForFunction(() => document.querySelectorAll('#download-list article')[1].textContent.includes('仅本层'));
+    assert.deepEqual(monitors[0].providers,['fnos','baidu']);
+    await page.locator('#download-list article').last().getByText('编辑').click();
+    assert.equal(await page.inputValue('[data-dl=recursiveLimit]'),'36');
+    assert(await page.isChecked('#download-delete'));
+    assert.equal(await page.isChecked('#download-provider-fnos'),false);
+    assert.equal(await page.isChecked('#download-provider-baidu'),true);
+    assert.equal(await page.isVisible('#download-seed-row'),false);
+    await page.click('#download-cancel');
+    // 补查历史不先弹确认框；立即扫描后把检测结果和候选压缩包一起放入弹窗，勾选确认后才生成任务。
+    await page.locator('#download-list article').first().getByText('补查历史').click();
+    await page.waitForSelector('#download-history-modal:visible');
+    assert.equal(await page.isVisible('#size-confirm-modal'),false);
+    assert.match(await page.textContent('#download-history-report'), /飞牛下载中心 · 发现 2 个可添加的压缩包[\s\S]*共 2 个可添加的压缩包.*按当前监控策略处理/);
+    assert.doesNotMatch(await page.textContent('#download-history-report'), /保留原包，重名自动另存|任务列表|文件核对|字段可用性|state=/);
+    assert.equal(await page.locator('#download-history-list input[type=checkbox]').count(),2);
+    assert(await page.locator('#download-history-list input[type=checkbox]').evaluateAll(els => els.every(el => el.checked)),
+      '打开补查历史时默认全选');
+    assert.equal(await page.isVisible('#download-history-tools'), true);
+    assert.equal(await page.textContent('#download-history-select-all'), '全选');
+    assert.equal(await page.textContent('#download-history-select-none'), '取消全选');
+    assert.match(await page.textContent('#download-history-list'), /待补查\.zip[\s\S]*待补查2\.zip/);
+    const historyBox = await page.locator('#download-history-list .history-item').first().boundingBox();
+    const checkBox = await page.locator('#download-history-list .history-item input[type=checkbox]').first().boundingBox();
+    const pathBox = await page.locator('#download-history-list .history-item .history-path').first().boundingBox();
+    assert(pathBox.x > checkBox.x && pathBox.y < checkBox.y + checkBox.height,
+      '补查历史的选择框与路径应在同一行');
+    assert(historyBox.height < 48, '补查历史条目不应因选择框换行而增高');
+    assert.equal(historyAdded.length,0);
+    await page.click('#download-history-select-none');
+    assert(await page.locator('#download-history-list input[type=checkbox]').evaluateAll(els => els.every(el => !el.checked)));
+    await page.click('#download-history-ok');
+    assert.match(await page.textContent('#download-history-error'), /请选择/);
+    await page.click('#download-history-select-all');
+    assert(await page.locator('#download-history-list input[type=checkbox]').evaluateAll(els => els.every(el => el.checked)));
+    await page.locator('#download-history-list input[type=checkbox]').nth(1).uncheck();
+    await page.click('#download-history-ok');
+    await page.waitForSelector('#download-history-modal',{state:'hidden'});
+    assert.equal(historyAdded.length,1);
+    assert.deepEqual(historyAdded[0].ids,['0']);
+    assert.equal(historyAdded[0].token,'hist-token');
+    assert.match(await page.textContent('#download-notice'), /已添加 1 个解压任务/);
+    assert.equal(monitors.length,2);
+    await page.locator('#download-list article').first().getByText('暂停').click();
+    await page.waitForSelector('#download-list button:text("启用")');
+    // 启用失败只在浮层提示，不清空原有提示或移动列表。
+    failResume = true;
+    await page.evaluate(() => {
+      window.__resumeSnapshot = () => {
+        const notice = document.getElementById('download-notice');
+        const list = document.getElementById('download-list');
+        return {notice:notice.textContent, noticeHeight:Math.round(notice.getBoundingClientRect().height),
+          listTop:Math.round(list.getBoundingClientRect().top)};
+      };
+      window.__resumeInitial = window.__resumeSnapshot();
+      window.__resumeEvents = [];
+      window.__resumeMo = new MutationObserver(() => {
+        const snap = window.__resumeSnapshot();
+        const last = window.__resumeEvents[window.__resumeEvents.length - 1];
+        if (!last || JSON.stringify(last) !== JSON.stringify(snap)) window.__resumeEvents.push(snap);
+      });
+      window.__resumeMo.observe(document.getElementById('download-panel'),
+        {subtree:true,childList:true,characterData:true,attributes:true});
+    });
+    await page.locator('#download-list article').first().getByText('启用').click();
+    await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('启用监控失败'));
+    await page.waitForTimeout(120);
+    const resumeFailure = await page.evaluate(() => {
+      window.__resumeMo.disconnect();
+      return {initial:window.__resumeInitial, events:window.__resumeEvents,
+        toast:document.getElementById('toast').textContent};
+    });
+    assert.equal(resumeFailure.initial.notice, '');
+    assert.match(resumeFailure.toast, /启用监控失败：监控目录权限已失效/);
+    assert(resumeFailure.events.every(e => JSON.stringify(e) === JSON.stringify(resumeFailure.initial)),
+      '启用失败不应清空提示或移动列表');
+    assert.match(await page.locator('#download-list article').first().innerText(), /已暂停/);
+    assert.equal(await page.locator('#download-panel[aria-busy]').count(), 0);
+    failResume = false;
+    await page.locator('#download-list article').first().getByText('移除').click();
+    await checkConfirmation('移除监控','移除');
+    await page.click('#size-confirm-ok');
+    await page.waitForFunction(() => document.querySelectorAll('#download-list article').length === 1);
+    await page.click('#download-new');
+    await page.fill('#download-source','/vol1/草稿');
+    downloadSnapshot = {revision:'expired',connected:true,providerErrors:{fnos:'下载中心未授权'},
+      rules:monitors.map(m => ({...m,checked:1710100000,error:'百度网盘 · 飞牛授权失效，请重新授权',
+        summary:'飞牛下载中心 · 任务列表 2 条\n百度网盘 · 完成列表返回 1 条',
+        last:'本次检查 1 条完成记录'}))};
+    await page.waitForFunction(() => !document.getElementById('download-limited').hidden &&
+      document.getElementById('download-unavailable').textContent.includes('下载中心未授权'));
+    assert.equal(await page.locator('#download-alert').count(),0);
+    assert.match(await page.textContent('#download-list article'), /检查失败[\s\S]*百度网盘 · 飞牛授权失效[\s\S]*飞牛下载中心 · 任务列表 2 条/);
+    const detailLines = await page.locator('#download-list article').first().locator('.download-detail').evaluateAll(els => els.map(el => ({text:el.textContent, red:el.classList.contains('download-error')})));
+    assert.deepEqual(detailLines.map(x => x.text), ['最近检查 ' + new Date(1710100000 * 1000).toLocaleString(),
+      '百度网盘 · 飞牛授权失效，请重新授权','飞牛下载中心 · 任务列表 2 条','百度网盘 · 完成列表返回 1 条',
+      '本次检查 1 条完成记录']);
+    assert.deepEqual(detailLines.map(x => x.red), [false,true,false,false,false]);
+    assert.equal(await page.locator('#download-list article').first().locator('.download-details.download-error').count(),0);
+    assert.match(await page.textContent('#download-summary'),/1 项异常/);
+    assert.equal(await page.inputValue('#download-source'),'/vol1/草稿');
+    assert.match(await page.textContent('#download-available'),/百度网盘/);
+    assert.equal(await page.isDisabled('#download-provider-fnos'),true);
+    assert.equal(await page.isChecked('#download-provider-fnos'),false);
+    assert.equal(await page.isChecked('#download-provider-baidu'),true);
+    await page.click('#download-cancel');
+    await page.click('#download-new');
+    assert.equal(await page.isChecked('#download-provider-fnos'),false);
+    assert.equal(await page.isDisabled('#download-provider-fnos'),true);
+    assert.equal(await page.isChecked('#download-provider-baidu'),true);
+    downloadSnapshot = {revision:'ok',connected:true,rules:monitors};
+    await page.waitForFunction(() => document.getElementById('download-limited').hidden);
+    await page.click('#download-cancel');
+    assert.equal(monitors[0].dest,'/vol2/解包');
+    console.log('PASS download authorization, picker, manual paths, separate rules and pause/remove');
+    // 全盘下载监控：不填监控目录，只处理有读写权限的下载；可选单个或多个下载器。
+    await page.click('#download-new');
+    assert.equal(await page.isChecked('#download-provider-fnos'),true);
+    assert.equal(await page.isChecked('#download-provider-baidu'),true);
+    assert.equal(await page.isDisabled('#download-recursive'),true);
+    assert.equal(await page.isChecked('#download-recursive'),true);
+    assert.equal(await page.isVisible('#download-full-hint'),true);
+    await page.uncheck('#download-provider-baidu');
+    await page.fill('#download-dest','/vol2/解包');
+    await page.click('#download-save');
+    await page.waitForFunction(() => document.querySelectorAll('#download-list article').length === 2);
+    const fullRule = monitors.at(-1);
+    assert.deepEqual(fullRule.providers,['fnos']);
+    assert.equal(fullRule.source,'');
+    assert.equal(fullRule.recursive,true);
+    assert.equal(fullRule.dest,'/vol2/解包');
+    assert.equal(checks.at(-1).field,undefined);
+    assert.equal(checks.at(-1).source,'');
+    assert.match(await page.locator('#download-list article').last().innerText(),/全盘下载/);
+    assert.match(await page.locator('#download-list article').last().innerText(),/仅处理有读写权限的目录/);
+    await page.locator('#download-list article').last().getByText('移除').click();
+    await checkConfirmation('移除监控','移除');
+    await page.click('#size-confirm-ok');
+    await page.waitForFunction(() => document.querySelectorAll('#download-list article').length === 1);
+    // 界面文字按配置的检查间隔与下一轮检查时间刷新，不再落后于任务轮询的空闲退避。
+    downloadSnapshot = null;
+    autoPoll = true;
+    await page.click('#tab-extract');
+    await page.click('#tab-tasks');
+    await page.waitForFunction(() => document.getElementById('download-list').textContent.includes('轮询 1'));
+    await page.waitForFunction(() => document.getElementById('download-list').textContent.includes('轮询 2'));
+    assert.equal(pollTimes.length, 2);
+    assert(pollTimes[1] - pollTimes[0] >= 900 && pollTimes[1] - pollTimes[0] < 2200,
+      '检查间隔 1 秒时界面应在下一轮检查后刷新');
+    autoPoll = false;
+    await page.click('#tab-extract');
+    await page.click('#tab-tasks');
+    await page.waitForFunction(() => !document.getElementById('download-list').textContent.includes('轮询 '));
+    console.log('PASS download full-disk monitor UI, provider checkboxes and responsive layout');
     const complete = {done:true,ok:true,progress:100,state:'success',clearable:true};
     const dest = '/vol1/解压 结果/资料.2026';
     const archiveDir = '/vol2/归档 #1';
@@ -1009,7 +1500,7 @@ const path = require('node:path');
     ];
     for (const mobile of [false,true]) {
       await page.setViewportSize({width:mobile ? 390 : 1366,height:820});
-      await page.goto('http://yuzip.test/index.html' + (mobile ? '?mobileHost=1' : ''),{waitUntil:'networkidle'});
+      await gotoUrl('http://yuzip.test/index.html' + (mobile ? '?mobileHost=1' : ''),{waitUntil:'networkidle'});
       await page.click('#tab-tasks');
       const unpack = page.locator('[data-id=unpack] .open-folder');
       const pack = page.locator('[data-id=pack] .open-folder');
@@ -1028,7 +1519,7 @@ const path = require('node:path');
 
     // 首次进入设置页不再因密码库/授权晚到而整体下移；批量解压时嵌套选项紧跟外层开关并同列排列。
     await page.setViewportSize({width:1366,height:820});
-    await page.goto('http://yuzip.test/index.html',{waitUntil:'networkidle'});
+    await gotoUrl('http://yuzip.test/index.html',{waitUntil:'networkidle'});
     await page.waitForFunction(() => document.getElementById('vault-count').textContent === '1 / 200' &&
       !document.getElementById('grant-add').disabled);
     await page.click('#tab-settings');
@@ -1061,7 +1552,7 @@ const path = require('node:path');
     const pending = {id:'outer',kind:'extract',title:'外包',done:true,ok:true,clearable:false,state:'settling'};
     const waiting = {kind:'extract',done:true,ok:false,state:'waiting'};
     taskRows = [pending,{...waiting,id:'password',needPassword:true}];
-    await page.goto('http://yuzip.test/index.html',{waitUntil:'networkidle'});
+    await gotoUrl('http://yuzip.test/index.html',{waitUntil:'networkidle'});
     await page.waitForSelector('#pwd-modal:visible');
     await page.click('#pwd-cancel');
     const outer = page.locator('[data-id=outer] .task-status');
@@ -1072,7 +1563,7 @@ const path = require('node:path');
     taskRows = [{...waiting,id:'size',needConfirm:true,error:'体积超限'}];
     recovered = false;
     failConfirmOnce = true;
-    await page.reload({waitUntil:'networkidle'});
+    await reloadPage({waitUntil:'networkidle'});
     await checkConfirmation('体积超限提醒','继续解压',true);
     // 在超限窗口尚未关闭时排入普通确认，消息、按钮和说明都要随队列切换。
     await page.locator('#restore-list button').evaluate(btn => btn.click());
@@ -1105,7 +1596,7 @@ const path = require('node:path');
     );
     vaultCalls.length = 0;
     await page.click('#tab-extract');
-    await page.goto('http://yuzip.test/index.html',{waitUntil:'networkidle'});
+    await gotoUrl('http://yuzip.test/index.html',{waitUntil:'networkidle'});
     await page.waitForFunction(n => document.getElementById('vault-count').textContent === n + ' / 200',vaultDb.length);
     if (await page.isVisible('#pwd-modal')) await page.click('#pwd-cancel');
     await page.click('#tab-settings');

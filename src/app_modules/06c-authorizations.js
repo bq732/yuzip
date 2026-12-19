@@ -206,7 +206,7 @@ async function verifyPaths(paths, action = 'verify') {
 
 // files 是确定的归档文件，sources 可以混合文件与文件夹。先处理必要目录，避免多次询问。
 async function ensureAccess({files = [], sources = [], dirs = [], picked = false, legacy = false,
-                             remove = false, output = ''}) {
+                             remove = false, output = '', exactDirs = false}) {
   if (!cfg?.canRequestAccess || app.isStandaloneWeb) return true;
   return withGrantControls(async () => {
     const result = await readAuthorizations();
@@ -256,8 +256,8 @@ async function ensureAccess({files = [], sources = [], dirs = [], picked = false
       const requested = [];
       for (const path of targets) {
         if (covered(path) || requested.some(root => coversDirectory(root,path))) continue;
-        if (picked && dirs.includes(path)) throw Error('飞牛未确认目录授权，请刷新列表核对');
-        await obtain(path, roots.has(path) && (dirs.includes(path) || !!output));
+        if (picked && dirs.includes(path) && !exactDirs) throw Error('飞牛未确认目录授权，请刷新列表核对');
+        await obtain(path, !exactDirs && roots.has(path) && (dirs.includes(path) || !!output));
         requested.push(path);
       }
       await sync();

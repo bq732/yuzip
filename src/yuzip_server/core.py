@@ -164,9 +164,6 @@ _ZIP_PREFIX_CACHE_MAX = 256
 # RAR 前缀探测要扫描最多 4 MiB，同样按 (大小, mtime_ns) 缓存。
 _RAR_PREFIX_CACHE = collections.OrderedDict()
 _RAR_PREFIX_CACHE_MAX = 256
-# ZIP 代码页修复需求按 (realpath, 大小, mtime_ns) 缓存。
-_CODEPAGE_CACHE = collections.OrderedDict()
-_CODEPAGE_CACHE_MAX = 128
 
 def _lru_get(cache, key, miss=None):
     """命中则移到末尾并返回 (True, value)，未命中返回 (False, miss)。须持锁。"""

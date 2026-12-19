@@ -197,7 +197,7 @@
            <div class="action-fields-main">
              <div class="action-options">
                <label class="inline-field" for="ex-threads">线程数
-                 <select id="ex-threads"><option value="0" selected>自动</option><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option></select>
+                 <select id="ex-threads"><option value="0" selected>自动</option><option>1</option><option>2</option><option>3</option><option>4</option><option>8</option><option>16</option></select>
                </label>
                <div class="grow field">
                  <label for="extract-dest">输出目录</label>
@@ -266,7 +266,7 @@
             <span class="hint" id="file-fmt-tip"></span>
           </div>
           <label for="ar-threads">线程数
-            <select id="ar-threads"><option value="0" selected>自动</option><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option></select>
+            <select id="ar-threads"><option value="0" selected>自动</option><option>1</option><option>2</option><option>3</option><option>4</option><option>8</option><option>16</option></select>
           </label>
           <hr class="ar-divider">
           <label for="archive-codepage" id="archive-codepage-wrap">文件名编码 <select id="archive-codepage"></select></label>
@@ -311,12 +311,123 @@
               <option>13</option><option>14</option><option>15</option><option>16</option>
             </select>
           </label>
-          <button id="btn-clear-tasks" class="ghost icon" type="button" title="仅清除已成功且无需处理的记录">清除成功记录</button>
+          <button id="btn-clear-tasks" class="ghost icon" type="button" title="清除已结束且无需处理的任务记录，待处理任务和磁盘文件将保留">清除已结束任务</button>
           <span class="hint" id="parallel-hint">超限排队，自动并行</span>
         </div>
         <p class="empty-note" id="tasks-empty">还没有任务。解压或压缩开始后，进度会显示在这里，可以随时停止。</p>
         <div class="tree-tools"><select id="task-filter" aria-label="任务筛选"><option value="">全部任务</option><option value="attention">待处理</option><option value="retryable">可重试</option><option value="running">运行中与排队</option><option value="ended">已结束</option></select><span class="hint" id="task-totals"></span></div>
         <div id="task-list" class="task-list"></div><button class="ghost" id="task-more" hidden>更多历史任务</button>
+      </section>
+      <section class="card" id="download-panel" aria-labelledby="download-heading">
+        <div class="card-head">
+          <div class="head-main"><h2 id="download-heading">下载联动</h2><span class="hint" id="download-summary"></span></div>
+          <div class="path-row">
+            <button class="ghost" id="download-toggle" type="button" aria-expanded="true" aria-controls="download-body">收起</button>
+          </div>
+        </div>
+        <div id="download-body">
+        <p class="hint">通过飞牛 AI Agent 接口查询下载记录，可在下方设置所有监控共用的检查间隔。多个监控同时命中同一压缩包时，按列表从上到下的顺序由排在前面的监控优先处理且只提交一次，可用「上移」「下移」调整优先级；同一账号的多个监控任务共享每个下载器的查询结果。未填写监控目录时监控所选下载器的全部下载，仅处理当前账号有读写权限的目录。检测按钮用于检测与对应下载器的连接状态，不会触发解压。</p>
+        <details id="download-limited" hidden>
+          <summary id="download-available"></summary>
+          <p class="hint" id="download-unavailable"></p>
+        </details>
+        <div class="path-row">
+          <button class="primary" id="download-new" hidden>添加监控</button>
+          <button class="ghost" id="download-auth">连接飞牛账号</button>
+          <button class="ghost" id="download-logout" hidden>断开连接</button>
+          <button class="ghost" id="download-test-baidu" hidden>检测百度网盘</button>
+          <button class="ghost" id="download-test-fnos" hidden>检测下载中心</button>
+        </div>
+        <div class="path-row" id="download-interval-row" hidden>
+          <label class="inline-field" for="download-interval">检查间隔（秒，所有监控共用）
+            <input type="number" id="download-interval" min="1" max="3600" step="1" inputmode="numeric" autocomplete="off" aria-label="检查间隔秒数">
+          </label>
+          <span id="download-interval-status" class="hint" role="status"></span>
+        </div>
+        <div id="download-login" hidden>
+          <p id="download-consent">雨压缩通过飞牛 AI Agent 接口查询下载进度。<strong>请按需勾选「下载中心」「百度网盘」，可只选一项，无需授予其他权限。</strong></p>
+          <p class="hint">请使用当前飞牛账号。重新授权会替换原选择，授权码 5 分钟内有效。文件读写仍按当前用户的目录授权和文件权限校验。</p>
+          <a id="download-url" target="_blank" rel="noopener noreferrer" aria-describedby="download-consent">打开飞牛授权页 ↗</a>
+          <div class="path-row">
+            <input type="password" aria-label="一次性授权码" id="download-code" autocomplete="off" placeholder="粘贴一次性授权码">
+            <button class="primary" id="download-connect">完成授权</button>
+            <button class="ghost" id="download-cancel-auth">取消</button>
+          </div>
+        </div>
+        <p id="download-notice" role="status" class="hint"></p>
+        <p id="download-report" class="hint" role="status"></p>
+        <div id="download-form" hidden>
+          <h3 id="download-form-title">添加监控</h3>
+          <fieldset class="download-providers" id="download-providers">
+            <legend>下载器（可多选）</legend>
+            <label class="check"><input type="checkbox" id="download-provider-fnos" data-dl-provider value="fnos"> 飞牛下载中心</label>
+            <label class="check"><input type="checkbox" id="download-provider-baidu" data-dl-provider value="baidu"> 百度网盘</label>
+          </fieldset>
+          <div class="field"><label for="download-source">监控目录（可选）</label>
+            <div class="path-row"><input type="text" id="download-source" placeholder="留空则监控所选下载器的全部下载"><button class="ghost" id="download-pick-source">选择目录</button></div>
+            <small id="download-source-status" role="status"></small>
+            <p class="hint" id="download-full-hint" hidden>未指定监控目录：监控所选下载器的全部下载，仅处理当前账号有读写权限的目录；下载到无权限目录时不会触发任务。</p>
+          </div>
+          <div class="path-row">
+            <label class="check"><input id="download-recursive" type="checkbox" checked> 包含所有子目录</label>
+          </div>
+          <div class="field"><label for="download-dest">输出目录（可选）</label>
+            <div class="path-row"><input type="text" id="download-dest" placeholder="留空则解压到各压缩包所在目录"><button class="ghost" id="download-pick-dest">选择目录</button></div>
+            <small id="download-dest-status" role="status"></small>
+          </div>
+          <div class="field" id="download-seed-row">
+            <label for="download-seed-policy">BT 做种任务（飞牛下载中心）</label>
+            <select id="download-seed-policy">
+              <option value="keep">解压并保留原包（不影响做种）</option>
+              <option value="skip">等待做种完成后再处理</option>
+              <option value="normal">解压并按监控的删除原包设置</option>
+            </select>
+            <small class="hint">对仍处于做种状态（seeding、uploading、stalledUP 等）的 BT 压缩包生效：解压并保留原包不会删除正在做种的文件；等待做种完成后再处理会暂不提交，做种结束后再按监控处理；解压并按监控的删除原包设置会立即解压，并遵循下方「全部解压成功后删除原始压缩包」设置。</small>
+          </div>
+          <div class="download-options">
+            <div class="path-row">
+              <strong>解压设置</strong>
+              <label class="check"><input type="checkbox" id="download-follow"> 跟随全局设置</label>
+            </div>
+            <p class="hint" id="download-follow-hint" hidden>每次入队时读取全局同名处理、线程、密码和嵌套设置。删除原包单独设置。</p>
+            <div id="download-custom">
+              <div class="download-grid">
+                <label>同名处理<select data-dl="defaultPolicy" id="download-policy">
+                  <option value="rename">自动重命名</option><option value="skip">跳过已有文件</option><option value="overwrite">覆盖已有文件</option>
+                </select></label>
+                <label>解压线程<select data-dl="defaultThreads" id="download-threads">
+                  <option value="0">自动</option><option>1</option><option>2</option><option>3</option><option>4</option><option>8</option><option>16</option>
+                </select></label>
+              </div>
+              <label class="check"><input type="checkbox" id="download-password" data-dl="autoPassword"> 自动尝试密码库</label>
+              <label class="inline-field" id="download-order-row">尝试顺序
+                <select data-dl="passwordOrder" id="download-order">
+                  <option value="smart">智能排序</option><option value="saved">保存顺序</option>
+                  <option value="recent">最近成功优先</option><option value="frequent">成功次数优先</option>
+                </select>
+              </label>
+              <label class="check"><input type="checkbox" id="download-nested" data-dl="recursiveExtract"> 自动解压内层压缩包</label>
+              <div id="download-nested-options" hidden>
+                <div class="download-grid">
+                  <label>最多层数<input data-dl="recursiveDepth" type="number" min="1" max="8" required></label>
+                  <label>最多内层包数<input data-dl="recursiveLimit" type="number" min="1" max="10000" required></label>
+                  <label>总上限（MiB，0 不限）<input data-dl="nestedBudgetMiB" type="number" min="0" max="1048576" required></label>
+                </div>
+                <label class="check"><input type="checkbox" data-dl="protectResources"> 跳过程序资源目录</label>
+                <label class="check"><input type="checkbox" data-dl="detectHiddenArchives" id="download-hidden"> 识别并解压内层隐写包</label>
+                <label class="check"><input type="checkbox" data-dl="cleanupNested" id="download-clean"> 成功后清理中间压缩包</label>
+                <label class="check" id="download-carriers-row"><input type="checkbox" data-dl="keepHiddenCarriers"> 保留隐写载体</label>
+              </div>
+            </div>
+            <label class="check"><input type="checkbox" id="download-delete"> 全部解压成功后删除原始压缩包</label>
+            <p class="hint" id="download-risk" hidden></p>
+          </div>
+          <p class="hint">新建、切换监控范围或重新启用时登记历史记录。仅修改解压设置或输出目录会保留待处理记录。同一文件命中多个监控时，由列表最靠前的监控处理且只提交一次，可用任务上的「上移」「下移」调整优先级。</p>
+          <p class="hint download-error" role="alert" id="download-form-error"></p>
+          <div class="path-row"><button class="primary" id="download-save">保存并启用</button><button class="ghost" id="download-cancel">取消</button></div>
+        </div>
+        <div id="download-list"></div>
+        </div>
       </section>
     </section>
 
@@ -564,6 +675,24 @@
     <div class="modal-actions">
       <button id="backup-cancel" class="ghost" type="button">取消</button>
       <button id="backup-ok" class="primary" type="button">确定</button>
+    </div>
+  </div>
+</div>
+
+<!-- 补查历史结果 -->
+<div class="modal" id="download-history-modal" hidden>
+  <div class="modal-box history-box" role="dialog" aria-modal="true" aria-labelledby="download-history-title">
+    <h3 id="download-history-title">补查历史结果</h3>
+    <p class="hint" id="download-history-report" role="status"></p>
+    <div class="history-tools" id="download-history-tools" hidden>
+      <button class="ghost" id="download-history-select-all" type="button">全选</button>
+      <button class="ghost" id="download-history-select-none" type="button">取消全选</button>
+    </div>
+    <div class="history-list" id="download-history-list" hidden></div>
+    <p class="hint download-error" id="download-history-error" role="alert"></p>
+    <div class="modal-actions">
+      <button id="download-history-cancel" class="ghost" type="button">取消</button>
+      <button id="download-history-ok" class="primary" type="button">添加所选任务</button>
     </div>
   </div>
 </div>

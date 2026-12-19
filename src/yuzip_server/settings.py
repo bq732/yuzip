@@ -507,6 +507,23 @@ def _list_with_verified_password(job, params):
     return listing
 
 
+def _verify_zipcrypto_with_7z(job, path, password, encoding):
+    """ZipCrypto ZIP 的候选密码校验交给 7-Zip 实测（不自行解密）。"""
+    pwd_stdin = sevenz_password_stdin(password, encoding)
+    if pwd_stdin is None:
+        return None
+    try:
+        zpath, forced_type = _yz_splitstream.sfx_archive_path(path, job)
+        args = ["t", "-bsp0"]
+        if forced_type:
+            args.append("-t" + forced_type)
+        rc, _out = _yz_runner.run7z(args + ["--", zpath], job=job, capture_log=False,
+                                    stdin_data=pwd_stdin)
+    except Exception:
+        return None
+    return rc == 0
+
+
 def candidate_password_ok(job, path, cand, uid=None, settings=None):
     """返回 True/False/None，无法预判的格式由实际解压确认。"""
     text, enc = cand["password"], cand.get("encoding") or "utf-8"
@@ -521,20 +538,11 @@ def candidate_password_ok(job, path, cand, uid=None, settings=None):
                 infos = [zi for zi in zf.infolist() if (zi.flag_bits & 1) and not zi.is_dir()]
                 if not infos:
                     return True
-                zi = next((x for x in infos if x.compress_type != 99), None)
-                if zi is None:
+                if not any(zi.compress_type != 99 for zi in infos):
                     return None
-                zf.setpassword(password_bytes(text, enc))
-                with zf.open(zi) as fh:
-                    fh.read(1)
-                return True
-        except RuntimeError as exc:
-            msg = str(exc).lower()
-            if "password" in msg or "密码" in msg:
-                return False
-            return None
         except Exception:
             return None
+        return _verify_zipcrypto_with_7z(job, path, text, enc)
     if _yz_format.detect_with_fallback(path)[0] != "7z":
         return None
     # 列表阶段已经对相同文件验证过时，直接进入正式解压，避免重复读取大成员。

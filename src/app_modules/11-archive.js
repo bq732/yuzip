@@ -75,8 +75,8 @@ async function startExtractNow(automatic = false) {
       payload.selection = { id: listing.listingId, ids: exclude ? excluded : included, exclude };
       delete payload.members;
     }
-    // 等任务启动再复位，避免探测间隙重复点击起第二个任务
-    await startJob('/api/extract', payload, '解压 ' + path.split('/').pop());
+    // 等任务启动再复位，避免探测间隙重复点击起第二个任务；提交成功后切到任务页查看进度。
+    await startJob('/api/extract', payload, '解压 ' + path.split('/').pop(), () => showTab('tasks'));
   } finally {
     extracting = false;
     syncExtractMode();
@@ -303,6 +303,7 @@ async function onBatchExtract() {
     startMonitor(); // 内部会首次 refreshTasks，勿重复轮询
     const count = (res && res.count) || ids.length;
     toast('任务已提交 ' + count + ' 个' + (batchPayload.autoRename ? '；同名文件将自动重命名' : ''));
+    if (count > 0) showTab('tasks');
   } finally {
     batchExtracting = false;
     syncExtractMode();
@@ -550,9 +551,9 @@ $('btn-archive').onclick = async () => {
 $('btn-clear-tasks').onclick = async () => {
   try {
     const {ids} = await api('/api/jobs/clear', 'POST', {preview:true});
-    if (!ids?.length) { toast('没有可清除的成功记录'); return; }
-    if (!(await confirmDialog('清除 ' + ids.length + ' 条成功记录？待处理任务和磁盘文件将保留。',
-      { title: '清除成功记录', action: '清除' }))) return;
+    if (!ids?.length) { toast('没有可清除的已结束任务'); return; }
+    if (!(await confirmDialog('清除 ' + ids.length + ' 条已结束任务记录？待处理任务和磁盘文件将保留。',
+      { title: '清除已结束任务', action: '清除' }))) return;
     const r = await api('/api/jobs/clear','POST',{ids});
     refreshTasks(); toast('已清除 ' + r.ids.length + ' 条记录');
   }

@@ -2,7 +2,6 @@
 
 import os
 import struct
-import zlib
 
 from . import config as _yz_config
 
@@ -46,23 +45,19 @@ def is_tar_header(header):
     return stored == unsigned or stored == signed
 
 def is_gzip_tar(path):
-    """gzip/bzip2/xz 流解压后是 tar 时为 True；只解前 512 字节。"""
+    """gzip/bzip2/xz 流解压后是 tar 时为 True；只解前 512 字节（Rust 内核）。"""
     # 必须读满 6 字节，xz 魔数就是 6 字节。
     head = _head_bytes(path, 6)
     if head[:2] == b"\x1f\x8b":
-        import gzip
-        opener = gzip.open
+        kind = 0
     elif head[:3] == b"BZh":
-        import bz2
-        opener = bz2.open
+        kind = 1
     elif head[:6] == b"\xfd7zXZ\x00":
-        import lzma
-        opener = lzma.open
+        kind = 2
     else:
         return ""
     try:
-        with opener(path, "rb") as f:
-            inner = f.read(512)
+        inner = _yz_extract._native_stream_head(path, kind, 512)
     except Exception:
         return ""
     return "tar" if is_tar_header(inner) else ""
@@ -143,8 +138,8 @@ def sevenz_type_for(fmt):
 SEVENZ_SIGNATURE = b"7z\xbc\xaf\x27\x1c"
 SEVENZ_PREFIX_LIMIT = 16 * 1024 * 1024
 
-def _has_prefixed_7z(path):
-    """分块查找自解压头后的 7z（校验 Start Header CRC，跳过签名常量）。"""
+def _prefixed_7z_offset(path):
+    """返回自解压/隐写 7z 的起始偏移（同时校验 Start Header CRC），无则返回 -1。"""
     try:
         with open(path, "rb") as f:
             size = os.fstat(f.fileno()).st_size
@@ -161,13 +156,17 @@ def _has_prefixed_7z(path):
                     crc, offset, length = struct.unpack_from("<IQQ", data, start + 8)
                     end = f.tell() - len(data) + start + 32
                     if (data[start + 6] == 0 and end + offset + length <= size
-                            and crc == zlib.crc32(data[start + 12:start + 32])):
-                        return True
+                            and crc == _yz_extract._native_crc32(data[start + 12:start + 32])):
+                        return f.tell() - len(data) + start
                     start = data.find(SEVENZ_SIGNATURE, start + 1)
                 tail = data[-31:]
     except OSError:
         pass
-    return False
+    return -1
+
+
+def _has_prefixed_7z(path):
+    return _prefixed_7z_offset(path) >= 0
 
 def _detect_format_uncached(path):
     """真正执行魔数嗅探（无缓存）：先 O(1) 头部判断，带前缀包才读尾部或扫描。"""

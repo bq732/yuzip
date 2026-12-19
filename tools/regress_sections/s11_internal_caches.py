@@ -17,20 +17,17 @@ def _test_format_cache():
 check('format sniff cache', _test_format_cache)
 
 def _test_aes_xor_equivalence():
-    """AES CTR 解密结果与逐字节 XOR 一致；分块续解与一次性解密结果一致。"""
+    """AES-CTR 由原生内核完成：跨 16 字节块边界续块与一次性结果一致，且对称异或可还原。"""
     key = os.urandom(32)
-    # 数据跨两个密钥流分块，验证残留密钥流续用。
-    data = os.urandom(server._AES_CTR.CHUNK_BLOCKS * 16 + 13)
-    one = server._AES_CTR(key).decrypt(data)
+    data = os.urandom(512 * 16 + 13)
+    one = server._aes_ctr_le(key, data)
     assert len(one) == len(data), '解密输出长度不一致'
-    ctr2 = server._AES_CTR(key)
-    got = b"".join(ctr2.decrypt(data[i:i + 77777]) for i in range(0, len(data), 77777))
-    assert got == one, '分块续解与一次性解密结果不一致'
-    # 独立实现的逐字节 XOR 作为金标准
-    ctr3 = server._AES_CTR(key)
-    expected = bytes(a ^ b for a, b in zip(data, ctr3.decrypt(b'\x00' * len(data))))
-    assert one == expected, '大整数异或与逐字节 XOR 结果不一致'
-    return 'AES CTR 跨块续解与大整数异或结果等价'
+    assert server._aes_ctr_le(key, one) == data, 'CTR 再次异或应还原明文'
+    cut = 256 * 16
+    part1 = server._aes_ctr_le(key, data[:cut], start_block=1)
+    part2 = server._aes_ctr_le(key, data[cut:], start_block=1 + cut // 16)
+    assert part1 + part2 == one, '分段续块与一次性结果不一致'
+    return '原生 AES-CTR 跨块续解与对称异或正确'
 check('aes ctr xor equivalence', _test_aes_xor_equivalence)
 
 def _test_log_deque_bounded():
@@ -59,31 +56,21 @@ def _test_codepage_candidates():
 check('codepage candidates', _test_codepage_candidates)
 
 
-def _test_codepage_verdict_cache():
-    """ZIP 代码页判定按 (路径,大小,mtime) 缓存：同一文件不重复全量扫中央目录。"""
-    import time
-    # 用项目自己的 GBK 写入器造非 UTF-8 ZIP（zipfile 会自动置 UTF-8 标志）。
-    zp = ROOT + '/cp-cache.zip'
+def _test_plain_gbk_zip_via_7z():
+    """旧式代码页 ZIP 交给 7-Zip 解压并按代码页修复名称，不再走 Python/ZIP 内核分支。"""
+    zp = ROOT + '/cp-7z.zip'
     server.do_archive(job(), {"sources": [ROOT + '/src'], "output": zp,
                               "fmt": "zip", "archiveCodepage": "gbk"})
-    calls = []
-    orig = server._zip_needs_codepage_uncached
-    def counting(path):
-        calls.append(path)
-        return orig(path)
-    import collections
-    with reassign(server, _zip_needs_codepage_uncached=counting,
-                  _CODEPAGE_CACHE=collections.OrderedDict()):
-        assert server.zip_needs_codepage(zp) is True
-        assert server.zip_needs_codepage(zp) is True
-        assert len(calls) == 1, '同一 ZIP 的两次判定应复用缓存，实际扫描 %d 次' % len(calls)
-        # 文件 mtime 变化后缓存键失效，应重新扫描。
-        os.utime(zp, (time.time() + 5, time.time() + 5))
-        assert server.zip_needs_codepage(zp) is True
-        assert len(calls) == 2, 'mtime 变化后应重扫，实际累计 %d 次' % len(calls)
-    return 'ZIP 代码页判定按 stat 键缓存并在文件变化后失效'
+    dest = new_dir(ROOT + '/cp-7z-out')
+    r = server.do_extract(job(), {"path": zp, "dest": dest})
+    assert r.get('method') == '7zzs', r
+    found = [os.path.join(root, name) for root, _dirs, names in os.walk(r['dest'])
+             for name in names]
+    assert any(os.path.basename(p) == '中文 名称.txt' for p in found), found
+    assert r.get('renamed', 0) >= 1, r
+    return '旧式代码页 ZIP 由 7-Zip 解压并修复名称'
 
-check('codepage verdict cache', _test_codepage_verdict_cache)
+check('plain gbk zip extracts via 7z', _test_plain_gbk_zip_via_7z)
 
 
 def _test_lru_cache_eviction():

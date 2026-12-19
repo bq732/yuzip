@@ -89,6 +89,30 @@ fetch_sevenz() {
   echo "$out"
 }
 
+fetch_fncli() {
+  local arch=$1 sha=$SHA_FNCLI_X64
+  [ "$arch" = arm64 ] && sha=$SHA_FNCLI_ARM64
+  local name="fnos-cli-$FNCLI_VER-linux-$arch.gz" src=fnnas-labs/fnos-cli-skill
+  local dir="$DEPS/fnos-cli-$FNCLI_VER"
+  mkdir -p "$dir"
+  if [ ! -s "$dir/$name" ]; then
+    curl -fsSL --retry 3 -o "$dir/$name.part" "https://github.com/$src/releases/download/v$FNCLI_VER/$name" ||
+      curl -fsSL --retry 3 -o "$dir/$name.part" "https://registry.npmmirror.com/-/binary/fnos-cli/v$FNCLI_VER/$name"
+    mv "$dir/$name.part" "$dir/$name"
+  fi
+  verify_sha "$dir/$name" "$sha"
+  gzip -dc "$dir/$name" > "$dir/$arch"
+  for name in LICENSE THIRD_PARTY_NOTICES.txt; do
+    if [ ! -s "$dir/$name" ]; then
+      curl -fsSL --retry 3 -o "$dir/$name.part" "https://raw.githubusercontent.com/$src/$FNCLI_DOC_REV/$name"
+      mv "$dir/$name.part" "$dir/$name"
+    fi
+    sha=$SHA_FNCLI_LICENSE
+    [ "$name" = THIRD_PARTY_NOTICES.txt ] && sha=$SHA_FNCLI_NOTICES
+    verify_sha "$dir/$name" "$sha"
+  done
+}
+
 fetch_sdk() {
   local tgz=$DEPS/trimjs-web-app-${SDK_VER}.tgz out=$DEPS/trimjs-${SDK_VER}
   if [ ! -s "$tgz" ]; then
@@ -133,9 +157,33 @@ fetch_python() {
   echo "$trimmed"
 }
 
+prepare_aes_lib() {
+  local arch=$1 cpu=x64 dir dest built
+  [ "$arch" = arm ] && cpu=arm64
+  dir="$DEPS/yuzip-aes/lib/$cpu"
+  dest="$dir/libyuzip_aes.so"
+  if [ ! -s "$dest" ]; then
+    mkdir -p "$dir"
+    built="$ROOT/rust/yuzip-aes/target/release/libyuzip_aes.so"
+    if [ -s "$built" ]; then
+      cp "$built" "$dest"
+    elif command -v cargo >/dev/null 2>&1; then
+      log "building yuzip-aes native kernel ($cpu)"
+      (cd "$ROOT/rust/yuzip-aes" && cargo build --release --locked) >&2 || die "yuzip-aes build failed"
+      [ -s "$built" ] || die "yuzip-aes build output missing: $built"
+      cp "$built" "$dest"
+    else
+      die "missing yuzip-aes native library: $dest (build rust/yuzip-aes before packaging)"
+    fi
+  fi
+  if [ "$arch" = arm ]; then AES_LIB_ARM64=$dest; else AES_LIB_X64=$dest; fi
+}
+
 SEVENZ_X64="" PY_X64="" SEVENZ_ARM64="" PY_ARM64=""
 case " $ARCHS " in *" x86 "*) SEVENZ_X64=$(fetch_sevenz x64); PY_X64=$(fetch_python x86_64) ;; esac
 case " $ARCHS " in *" arm "*) SEVENZ_ARM64=$(fetch_sevenz arm64); PY_ARM64=$(fetch_python aarch64) ;; esac
+[ -z "$SEVENZ_X64" ] || fetch_fncli x64
+[ -z "$SEVENZ_ARM64" ] || fetch_fncli arm64
 TRIMJS=$(fetch_sdk)
 log "dependencies ready"
 
@@ -147,6 +195,10 @@ if [ "${1:-}" = "--deps-only" ]; then
   [ -z "$PY_ARM64" ] || echo "python arm: $PY_ARM64"
   exit 0
 fi
+
+AES_LIB_X64="" AES_LIB_ARM64=""
+case " $ARCHS " in *" x86 "*) prepare_aes_lib x86 ;; esac
+case " $ARCHS " in *" arm "*) prepare_aes_lib arm ;; esac
 
 # 打包前校验 app.js 与分片一致，防直接改生成物导致漂移（同 CI）。
 log "checking app.js is in sync with app_modules/"
@@ -178,8 +230,16 @@ make_stage() {
   install -m 644 src/privilege.json   "$st/config/privilege"
   install -m 644 src/resource.json    "$st/config/resource"
 
+  local cli="$DEPS/fnos-cli-$FNCLI_VER" cpu=x64
+  [ "$platform" = arm ] && cpu=arm64
+  install -m 755 "$cli/$cpu" "$st/app/bin/fnos-cli"
+  install -m 644 "$cli/LICENSE" "$st/app/bin/fnos-cli-LICENSE"
+  install -m 644 "$cli/THIRD_PARTY_NOTICES.txt" "$st/app/bin/fnos-cli-NOTICES.txt"
   install -m 755 "$sevenz/7zzs"             "$st/app/bin/7zzs"
   install -m 644 "$sevenz/License.txt"      "$st/app/bin/7z-License.txt"
+  local aeslib=$AES_LIB_X64
+  [ "$platform" = arm ] && aeslib=$AES_LIB_ARM64
+  install -m 644 "$aeslib"                  "$st/app/bin/libyuzip_aes.so"
 
   # fnpack 只打包已知目录，安装后平铺到 $TRIM_APPDEST/runtime/。
   mkdir -p "$st/app/runtime"

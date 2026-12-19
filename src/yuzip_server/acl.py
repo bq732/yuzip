@@ -521,6 +521,25 @@ def _within_authorized(path, uid=None, mode="read"):
         return False
 
 
+def directory_roots(uid, fresh=False):
+    """当前账号可读写的目录授权根；None 表示开发免 ACL，不受目录边界限制。"""
+    try:
+        roots, _live = _app_roots(uid, fresh=fresh)
+    except ValueError:
+        roots = ()
+    if roots is None:
+        return None
+    result = list(roots)
+    try:
+        personal = _folders(uid, fresh=fresh)
+    except (ValueError, _UnsupportedScope):
+        personal = ()
+    for path in personal:
+        if path not in result:
+            result.append(path)
+    return result
+
+
 def may_remove_original(path, uid):
     """不能用新建文件时的父目录写入兜底代替对原文件本身的写入、删除权限。"""
     try:
