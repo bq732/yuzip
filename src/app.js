@@ -3139,7 +3139,7 @@ function renderNestedDetails(row, j) {
   row.querySelector('.task-detail').after(details);
 }
 
-// 任务行操作按钮（重新输入密码 / 查看并确认 / 停止任务）：全量创建与增量更新共用同一份定义。
+// 任务行操作按钮（重新输入密码 / 查看并确认 / 重试 / 停止任务 / 删除记录）：全量创建与增量更新共用同一份定义。
 const TASK_ACTIONS = {
   retry: {
     cls: 'ghost task-retry', text: '重新输入密码',
@@ -3148,6 +3148,22 @@ const TASK_ACTIONS = {
   confirm: {
     cls: 'ghost task-confirm', text: '查看并确认',
     onclick: j => () => showSizeConfirm(j.id, j.error),
+  },
+  retryFailed: {
+    cls: 'ghost task-retry-failed', text: '重试',
+    onclick: j => async (ev) => {
+      const btn = ev && ev.currentTarget;
+      if (btn) btn.disabled = true;
+      try {
+        const r = await api('/api/job-retry', 'POST', { id: j.id });
+        toast(r && r.id ? '任务已重新提交' : '无法重试该任务');
+        startMonitor();
+        refreshTasks();
+      } catch (e) {
+        if (btn) btn.disabled = false;
+        toast('重试失败: ' + e.message);
+      }
+    },
   },
   stop: {
     cls: 'ghost danger task-stop', text: '停止任务',
@@ -3159,7 +3175,31 @@ const TASK_ACTIONS = {
       } catch (e) { toast('停止失败: ' + e.message); }
     },
   },
+  remove: {
+    cls: 'ghost danger task-remove', text: '删除记录',
+    onclick: j => async (ev) => {
+      const btn = ev && ev.currentTarget;
+      if (btn) btn.disabled = true;
+      if (!j.done) {
+        // 进行中的任务：先确认，删除记录会同时停止任务。
+        const ok = await confirmDialog('任务尚未结束，删除记录将停止该任务，是否继续？',
+          { title: '删除任务记录', action: '停止并删除' });
+        if (!ok) { if (btn) btn.disabled = false; return; }
+      }
+      try {
+        const r = await api('/api/job-delete', 'POST', { id: j.id });
+        toast(r && r.removed ? '记录已删除' : '已请求停止，任务结束后自动移除记录');
+        refreshTasks();
+      } catch (e) {
+        if (btn) btn.disabled = false;
+        toast('删除失败: ' + e.message);
+      }
+    },
+  },
 };
+function canRetryFailed(j) {
+  return !!(j.done && !j.ok && j.retryable && !j.needPassword && !j.needConfirm && !j.cancelled);
+}
 function makeTaskAction(kind, j) {
   const def = TASK_ACTIONS[kind];
   const btn = document.createElement('button');
@@ -3267,6 +3307,7 @@ function taskRow(j, expanded) {
   actions.appendChild(copy);
   if (j.done && j.needPassword && !j.ok) actions.appendChild(makeTaskAction('retry', j));
   if (j.done && j.needConfirm && !j.ok) actions.appendChild(makeTaskAction('confirm', j));
+  if (canRetryFailed(j)) actions.appendChild(makeTaskAction('retryFailed', j));
   if (j.queued && !j.done) {
     const first = document.createElement('button');
     first.className = 'ghost task-first'; first.textContent = '优先执行';
@@ -3277,6 +3318,7 @@ function taskRow(j, expanded) {
     actions.appendChild(first);
   }
   if (!j.done) actions.appendChild(makeTaskAction('stop', j));
+  actions.appendChild(makeTaskAction('remove', j));
 
   const console_ = document.createElement('pre');
   console_.className = 'task-console';
@@ -3311,22 +3353,24 @@ function updateTaskRow(row, j) {
   const actions = row.querySelector('.task-actions');
   if (actions) {
     if (!j.queued) actions.querySelector('.task-first')?.remove();
-    // 增量同步：按需增删按钮，插在「停止任务」之前
+    // 增量同步：按需增删按钮；重试/确认/停止插在删除记录之前，删除记录始终保留。
     for (const [kind, want] of [
       ['retry', !!(j.done && j.needPassword && !j.ok)],
       ['confirm', !!(j.done && j.needConfirm && !j.ok)],
+      ['retryFailed', canRetryFailed(j)],
       ['stop', !j.done],
     ]) {
       const sel = '.' + TASK_ACTIONS[kind].cls.split(' ').pop();
       const existing = actions.querySelector(sel);
       if (want && !existing) {
         const btn = makeTaskAction(kind, j);
-        const stop = actions.querySelector('.task-stop');
-        if (stop && stop !== btn) actions.insertBefore(btn, stop); else actions.appendChild(btn);
+        const later = actions.querySelector(kind === 'stop' ? '.task-remove' : '.task-stop, .task-remove');
+        if (later && later !== btn) actions.insertBefore(btn, later); else actions.appendChild(btn);
       } else if (!want && existing) {
         existing.remove();
       }
     }
+    if (!actions.querySelector('.task-remove')) actions.appendChild(makeTaskAction('remove', j));
   }
   if (!j.done && row.classList.contains('expanded')) loadTaskLog(row, j.id);
 }

@@ -251,8 +251,22 @@ def _resubmit_job(job, params, uid, **overrides):
     return new_id
 
 
+def _resubmit_after_retry(job, params, uid, **overrides):
+    """成功重提后移除旧记录，避免留下无按钮可操作的失败记录；失败时恢复可重试状态。"""
+    old_id = job.get("id")
+    try:
+        new_id = _resubmit_job(job, params, uid, **overrides)
+    except Exception:
+        with _yz_core.JOBS_LOCK:
+            job.pop("_retrying", None)
+        raise
+    with _yz_core.JOBS_LOCK:
+        _yz_core.JOBS.pop(old_id, None)
+    return new_id
+
+
 def retry_job_with_password(jid, uid, password, encoding):
-    """为缺密码任务补密码并重提，返回新任务 id；锁内消费待重试标记，重复请求不生效。"""
+    """为缺密码任务补密码并重提，返回新任务 id；旧记录在重提成功后移除。"""
     if not isinstance(password, str) or not password:
         raise ValueError("密码必须是非空字符串")
     with _yz_core.JOBS_LOCK:
@@ -260,12 +274,33 @@ def retry_job_with_password(jid, uid, password, encoding):
         params = _yz_jobs._unseal_job_params(job.get("params")) if job else None
         if not job or job.get("ok") or not job.get("needPassword") or params is None:
             job = None
+        elif job.get("_retrying"):
+            job = None
         else:
-            job.update(needPassword=False, params=None, error="密码已提交，任务已重新提交")
+            job["_retrying"] = True
     if job is None:
         raise ValueError("该任务当前不接受密码重试")
-    return _resubmit_job(job, params, uid, password=password,
-                         passwordEncoding=encoding if isinstance(encoding, str) else "")
+    return _resubmit_after_retry(job, params, uid, password=password,
+                                 passwordEncoding=encoding if isinstance(encoding, str) else "")
+
+
+def retry_failed_job(jid, uid):
+    """重试已失败且保留参数的任务（磁盘空间不足、权限、冲突等处理后直接重提）。"""
+    with _yz_core.JOBS_LOCK:
+        job = _get_owned_job(jid, uid)
+        if job is not None and job.get("needPassword"):
+            raise ValueError("密码必须是非空字符串")
+        if job is not None and job.get("needConfirm"):
+            raise ValueError("该任务需要先确认体积超限")
+        params = _yz_jobs._unseal_job_params(job.get("params")) if job else None
+        if (not job or not params or not _yz_jobs._failed_retryable(job)
+                or job.get("_retrying")):
+            job = None
+        else:
+            job["_retrying"] = True
+    if job is None:
+        raise ValueError("该任务当前不能重试")
+    return _resubmit_after_retry(job, params, uid)
 
 
 _admissions = {}
@@ -538,11 +573,75 @@ def _post_resolve_confirm(handler, data, uid):
 
 @_value_error_as_400
 def _post_job_retry(handler, data, uid):
-    # 服务端保留任务参数，刷新后仍可为缺密码任务补密码重提，不依赖前端内存。
-    new_id = retry_job_with_password(data.get("id", ""), uid,
-                                     data.get("password") or "",
-                                     data.get("passwordEncoding") or "")
+    # 服务端保留任务参数：缺密码任务补密码重提，其他失败任务直接按原参数重提。
+    jid = data.get("id", "")
+    password = data.get("password")
+    if isinstance(password, str) and password:
+        new_id = retry_job_with_password(jid, uid, password,
+                                         data.get("passwordEncoding") or "")
+    else:
+        new_id = retry_failed_job(jid, uid)
     _yz_http_helpers.json_response(handler, 200, {"ok": True, "id": new_id})
+    return
+
+
+def _post_job_delete(handler, data, uid):
+    """删除单条任务记录：已结束直接移除；未结束先停止，收尾由 worker 移除记录。"""
+    jid = data.get("id")
+    if not isinstance(jid, str) or not jid:
+        _yz_http_helpers.error(handler, 400, "无效的任务编号")
+        return
+    procs, proc, wait_event = [], None, None
+    with _yz_core.JOBS_LOCK:
+        job = _get_owned_job(jid, uid)
+        if not job:
+            _yz_http_helpers.json_response(handler, 200, {"ok": True, "removed": False})
+            return
+        if job.get("_cleanup_committing") or job.get("_batch_accounted"):
+            _yz_http_helpers.error(handler, 409, "任务正在最终提交或批次收尾，暂不能删除记录")
+            return
+        if job.get("done"):
+            _yz_core.JOBS.pop(jid, None)
+            _yz_http_helpers.json_response(handler, 200, {"ok": True, "removed": True})
+            return
+        # 未结束任务：标记取消并请求停止，完成后由 worker 移除记录。
+        job["cancelled"] = True
+        job["_remove_record"] = True
+        procs = list(job.get("procs") or [])
+        proc = job.get("proc")
+        wait = job.get("_pwd_wait")
+        if isinstance(wait, dict) and wait.get("event") is not None:
+            wait_event = wait.get("event")
+    if wait_event is not None:
+        try:
+            wait_event.set()
+        except Exception:
+            pass
+    # 排队中任务摘除队列并立即移除记录，避免留下等待中的记录。
+    removed = False
+    with _yz_core.PARALLEL_LOCK:
+        for queued in [item for item in _yz_core._JOB_QUEUE if item[0] == jid]:
+            try:
+                _yz_core._JOB_QUEUE.remove(queued)
+                removed = True
+            except ValueError:
+                pass
+    if removed:
+        _yz_core._job_update(job, done=True, finished=time.time(),
+                             error="任务已取消", queued=False)
+        with _yz_core.JOBS_LOCK:
+            _yz_core.JOBS.pop(jid, None)
+        _yz_jobs._activity.set()
+        _yz_core._job_pop(job, "params")
+        _yz_batch._finish_batch_job(job)
+        _yz_vault._unlink_many_quiet(_yz_core._job_pop(job, "tempfiles", []))
+        _yz_http_helpers.json_response(handler, 200, {"ok": True, "removed": True})
+        return
+    if proc is not None and proc not in procs:
+        procs.append(proc)
+    _cancel_job_procs(procs)
+    _yz_http_helpers.json_response(handler, 200, {"ok": True, "removed": False,
+                                                  "cancelling": True})
     return
 
 def _post_list(handler, data, uid):
@@ -803,6 +902,7 @@ _POST_ROUTES = {
     "/api/settings": _post_settings,
     "/api/job-password": _post_job_password,
     "/api/jobs/clear": _post_jobs_clear,
+    "/api/job-delete": _post_job_delete,
     "/api/parallel": _post_parallel,
     "/api/batch-precheck": _post_batch_precheck,
     "/api/batch-extract": _post_batch_extract,
