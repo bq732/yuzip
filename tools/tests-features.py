@@ -1983,7 +1983,32 @@ def _stuck_task_cleanup_contract():
     th.join(5)
     assert not th.is_alive(), "删除记录未能停止运行中任务"
     assert jid_run not in server.JOBS, "运行中任务停止后记录未移除"
-    return "失败任务可重试且旧记录移除；等待/运行中记录可停止并删除"
+
+    # 批内先完成的任务结束时会保留 _batch_accounted 标记，已完成后仍应能直接删除记录。
+    jid_done_batch = server.new_job("extract", "批内完成", uid, {"path": "/vol1/g.zip"})
+    server.JOBS[jid_done_batch].update(done=True, ok=True, _batch_accounted=True,
+                                       result={"dest": ROOT, "files": 1})
+    h = _FakeHandler("/api/job-delete", {"id": jid_done_batch}, str(uid))
+    server.Handler.do_POST(h)
+    assert h.code == 200 and h.response_json().get("removed") is True, (h.code, h.response_json())
+    assert jid_done_batch not in server.JOBS
+
+    # 批量清除涵盖成功、已停止与已确认继续/取消的结束记录，待处理记录保持保留。
+    cancelled = server.JOBS.setdefault("clear-cancelled", {
+        "id": "clear-cancelled", "kind": "extract", "title": "已停止", "uid": str(uid),
+        "done": True, "ok": False, "cancelled": True, "error": "任务已取消",
+        "result": None, "log": collections.deque(maxlen=300), "progress": 0})
+    continued = server.JOBS.setdefault("clear-continued", {
+        "id": "clear-continued", "kind": "extract", "title": "已继续", "uid": str(uid),
+        "done": True, "ok": False, "confirmResolved": "continued", "error": "已重新提交",
+        "result": None, "log": collections.deque(maxlen=300), "progress": 0})
+    assert server._clearable(cancelled) and server._clearable(continued)
+    h = _FakeHandler("/api/jobs/clear", {"preview": True}, str(uid))
+    server.Handler.do_POST(h)
+    assert {"clear-cancelled", "clear-continued"} <= set(h.response_json()["ids"])
+    server.JOBS.pop("clear-cancelled", None)
+    server.JOBS.pop("clear-continued", None)
+    return "失败任务可重试且旧记录移除；等待/运行中记录可停止并删除；已完成批内记录可直接删除"
 
 check("failed task retry and delete stuck records", _stuck_task_cleanup_contract)
 

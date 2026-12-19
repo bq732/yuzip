@@ -12,11 +12,17 @@ from . import core as _yz_core
 from . import vault as _yz_vault
 
 def _clearable(job):
+    """已结束且无需处理、可随「清除已结束任务」批量移除的记录。"""
     result = job.get("result") or {}
-    return (job.get("done") and job.get("ok") and not job.get("cancelled")
-            and not result.get("partial") and not result.get("nestedPartial")
-            and not result.get("skipped") and not result.get("originalDeleteError")
-            and not result.get("originalDeferred") and not job.get("_nested_retry"))
+    if not job.get("done") or job.get("_nested_retry"):
+        return False
+    if (result.get("partial") or result.get("nestedPartial") or result.get("skipped")
+            or result.get("originalDeleteError") or result.get("originalDeferred")):
+        return False
+    if job.get("ok") and not job.get("cancelled"):
+        return True
+    # 已停止或已确认继续/取消的任务没有待处理动作；失败、中断、待输入与待确认仍需保留。
+    return bool(job.get("cancelled") or job.get("confirmResolved"))
 
 
 def _failed_retryable(job):

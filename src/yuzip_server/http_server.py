@@ -597,12 +597,13 @@ def _post_job_delete(handler, data, uid):
         if not job:
             _yz_http_helpers.json_response(handler, 200, {"ok": True, "removed": False})
             return
-        if job.get("_cleanup_committing") or job.get("_batch_accounted"):
-            _yz_http_helpers.error(handler, 409, "任务正在最终提交或批次收尾，暂不能删除记录")
-            return
         if job.get("done"):
+            # 已完成记录优先直接删除；_batch_accounted 在批内任务结束后仍会保留，不能据此拒绝。
             _yz_core.JOBS.pop(jid, None)
             _yz_http_helpers.json_response(handler, 200, {"ok": True, "removed": True})
+            return
+        if job.get("_cleanup_committing") or job.get("_batch_accounted"):
+            _yz_http_helpers.error(handler, 409, "任务正在最终提交或批次收尾，暂不能删除记录")
             return
         # 未结束任务：标记取消并请求停止，完成后由 worker 移除记录。
         job["cancelled"] = True
