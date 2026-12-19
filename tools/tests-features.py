@@ -2494,6 +2494,45 @@ def _split_original_cleanup():
     return "分卷原包整组清理，未知尾卷保留整组"
 
 check("split original volumes deleted as a whole", _split_original_cleanup)
+
+
+def _nested_split_cleanup():
+    """嵌套解压内部数字分卷按整组清理；多余尾卷无法确认边界时保留整组。"""
+    uid = 8128
+    for fmt in ("7z", "zip"):
+        base = Path(fresh_dir(ROOT + "/nestsplit-" + fmt))
+        base.mkdir(parents=True)
+        src = base / "data.bin"
+        src.write_bytes(os.urandom(180 * 1024))
+        out = str(base / ("inner." + fmt))
+        server.do_archive(job(), {"sources": [str(src)], "output": out, "fmt": fmt,
+                                  "volume": "50k", "level": 1})
+        parts = sorted(base.glob("inner." + fmt + ".*"))
+        assert len(parts) >= 2, parts
+        outer = make_zip(str(base / "outer.zip"),
+                         [("top.txt", b"top")] + [(p.name, p.read_bytes()) for p in parts])
+        settings(uid, recursiveExtract=True, recursiveDepth=3, cleanupNested=True,
+                 deleteOriginal=False, pairVolumes=False)
+        dest = str(base / "out")
+        result = server.do_extract(job(), {"path": outer, "dest": dest, "uid": uid})
+        files = list_files(dest)
+        assert any(f.endswith("data.bin") for f in files), files
+        assert not any((".%s." % fmt) in f for f in files), (fmt, files)
+        assert result.get("nestedCleaned") == 1, (fmt, result.get("note"), result)
+        assert os.path.exists(outer)
+        tail = base / ("inner." + fmt + ".%03d" % (len(parts) + 1))
+        tail.write_bytes(b"extra-volume")
+        extra = [(p.name, p.read_bytes()) for p in parts] + [(tail.name, tail.read_bytes())]
+        outer2 = make_zip(str(base / "outer-extra.zip"), [("top.txt", b"top")] + extra)
+        dest2 = str(base / "out-extra")
+        result2 = server.do_extract(job(), {"path": outer2, "dest": dest2, "uid": uid})
+        files2 = list_files(dest2)
+        assert any(f.endswith("data.bin") for f in files2), files2
+        assert not result2.get("nestedCleaned"), (fmt, result2.get("note"), result2)
+        kept = sorted(os.path.basename(f) for f in files2 if ".%s." % fmt in f)
+        assert kept == [p.name for p in parts] + [tail.name], (fmt, kept)
+    return "嵌套数字分卷整组清理，多余尾卷保留整组"
+check("nested split volumes cleaned as a whole and extra tails retained", _nested_split_cleanup)
 check("fnOS socket, grant ownership, app roots, symlinks, revoke and browse", _grant_gateway)
 check("invalid grants, unconfirmed revoke, gateway failure and folds", _grant_failures)
 

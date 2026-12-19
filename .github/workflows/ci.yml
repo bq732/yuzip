@@ -145,7 +145,7 @@ jobs:
         env:
           YUZIP_DEV_NO_ACL: '1'
           YUZIP_FEATURE_TMP: /tmp/yuzip-ci-features
-          EXPECTED_FEATURES: '94'
+          EXPECTED_FEATURES: '95'
         run: |
           set -euo pipefail
           python3 tools/tests-features.py | tee /tmp/features.out
