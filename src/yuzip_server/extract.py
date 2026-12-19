@@ -837,6 +837,9 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
         _need, wanted = _zip_plan_from_infos(infos, dest, members, name_codec, job, size_confirmed, verify_only)
         workers = _zip_worker_count(threads, sum(1 for zi in infos if not zi.is_dir()))
         total = len(infos) or 1
+        if not verify_only:
+            # 与 7-Zip/tar 主路径一致：真正开始解成员前切到「正在解压」，避免一直停在「正在检查压缩包」。
+            _yz_core._job_update(job, stage="正在解压", progress=0)
 
         def run_member(zi, name, target, is_aes):
             chunk = _zip_chunk_size(zi.file_size, workers)
