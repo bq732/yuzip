@@ -867,8 +867,11 @@ const path = require('node:path');
     assert(await page.isDisabled('#btn-extract'));
     await page.check('#sel-all');
     await page.fill('#tree-search','029999');
+    // 本地树搜索改为 120ms 防抖，需等过滤结果应用后再操作全选。
+    await page.waitForFunction(() => document.getElementById('select-label').textContent === '全选结果');
     await page.uncheck('#sel-all');
     await page.fill('#tree-search','');
+    await page.waitForFunction(() => document.getElementById('select-label').textContent === '全选');
     assert.match(await page.textContent('#sel-count'),/29999/);
     const cta = await page.locator('#btn-extract').boundingBox();
     assert(cta.y + cta.height <= (await page.locator('#tab-extract').boundingBox()).y);
