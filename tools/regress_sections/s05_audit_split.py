@@ -215,6 +215,47 @@ check('long run7z is not killed by wall-clock timeout', _test_run7z_stall_timeou
 check('silent run7z still hits stall timeout', _test_run7z_silent_process_still_killed)
 
 
+def _test_tar_pipeline_progress_streams_live():
+    """tar 流压缩管道进度须实时刷新，不能因文本流缓冲拖到进程退出才更新。"""
+    fake = _fake_7z(ROOT + '/fake7z-pipe.sh',
+        'for a in "$@"; do\n'
+        '  if [ "$a" = "-so" ]; then printf tarbytes; exit 0; fi\n'
+        'done\n'
+        'out=""\n'
+        'for a in "$@"; do out="$a"; done\n'
+        'printf "  0%%\\b\\b\\b\\b  50%%\\b\\b\\b\\b 100%%\\n"\n'
+        'sleep 0.6\n'
+        'printf x > "$out"\n')
+    out = ROOT + '/pipe-progress.tar.gz'
+    try:
+        os.unlink(out)
+    except OSError:
+        pass
+    j = job()
+    result = {}
+    import threading, time
+
+    def run():
+        result['r'] = server.do_archive(j, {'sources': [ROOT + '/src/a.txt'], 'output': out,
+                                            'fmt': 'tar.gz', 'level': 1})
+
+    with reassign(server, SEVENZ=fake):
+        th = threading.Thread(target=run)
+        th.start()
+        live = False
+        deadline = time.time() + 1.5
+        while time.time() < deadline and th.is_alive():
+            if j.get('progress', 0) >= 50:
+                live = True
+                break
+            time.sleep(0.01)
+        th.join(timeout=3)
+        assert result.get('r') and not th.is_alive(), 'do_archive 线程未结束'
+        assert live, '压缩管道进度未在进程结束前更新: progress=%r' % j.get('progress')
+    return 'tar 管道实时进度'
+check('tar pipeline progress streams live', _test_tar_pipeline_progress_streams_live)
+
+
 def _test_split_zip_rejects_unsafe_members():
     """分卷 ZIP 的成员路径校验不能因直读而失效（绝对路径 / ../ 必须拒绝）。"""
     import zipfile as _zf_mod
