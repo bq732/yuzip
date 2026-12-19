@@ -935,13 +935,15 @@ def _history_preview(uid, state, rule):
         roots = acl.directory_roots(uid, fresh=True) if not rule["source"] else None
         seed_skipped = 0
         found = 0
+        volume_ready, _volume_waiting = sources.single_volume_groups(uid, provider, result)
         for key, row in result.items():
             seeding = provider == "fnos" and sources.is_seeding(provider, row)
             if seeding and rule.get("seedPolicy", "keep") == "skip":
                 seed_skipped += 1
                 continue
             try:
-                items = list(sources.completed_files(uid, provider, row))
+                items = ([volume_ready[key]] if key in volume_ready
+                         else list(sources.completed_files(uid, provider, row)))
             except (ValueError, OSError):
                 continue
             for path, size in items:
