@@ -6,7 +6,7 @@ import re
 import subprocess
 from urllib.parse import parse_qsl, quote, urlsplit
 
-from . import config, nested, settings
+from . import config, format as formats, nested, settings
 
 PROVIDERS = {"fnos": "飞牛下载中心", "baidu": "百度网盘"}
 DOWNLOAD_SCOPES = ("trim.download.all", "trim.baidu_netdisk.all")
@@ -416,8 +416,44 @@ def _nas_path(value):
 def _archive_name(name):
     if not isinstance(name, str) or not name:
         return False
+    low = os.path.basename(name).lower()
+    if re.search(r"\.part[0-9]+\.rar$", low) and not re.search(r"\.part1\.rar$", low):
+        return False
     ext = nested._nested_extension(name)
-    return ext in nested.NESTED_ARCHIVE_EXTS and ext != "001"
+    if re.fullmatch(r"[rz][0-9]{2,}|[0-9]{3}", ext):
+        return False
+    return ext in nested.NESTED_ARCHIVE_EXTS
+
+
+def _content_candidate_name(name):
+    """非归档后缀（错后缀、无后缀或隐写载体）是否值得按内容检测。"""
+    if not isinstance(name, str) or not name:
+        return False
+    low = os.path.basename(name).lower()
+    ext = nested._nested_extension(name)
+    if ext in nested.NESTED_SKIP_EXTS:
+        return False
+    if re.fullmatch(r"[rz][0-9]{2,}|[0-9]{3}", ext):
+        return False
+    if re.search(r"\.part[0-9]+\.rar$", low) and not re.search(r"\.part1\.rar$", low):
+        return False
+    return True
+
+
+def _content_archive(path, name):
+    """按文件内容识别压缩包（含带前缀的隐写包、错后缀、无后缀）；无法读取或非压缩返回 False。"""
+    if not _content_candidate_name(name):
+        return False
+    try:
+        fmt = formats.detect_format(path)
+    except OSError:
+        return False
+    if not fmt:
+        return False
+    # 隐写识别与嵌套解压保持一致：隐藏的 ISO 不当作压缩包候选。
+    if fmt == "iso" and nested._nested_extension(name) not in nested.NESTED_ARCHIVE_EXTS:
+        return False
+    return True
 
 
 def _baidu_path(value, name):
@@ -437,18 +473,33 @@ def _baidu_path(value, name):
 
 def _baidu_file(row):
     name = row.get("name")
-    if not _archive_name(name):
+    formal = _archive_name(name)
+    if not isinstance(name, str) or not name:
         return None
     if "/" in name:
-        raise ValueError("百度文件名无法与完整 NAS 路径核对")
-    paths = {p for p in (_baidu_path(row.get("savePath"), name),
-                         _baidu_path(row.get("targetPath"), name)) if p}
+        if formal:
+            raise ValueError("百度文件名无法与完整 NAS 路径核对")
+        return None
+    if not formal and not _content_candidate_name(name):
+        return None
+    try:
+        paths = {p for p in (_baidu_path(row.get("savePath"), name),
+                             _baidu_path(row.get("targetPath"), name)) if p}
+    except ValueError:
+        if formal:
+            raise
+        return None
     if len(paths) != 1:
-        raise ValueError("百度网盘未提供唯一、与文件名一致的完整 NAS 文件路径")
+        if formal:
+            raise ValueError("百度网盘未提供唯一、与文件名一致的完整 NAS 文件路径")
+        return None
+    path = paths.pop()
+    if not formal and not _content_archive(path, name):
+        return None
     size = _download_number(row.get("size"))
     if size <= 0:
         raise ValueError("百度网盘未提供有效的文件大小")
-    return paths.pop(), size
+    return path, size
 
 
 def _baidu_files(uid, row):
@@ -459,9 +510,7 @@ def _baidu_files(uid, row):
         yield item
 
 
-def _fnos_file(row):
-    """按下载中心任务列表给出的保存目录、文件名和大小核对唯一文件，不扫描目录。"""
-    name = row.get("name")
+def _fnos_task_path(row, name):
     if not isinstance(name, str) or not name or "\0" in name or "\\" in name or name in (".", ".."):
         raise ValueError("下载中心未提供有效的文件名")
     if os.path.isabs(name):
@@ -473,18 +522,36 @@ def _fnos_file(row):
             base = save_dir.strip().rstrip("/")
             if _nas_path(base) and not path.startswith(base + "/"):
                 raise ValueError("下载中心保存目录与文件名不一致")
-    else:
-        if any(part in ("", ".", "..") for part in name.split("/")):
-            raise ValueError("下载中心文件名包含无效路径段")
-        base = row.get("save_dir")
-        if not isinstance(base, str) or not base.strip():
-            raise ValueError("下载中心未提供保存目录")
-        base = base.strip().rstrip("/")
-        if not _nas_path(base):
-            raise ValueError("下载中心保存目录不是完整 NAS 路径")
-        path = base + "/" + name
-        if not _nas_path(path):
-            raise ValueError("下载中心保存路径无效")
+        return path
+    if any(part in ("", ".", "..") for part in name.split("/")):
+        raise ValueError("下载中心文件名包含无效路径段")
+    base = row.get("save_dir")
+    if not isinstance(base, str) or not base.strip():
+        raise ValueError("下载中心未提供保存目录")
+    base = base.strip().rstrip("/")
+    if not _nas_path(base):
+        raise ValueError("下载中心保存目录不是完整 NAS 路径")
+    path = base + "/" + name
+    if not _nas_path(path):
+        raise ValueError("下载中心保存路径无效")
+    return path
+
+
+def _fnos_file(row):
+    """按下载中心任务列表给出的保存目录、文件名和大小核对唯一文件，不扫描目录。"""
+    name = row.get("name")
+    formal = _archive_name(name)
+    if not formal and (not isinstance(name, str) or not name or "\0" in name or "\\" in name
+                       or name in (".", "..") or not _content_candidate_name(name)):
+        return None
+    try:
+        path = _fnos_task_path(row, name)
+    except ValueError:
+        if formal:
+            raise
+        return None
+    if not formal and not _content_archive(path, name):
+        return None
     size = _download_number(row.get("size"))
     if size <= 0:
         size = _download_number(row.get("total_size"))
@@ -504,9 +571,9 @@ def completed_files(uid, provider, row):
             or _download_number(row.get("completion_time")) <= 0
             or str(row.get("error_code") or 0) != "0" or row.get("error_message")):
         raise ValueError("下载中心任务未确认完成")
-    if not _archive_name(row.get("name")):
-        return
-    yield _fnos_file(row)
+    item = _fnos_file(row)
+    if item:
+        yield item
 
 
 def _within_roots(path, roots):

@@ -360,8 +360,14 @@ def verify_download(path, dest, uid, expected=None, remove=False):
     if path.lower().endswith(".exe"):
         if fmt not in ("zip", "7z", "rar", "rar5"):
             raise ValueError("未能确认自解压包")
-    elif fmt in ("zip", "7z") and not splitstream.verified_archive_span([path]):
-        raise ValueError("归档边界不完整，请手动检查")
+    elif fmt in ("zip", "7z"):
+        head = formats._head_bytes(path, 6)
+        if fmt == "zip":
+            prefix = 0 if head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")) else splitstream.zip_prefix_offset(path)
+        else:
+            prefix = 0 if head.startswith(formats.SEVENZ_SIGNATURE) else formats._prefixed_7z_offset(path)
+        if prefix < 0 or not splitstream.verified_archive_span([path], prefix=prefix):
+            raise ValueError("归档边界不完整，请手动检查")
     if identity != listing.selection_identity(path):
         raise ValueError("下载文件已经变化")
     return identity

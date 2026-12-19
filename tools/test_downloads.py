@@ -1282,6 +1282,41 @@ class DownloadTest(unittest.TestCase):
             dl._download_check(self.uid, state, state["rules"])
             self.assertEqual(submit.call_count, 5)
 
+    def test_content_detection_for_renamed_bare_and_hidden_archives(self):
+        rid = self.add("fnos", True, self.output)
+        data = self.archive(self.source, "source.zip").read_bytes()
+        files = {
+            "renamed.bin": data,
+            "noext": data,
+            "photo.JPG": data,
+            "clip.mp4": b"\0\0\0\x18ftypisom" + bytes(80) + data,
+            "plain.jpg": b"\x89PNG\r\n\x1a\n" + bytes(128),
+            "ignore.docx": data,
+            "vol4.part2.rar": data,
+        }
+        paths = {}
+        for name, content in files.items():
+            path = self.source / name
+            path.write_bytes(content)
+            paths[name] = path
+            self.report(path)
+        with patch.object(jobs, "submit_job") as submit:
+            rule = self.action("check", id=rid)["rules"][0]
+            self.assertFalse(rule["error"])
+            submitted = sorted(Path(call.args[2]["path"]).name for call in submit.call_args_list)
+            self.assertEqual(submitted, ["clip.mp4", "noext", "photo.JPG", "renamed.bin"])
+
+        bid = self.add("baidu", True, self.output)
+        baidu_path = self.source / "packed.data"
+        baidu_path.write_bytes(data)
+        self.cloud.append(dict(id="c-renamed", status=5, name=baidu_path.name,
+                               targetPath=str(self.source), size=len(data), currentSize=0))
+        with patch.object(jobs, "submit_job") as submit:
+            rule = self.action("check", id=bid)["rules"][0]
+            self.assertFalse(rule["error"])
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(baidu_path))
+
     def test_deleted_downloader_records_clean_registry(self):
         fnos_rid = self.add("fnos", True, self.output)
         fnos_path = self.archive(self.source, "gone-fnos.zip")
