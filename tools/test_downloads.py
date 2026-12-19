@@ -47,9 +47,9 @@ class DownloadTest(unittest.TestCase):
         if args[:2] in (("download", "info"), ("download", "files")):
             raise AssertionError("不应调用下载中心详情/文件接口: %r" % (args,))
         if args == ("baidu-netdisk", "status"):
-            return {"authorized": True}
+            raise AssertionError("检测/检查不应调用百度账号状态接口")
         if args[:3] == ("baidu-netdisk", "task", "info"):
-            return {"list": []}
+            raise AssertionError("不应调用百度任务明细接口")
         if args[0] == "baidu-netdisk":
             self.assertEqual(args[1:7], ("task", "list", "--transfer", "download", "--state", "completed"))
             return {"list": self.cloud}
@@ -158,21 +158,25 @@ class DownloadTest(unittest.TestCase):
             self.action("check", id=rid)
             self.assertEqual(submit.call_count, 2)
 
-    def test_baidu_no_directory_guessing_or_path_precedence(self):
+    def test_baidu_path_from_target_dir_or_conflict(self):
         rid = self.add("baidu", True)
         path = self.archive(self.source)
         other = self.archive(self.sub)
-        row = dict(id=17, status=5, name=path.name, size=path.stat().st_size, savePath=str(self.source))
+        row = dict(id=17, status=5, name=path.name, size=path.stat().st_size)
         self.cloud.append(row)
         with patch.object(jobs, "submit_job") as submit:
-            self.action("check", id=rid)
-            row.update(savePath=str(path), targetPath=str(other))
+            # 列表行没有路径字段时不猜测、不扫描，也不额外查询任务明细。
             self.action("check", id=rid)
             submit.assert_not_called()
-            row.update(targetPath=str(path))
+            # 真实接口格式：name + targetPath 保存目录拼出唯一路径。
+            row.update(targetPath=str(self.source))
             self.action("check", id=rid)
             submit.assert_called_once()
             self.assertEqual(submit.call_args.args[2]["path"], str(path))
+            submit.reset_mock()
+            # 两个路径字段指向不同文件时拒绝处理。
+            with self.assertRaisesRegex(ValueError, "唯一"):
+                list(api.completed_files(self.uid, "baidu", dict(row, savePath=str(other / path.name))))
 
     def test_diagnostics_redacted_and_side_effect_free(self):
         self.add("baidu")
@@ -184,13 +188,17 @@ class DownloadTest(unittest.TestCase):
                    url="private-url", token="private-token")
         before = Path(dl._download_store(self.uid)).read_bytes()
         with patch.object(jobs, "submit_job") as submit, patch.object(dl, "verify_download") as verify:
-            with patch.object(api, "fncli", side_effect=[{"authorized":True}, {"list":[row]},
-                                                         {"list":[dict(row, savePath=str(path))]}]):
+            with patch.object(api, "fncli", side_effect=[{"list":[row]}]) as calls:
                 a = self.action("diagnose", provider="baidu")["report"]
-            b = self.action("diagnose", provider="fnos")["report"]
-            self.assertIn("末段与 name 不同", a)
-            self.assertIn("末段与 name 一致", a)
+            self.assertEqual(calls.call_count, 1)
+            self.assertEqual(calls.call_args.args[1:3], ("baidu-netdisk", "task"))
+            with patch.object(api, "fncli", side_effect=[{"tasks": self.rows}]) as fns:
+                b = self.action("diagnose", provider="fnos")["report"]
+            self.assertEqual(fns.call_count, 1)
+            self.assertIn("为保存目录，可与 name 拼出完整路径", a)
             self.assertIn("currentSize 与 size 不同", a)
+            self.assertNotIn("账号状态", a)
+            self.assertNotIn("该任务明细", a)
             self.assertIn("completion_time 为正整数", b)
             self.assertIn("state complete", b)
             self.assertIn("save_dir 规范 NAS 目录", b)
@@ -246,16 +254,18 @@ class DownloadTest(unittest.TestCase):
         rows = [dict(id=5, status=5, uid="cloud-identifier", name="secret.zip"), dict(id=5, status=5),
                 dict(id=6, status=6), dict(id=7, status=5, failCode=23), dict(id=8, status=5, currentSize=4, size=8),
                 dict(id=9), dict(status=5)]
-        with patch.object(api, "fncli", side_effect=[{"authorized":True}, {"list":rows}]):
+        with patch.object(api, "fncli", side_effect=[{"list":rows}]) as calls:
             result = self.action("probe", provider="baidu")
+        self.assertEqual(calls.call_count, 1)
         self.assertEqual(result["probeCount"], 7)
         self.assertIn("确认完成 2 条", result["probeSummary"])
         for reason in ("重复任务", "非完成状态", "任务报告错误", "缺少状态", "缺少有效任务 ID"):
             self.assertIn(reason, result["probeSummary"])
         self.assertNotIn("secret.zip", str(result))
         self.assertNotIn("cloud-identifier", str(result))
-        with patch.object(api, "fncli", side_effect=[{"authorized":True}, {"list":[]}]):
+        with patch.object(api, "fncli", side_effect=[{"list":[]}]) as calls:
             self.assertIn("接口返回 0 条", self.action("probe", provider="baidu")["probeSummary"])
+            self.assertEqual(calls.call_count, 1)
 
     def test_ambiguous_envelopes_do_not_count_as_completed_downloads(self):
         with patch.object(api, "fncli", return_value={"stats": {}}):
@@ -541,7 +551,7 @@ class DownloadTest(unittest.TestCase):
     def test_download_only_without_user_scope(self):
         rid = self.add()
         login = dict(token_persisted=True, refresh_token_persisted=True)
-        with patch.object(api, "fncli", side_effect=[login, {"tasks":[]}, {"authorized": True}, ValueError(api.BAIDU_ROUTE)]):
+        with patch.object(api, "fncli", side_effect=[login, {"tasks":[]}, ValueError(api.BAIDU_ROUTE), {"authorized": True}]):
             state = self.action("connect", code="download-only")
         self.assertTrue(state["connected"])
         self.assertEqual(list(state["providerErrors"]), ["baidu"])
@@ -551,16 +561,16 @@ class DownloadTest(unittest.TestCase):
             self.action("check", id=rid)
             denied.assert_called_once_with(str(path), self.uid)
             submit.assert_not_called()
-        with patch.object(api, "fncli", side_effect=[{"authorized": True}, {"list": []}]):
+        with patch.object(api, "fncli", side_effect=[{"list": []}]):
             self.assertFalse(self.action("probe", provider="baidu")["providerErrors"])
 
     def test_both_without_user_scope(self):
         login = dict(uid=None, token_persisted=True, refresh_token_persisted=True)
-        with patch.object(api, "fncli", side_effect=[login, {"tasks":[]}, {"authorized":True}, {"list":[]}]) as calls:
+        with patch.object(api, "fncli", side_effect=[login, {"tasks":[]}, {"list":[]}]) as calls:
             state = self.action("connect", code="both")
             self.assertTrue(state["connected"])
             self.assertFalse(state["providerErrors"])
-            self.assertEqual([c.args[1] for c in calls.call_args_list], ["login", "download", "baidu-netdisk", "baidu-netdisk"])
+            self.assertEqual([c.args[1] for c in calls.call_args_list], ["login", "download", "baidu-netdisk"])
 
     def test_baidu_only_and_reconnect(self):
         rid = self.add("baidu", True)
@@ -624,7 +634,7 @@ class DownloadTest(unittest.TestCase):
 
     def test_rejected_routes_keep_session_for_retry(self):
         login = dict(uid=None, token_persisted=True, refresh_token_persisted=True)
-        replies = [login, {"unexpected": 1}, {"authorized":True}, ValueError(api.BAIDU_ROUTE)]
+        replies = [login, {"unexpected": 1}, ValueError(api.BAIDU_ROUTE), {"authorized":True}]
         with patch.object(api, "fncli", side_effect=replies) as calls:
             self.action("connect", code="limited")
             self.assertEqual(calls.call_count, 4)
@@ -641,21 +651,25 @@ class DownloadTest(unittest.TestCase):
         self.assertFalse(self.action("disconnect")["sessionSaved"])
 
     def test_baidu_route_diagnostics(self):
+        # 列表成功时不查询账号状态（省去约 0.5 秒）；列表被网关 403 拒绝时才补查状态区分原因。
+        with patch.object(api, "fncli", side_effect=[{"list":[]}]) as calls:
+            self.assertEqual(self.action("probe", provider="baidu")["probeCount"], 0)
+            self.assertEqual(calls.call_count, 1)
         for status, hint in ((ValueError(api.BAIDU_ROUTE), "均返回 403"), ({"authorized": True}, "fileTask/list"),
                              ({"authorized": False}, "重新登录")):
-            with patch.object(api, "fncli", side_effect=[status, ValueError(api.BAIDU_ROUTE)]):
+            with patch.object(api, "fncli", side_effect=[ValueError(api.BAIDU_ROUTE), status]) as calls:
                 with self.assertRaisesRegex(ValueError, hint):
                     self.action("probe", provider="baidu")
-        with patch.object(api, "fncli", side_effect=[ValueError(api.BAIDU_ROUTE), {"list":[]}]):
-            self.assertEqual(self.action("probe", provider="baidu")["probeCount"], 0)
+                self.assertEqual(calls.call_count, 2)
 
     def test_probe_does_not_consume_tasks(self):
         rid = self.add("baidu")
         before = Path(dl._download_store(self.uid)).read_bytes()
-        with patch.object(api, "fncli", side_effect=[{"authorized": True}, {"list": [{"id":1, "status":5}]}]):
+        with patch.object(api, "fncli", side_effect=[{"list": [{"id":1, "status":5}]}]) as calls:
             self.assertEqual(self.action("probe", provider="baidu")["probeCount"], 1)
-        for reply in ({"authorized": False}, {"code": 2000}, {"errno": -6}):
-            with patch.object(api, "fncli", side_effect=[reply, {"list":[]}]), self.assertRaisesRegex(ValueError, "重新登录"):
+            self.assertEqual(calls.call_count, 1)
+        for reply in ({"code": 2000}, {"errno": -6}):
+            with patch.object(api, "fncli", side_effect=[reply]), self.assertRaisesRegex(ValueError, "重新登录"):
                 self.action("probe", provider="baidu")
         self.assertEqual(before, Path(dl._download_store(self.uid)).read_bytes())
         self.assertEqual(rid, self.action("list")["rules"][0]["id"])
@@ -683,54 +697,59 @@ class DownloadTest(unittest.TestCase):
             self.assertIn(hint, error)
             self.assertNotIn("secret-token", error)
 
-    def test_folder_task_children(self):
+    def test_baidu_row_without_archive_name_is_ignored(self):
         rid = self.add("baidu", True)
-        path = self.archive(self.sub)
-        size = path.stat().st_size
         self.cloud.append(dict(id="folder", status=5, count=2, currentSize=0, size=123, uid=55555))
-        def mock(uid, *args):
-            if args[:3] == ("baidu-netdisk", "task", "info"):
-                self.assertEqual(args[3], "folder")
-                return {"list": [dict(name=path.name, savePath=str(path), size=size,
-                                      currentSize=size, status=state, uid=55555, isDir="0") for state in (5, 6)]}
-            return self.request(uid, *args)
-        with patch.object(api, "fncli", side_effect=mock), patch.object(jobs, "submit_job") as submit:
-            self.action("check", id=rid)
+        with patch.object(api, "fncli", side_effect=[{"list": self.cloud}]) as calls, \
+                patch.object(jobs, "submit_job") as submit:
+            rule = self.action("check", id=rid)["rules"][0]
+            submit.assert_not_called()
+            self.assertFalse(rule["error"])
+            self.assertEqual(calls.call_count, 1)
+            self.assertEqual(calls.call_args.args[1:3], ("baidu-netdisk", "task"))
+
+    def test_baidu_missing_size_retries_without_info_request(self):
+        rid = self.add("baidu")
+        path = self.archive(self.source)
+        row = dict(id=77, name=path.name, status=5, size=0, targetPath=str(self.source))
+        self.cloud.append(row)
+        with patch.object(api, "fncli", side_effect=lambda *a: {"list": self.cloud}) as cli, \
+                patch.object(jobs, "submit_job") as submit:
+            rule = self.action("check", id=rid)["rules"][0]
+            self.assertIn("重试", rule["error"])
+            submit.assert_not_called()
+            self.assertEqual(cli.call_count, 1)
+            row["size"] = path.stat().st_size
+            rule = self.action("check", id=rid)["rules"][0]
+            self.assertFalse(rule["error"])
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(path))
+            self.assertEqual(cli.call_count, 2)
+
+    def test_baidu_target_dir_with_name_builds_path(self):
+        rid = self.add("baidu")
+        path = self.archive(self.source)
+        row = dict(id=78, name=path.name, status=5, size=path.stat().st_size,
+                   currentSize=0, targetPath=str(self.source))
+        self.cloud.append(row)
+        with patch.object(api, "fncli", side_effect=[{"list": self.cloud}]), \
+                patch.object(jobs, "submit_job") as submit:
+            rule = self.action("check", id=rid)["rules"][0]
+            self.assertFalse(rule["error"])
             submit.assert_called_once()
             self.assertEqual(submit.call_args.args[2]["path"], str(path))
 
-    def test_baidu_incomplete_children_do_not_block_valid_files(self):
-        rid = self.add("baidu", True)
-        self.cloud.append(dict(id=32, status=5, isDir=True, count=2))
-        paths = [self.archive(self.sub, n) for n in ("a.zip", "b.zip")]
-        children = [dict(name=p.name, savePath=str(p), size=p.stat().st_size,
-                         currentSize=0, status=5) for p in paths]
-        children[0]["size"] = 0
-
+    def test_baidu_probe_first_page_only(self):
+        rows = [dict(id=str(i), status=5, name="f%d.zip" % i, targetPath="/vol1/1000/a",
+                     size=10, createdAt=i) for i in range(1, 51)]
         def mock(uid, *args):
-            if args[:3] == ("baidu-netdisk", "task", "info"):
-                return {"list": children}
-            return self.request(uid, *args)
-
-        with patch.object(api, "fncli", side_effect=mock), patch.object(jobs, "submit_job") as submit:
-            self.assertIn("重试", self.action("check", id=rid)["rules"][0]["error"])
-            submit.assert_called_once()
-            self.assertEqual(submit.call_args.args[2]["path"], str(paths[1]))
-            children[0]["size"] = paths[0].stat().st_size
-            self.assertFalse(self.action("check", id=rid)["rules"][0]["error"])
-            self.assertEqual(submit.call_count, 2)
-            self.assertEqual(submit.call_args.args[2]["path"], str(paths[0]))
-
-    def test_baidu_single_missing_size_uses_completed_details(self):
-        rid = self.add("baidu")
-        path = self.archive(self.source)
-        row = dict(id=77, name=path.name, status=5, size=0, savePath=str(path))
-        self.cloud.append(row)
-        with patch.object(api, "fncli", side_effect=[{"list": [row]}, {"list": [
-                dict(row, size=path.stat().st_size, currentSize=0)]}]) as cli, patch.object(jobs, "submit_job") as submit:
-            self.action("check", id=rid)
-            self.assertEqual(cli.call_args.args[1:5], ("baidu-netdisk", "task", "info", "77"))
-            submit.assert_called_once()
+            page = int(args[args.index("--page") + 1])
+            return {"list": rows if page == 1 else []}
+        with patch.object(api, "fncli", side_effect=mock) as calls:
+            result = self.action("probe", provider="baidu")
+            self.assertEqual(result["probeCount"], 50)
+            self.assertEqual(calls.call_count, 1)
+            self.assertIn("检测仅读取首页", result["probeSummary"])
 
     def test_shared_snapshot_and_retry(self):
         self.add()
