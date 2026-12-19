@@ -25,6 +25,7 @@ const path = require('node:path');
     const errors = [];
     let paged = false, recovered = false, taskRows = [];
     let connected = false, monitors = [], monitorSeq = 0, downloadSnapshot, checks = [], checkInterval = 3;
+    const historyAdded = [];
     let loginURL = '/signin?scope=trim.user.all';
     let downloadLists = 0;
     let submitted, browsed = 0, failConfirmOnce = false;
@@ -127,9 +128,32 @@ const path = require('node:path');
                 '文件核对：可读取压缩包 1 个；无读取权限 0 个；文件已不存在 0 个；无法处理 0 个';
             }
           }
+          if (arg.action === 'history') {
+            return r.fulfill({json:{ok:true,history:{
+              token:'hist-token',
+              lines:['飞牛下载中心 · 任务列表 2 条，确认完成 1 条','飞牛下载中心 · 文件核对：可读取压缩包 1 个；无读取权限 0 个；文件已不存在 0 个；无法处理 0 个',
+                '共 1 个可添加的压缩包；补查不会自动提交，确认后仅添加所选任务（保留原包，重名自动另存）。'],
+              candidates:[{id:'0',provider:'飞牛下载中心',path:'/vol1/收件/待补查.zip',size:2048}]
+            }}});
+          }
+          if (arg.action === 'history_add') {
+            historyAdded.push(arg);
+            obj.added = arg.ids.length;
+            obj.already = 0;
+            obj.errors = '';
+          }
           if (arg.action === 'save') {
+            const providersA = [...(arg.providers || [])].sort().join(',');
+            const dup = monitors.find(m => m.id !== arg.id && m.source === arg.source && m.dest === arg.dest &&
+              [...(m.providers || [])].sort().join(',') === providersA);
+            if (dup) return r.fulfill({status:400,json:{ok:false,error:'已存在相同的监控任务（监控目录、输出目录和下载器选择完全相同），无法重复添加'}});
             if (arg.id) monitors = monitors.filter(m => m.id !== arg.id);
             monitors.push({...arg,id:arg.id || 'monitor' + (++monitorSeq),enabled:true});
+          }
+          if (arg.action === 'move') {
+            const i = monitors.findIndex(m => m.id === arg.id);
+            const j = arg.direction === 'up' ? i - 1 : i + 1;
+            if (i >= 0 && j >= 0 && j < monitors.length) [monitors[i],monitors[j]] = [monitors[j],monitors[i]];
           }
           if (arg.action === 'pause') monitors.find(m => m.id === arg.id).enabled = false;
           if (arg.action === 'remove') monitors = monitors.filter(m => m.id !== arg.id);
@@ -1068,6 +1092,15 @@ const path = require('node:path');
     console.log('PASS archive password summary for 7z and zip without ReferenceError');
     console.log('PASS direct file and folder grants, manual input, old host, shared administration, revoke, per-task options and delete preflight');
     await page.click('#tab-tasks');
+    assert.equal(await page.locator('#download-refresh').count(),0);
+    assert.equal(await page.isVisible('#download-body'),true);
+    assert.equal(await page.textContent('#download-toggle'),'收起');
+    await page.click('#download-toggle');
+    assert.equal(await page.isVisible('#download-body'),false);
+    assert.equal(await page.textContent('#download-toggle'),'展开');
+    await page.click('#download-toggle');
+    assert.equal(await page.isVisible('#download-body'),true);
+    assert.equal(await page.textContent('#download-toggle'),'收起');
     await page.click('#download-auth');
     await page.waitForFunction(() => document.querySelector('#download-notice').textContent.includes('授权范围异常'));
     assert.equal(await page.getAttribute('#download-url','href'),null);
@@ -1078,8 +1111,11 @@ const path = require('node:path');
     assert.match(await page.innerText('#download-consent'),/飞牛 AI Agent.*按需勾选.*无需授予其他权限/);
     await page.fill('#download-code','test-code');
     await page.click('#download-connect');
-    await page.waitForSelector('#download-alert:visible');
-    assert.match(await page.textContent('#download-alert'),/会话已保存[\s\S]*任务列表格式[\s\S]*403/);
+    await page.waitForFunction(() => !document.getElementById('download-limited').hidden &&
+      document.getElementById('download-unavailable').textContent.includes('任务列表格式'));
+    assert.equal(await page.locator('#download-alert').count(),0);
+    assert.match(await page.textContent('#download-unavailable'), /飞牛下载中心 · 任务列表格式[\s\S]*百度网盘 · 网关拒绝访问/);
+    assert.match(await page.textContent('#download-summary'), /等待检测/);
     assert.equal(await page.isVisible('#download-new'),false);
     assert.equal(await page.isVisible('#download-logout'),true);
     await page.click('#download-logout');
@@ -1090,7 +1126,7 @@ const path = require('node:path');
     assert.match(await page.textContent('#download-notice'), /确认完成 5 条.*重复任务 2 条.*不会触发解压/);
     assert.doesNotMatch(await page.textContent('#download-notice'), /尚未核对路径和文件/);
     assert.match(await page.textContent('#download-report'), /完成列表 · 共 7 条[\s\S]*无读取权限 2 个；文件已不存在 1 个/);
-    assert.equal(await page.isVisible('#download-alert'),false);
+    assert.equal(await page.locator('#download-alert').count(),0);
     assert.equal(await page.locator('#download-diagnostics').count(),0);
     assert.equal(await page.locator('#download-diagnose-baidu').count(),0);
     await page.click('#download-test-fnos');
@@ -1177,6 +1213,21 @@ const path = require('node:path');
     assert.equal(monitors[1].options.defaultThreads,'2');
     assert.equal(monitors[1].options.autoPassword,true);
     assert.equal(checks.at(-1).deleteOriginal,true);
+    // 相同监控目录、输出目录和下载器选择的项目不能重复添加。
+    await page.click('#download-new');
+    await page.fill('#download-source','/vol1/收件');
+    await page.click('#download-save');
+    await page.waitForSelector('#download-form-error:visible');
+    assert.match(await page.textContent('#download-form-error'), /已存在相同的监控任务/);
+    assert.equal(monitors.length,2);
+    await page.click('#download-cancel');
+    // 上移/下移调整优先级；移动不改变项目内容。
+    await page.locator('#download-list article').last().getByText('上移').click();
+    await page.waitForFunction(() => document.querySelectorAll('#download-list article')[0].textContent.includes('仅本层'));
+    assert.deepEqual(monitors[0].providers,['baidu']);
+    await page.locator('#download-list article').first().getByText('下移').click();
+    await page.waitForFunction(() => document.querySelectorAll('#download-list article')[1].textContent.includes('仅本层'));
+    assert.deepEqual(monitors[0].providers,['fnos','baidu']);
     await page.locator('#download-list article').last().getByText('编辑').click();
     assert.equal(await page.inputValue('[data-dl=recursiveLimit]'),'36');
     assert(await page.isChecked('#download-delete'));
@@ -1184,9 +1235,26 @@ const path = require('node:path');
     assert.equal(await page.isChecked('#download-provider-baidu'),true);
     assert.equal(await page.isVisible('#download-seed-row'),false);
     await page.click('#download-cancel');
+    // 补查历史不先弹确认框；立即扫描后把检测结果和候选压缩包一起放入弹窗，勾选确认后才生成任务。
     await page.locator('#download-list article').first().getByText('补查历史').click();
-    await checkConfirmation('补查历史下载','开始补查');
-    await page.click('#size-confirm-cancel');
+    await page.waitForSelector('#download-history-modal:visible');
+    assert.equal(await page.isVisible('#size-confirm-modal'),false);
+    assert.match(await page.textContent('#download-history-report'), /任务列表 2 条[\s\S]*文件核对：可读取压缩包 1 个/);
+    assert.match(await page.textContent('#download-history-report'), /补查不会自动提交/);
+    assert.equal(await page.locator('#download-history-list input[type=checkbox]').count(),1);
+    assert.match(await page.textContent('#download-history-list'), /待补查\.zip/);
+    assert.equal(historyAdded.length,0);
+    await page.uncheck('#download-history-list input[type=checkbox]');
+    await page.click('#download-history-ok');
+    assert.match(await page.textContent('#download-history-error'), /请选择/);
+    await page.check('#download-history-list input[type=checkbox]');
+    await page.click('#download-history-ok');
+    await page.waitForSelector('#download-history-modal',{state:'hidden'});
+    assert.equal(historyAdded.length,1);
+    assert.deepEqual(historyAdded[0].ids,['0']);
+    assert.equal(historyAdded[0].token,'hist-token');
+    assert.match(await page.textContent('#download-notice'), /已添加 1 个解压任务/);
+    assert.equal(monitors.length,2);
     await page.locator('#download-list article').first().getByText('暂停').click();
     await page.waitForSelector('#download-list button:text("启用")');
     await page.locator('#download-list article').first().getByText('移除').click();
@@ -1196,9 +1264,12 @@ const path = require('node:path');
     await page.click('#download-new');
     await page.fill('#download-source','/vol1/草稿');
     downloadSnapshot = {revision:'expired',connected:true,providerErrors:{fnos:'下载中心未授权'},
-      rules:monitors.map(m => ({...m,error:'飞牛授权失效，请重新授权'}))};
-    await page.waitForSelector('#download-alert:visible');
-    assert.match(await page.textContent('#download-alert'),/百度网盘.*飞牛授权失效/);
+      rules:monitors.map(m => ({...m,error:'百度网盘 · 飞牛授权失效，请重新授权',
+        summary:'飞牛下载中心 · 任务列表 2 条',last:'本次检查 1 条完成记录'}))};
+    await page.waitForFunction(() => !document.getElementById('download-limited').hidden &&
+      document.getElementById('download-unavailable').textContent.includes('下载中心未授权'));
+    assert.equal(await page.locator('#download-alert').count(),0);
+    assert.match(await page.textContent('#download-list article'), /检查失败[\s\S]*百度网盘 · 飞牛授权失效[\s\S]*飞牛下载中心 · 任务列表 2 条/);
     assert.match(await page.textContent('#download-summary'),/1 项异常/);
     assert.equal(await page.inputValue('#download-source'),'/vol1/草稿');
     assert.match(await page.textContent('#download-available'),/百度网盘/);
@@ -1211,7 +1282,7 @@ const path = require('node:path');
     assert.equal(await page.isDisabled('#download-provider-fnos'),true);
     assert.equal(await page.isChecked('#download-provider-baidu'),true);
     downloadSnapshot = {revision:'ok',connected:true,rules:monitors};
-    await page.waitForSelector('#download-alert',{state:'hidden'});
+    await page.waitForFunction(() => document.getElementById('download-limited').hidden);
     await page.click('#download-cancel');
     assert.equal(monitors[0].dest,'/vol2/解包');
     console.log('PASS download authorization, picker, manual paths, separate rules and pause/remove');

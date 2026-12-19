@@ -1091,15 +1091,13 @@ input[type=checkbox]{accent-color:#1869e3}
 #download-interval-row[hidden]{display:none}
 #download-interval-row label{align-items:center;gap:8px}
 #download-interval-row input{width:84px}
-#download-alert:not(:empty){padding:10px 12px;background:var(--danger-weak);border-radius:10px}
-#download-panel .download-error,#download-alert:not(:empty){color:var(--danger)}
+#download-panel .download-error{color:var(--danger)}
 .download-providers{border:0;padding:0;margin:10px 0 0;display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center}
 .download-providers legend{float:none;width:100%;padding:0;margin:0 0 2px;font-size:13px;color:var(--ink-2)}
 .download-providers .check{margin:0}
 #download-full-hint{margin:6px 0 0;line-height:1.55}
 #download-form #download-full-hint:not([hidden]){display:block}
 #download-seed-row[hidden]{display:none}
-#download-alert:empty{display:none}
 #download-form,#download-login,#download-list article{border-top:1px solid var(--line);margin-top:14px;padding:12px 0 0}
 #download-form .field{margin-top:10px}
 #download-form h3{font-size:15px;margin:0 0 10px}
@@ -1116,3 +1114,15 @@ input[type=checkbox]{accent-color:#1869e3}
 #download-form .download-error{color:var(--danger)}
 #download-list .download-path{margin-block:6px}
 #download-list .hint{margin-block:4px}
+#download-body[hidden]{display:none}
+#download-panel .card-head .path-row{gap:8px}
+.history-box{width:min(560px,100%)}
+#download-history-report{white-space:pre-wrap;margin:0;max-height:min(30vh,220px);overflow:auto}
+.history-list{display:flex;flex-direction:column;max-height:min(38vh,320px);overflow:auto;border:1px solid var(--line);border-radius:8px}
+.history-list[hidden]{display:none}
+.history-item{display:flex;align-items:flex-start;gap:8px;padding:8px 10px;border-top:1px solid var(--line);font-size:13px;line-height:1.45}
+.history-item:first-child{border-top:0}
+.history-item input{margin-top:2px;flex:none}
+.history-item .history-path{flex:1;min-width:0;overflow-wrap:anywhere;white-space:pre-wrap}
+.history-item .history-meta{flex:none;color:var(--muted);font-size:12px}
+#download-history-error:empty,#download-history-report:empty{display:none}

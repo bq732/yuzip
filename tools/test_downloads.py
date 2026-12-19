@@ -449,12 +449,21 @@ class DownloadTest(unittest.TestCase):
         with patch.object(jobs, "submit_job") as submit:
             self.action("check", id=rid)
             submit.assert_not_called()
-            self.action("history", id=rid)
-            self.action("history", id=rid)
+            preview = self.action("history", id=rid)["history"]
+            submit.assert_not_called()
+            self.assertTrue(preview["token"])
+            self.assertEqual([c["path"] for c in preview["candidates"]], [str(self.source / "old.zip")])
+            self.assertTrue(any("飞牛下载中心 · 文件核对" in line for line in preview["lines"]))
+            result = self.action("history_add", id=rid, token=preview["token"],
+                                 ids=[c["id"] for c in preview["candidates"]])
+            self.assertEqual((result["added"], result["already"]), (1, 0))
             submit.assert_called_once()
             params = submit.call_args.args[2]
             self.assertTrue(params["options"]["keepOriginal"] and params["autoRename"])
             self.assertFalse(params["overwrite"])
+            again = self.action("history", id=rid)["history"]
+            self.assertEqual(again["candidates"], [])
+            self.assertEqual(again["token"], "")
             path = self.archive(self.source)
             self.report(path)
             self.action("check", id=rid)
@@ -678,7 +687,7 @@ class DownloadTest(unittest.TestCase):
             state = dl._load_downloads(self.uid)
             dl._download_check(self.uid, state, state["rules"])
         bad = dl.download_snapshot(self.uid, rev)
-        self.assertEqual(bad["rules"][0]["error"], api.BAIDU_LOGIN)
+        self.assertEqual(bad["rules"][0]["error"], "百度网盘 · " + api.BAIDU_LOGIN)
         self.assertIsNone(dl.download_snapshot("900001", rev))
         self.action("check", id=rid)
         self.assertFalse(dl.download_snapshot(self.uid, bad["revision"])["rules"][0]["error"])
@@ -889,36 +898,46 @@ class DownloadTest(unittest.TestCase):
             self.assertEqual(submit.call_args.args[2]["path"], str(removable))
             self.assertFalse(submit.call_args.args[2]["options"]["keepOriginal"])
 
-    def test_overlap_priority_specific_rule_then_full_disk(self):
+    def test_overlap_priority_follows_manual_order(self):
         full_id = self.action("save", source="", dest="", providers=["fnos"])["rules"][-1]["id"]
         specific_id = self.action("save", source=str(self.source), dest=str(self.output),
                                   providers=["fnos"], recursive=True)["rules"][-1]["id"]
         first = self.archive(self.source, "first.zip")
         self.report(first)
         with patch.object(jobs, "submit_job") as submit:
+            # 列表顺序决定优先级：后创建的规则默认靠后，先由排在前的全盘规则处理。
             self.action("check", id=full_id)
             submit.assert_called_once()
             self.assertEqual(submit.call_args.args[2]["path"], str(first))
-            self.assertEqual(submit.call_args.args[2]["dest"], str(self.output))
+            self.assertEqual(submit.call_args.args[2]["dest"], str(self.source))
             submit.reset_mock()
-            self.action("pause", id=specific_id)
+            moved = self.action("move", id=specific_id, direction="up")
+            self.assertEqual([r["id"] for r in moved["rules"]], [specific_id, full_id])
+            self.action("move", id=specific_id, direction="up")
             second = self.archive(self.source, "second.zip")
             self.report(second)
             self.action("check", id=full_id)
             submit.assert_called_once()
             self.assertEqual(submit.call_args.args[2]["path"], str(second))
+            self.assertEqual(submit.call_args.args[2]["dest"], str(self.output))
+            submit.reset_mock()
+            self.action("pause", id=specific_id)
+            third = self.archive(self.source, "third.zip")
+            self.report(third)
+            self.action("check", id=full_id)
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(third))
             self.assertEqual(submit.call_args.args[2]["dest"], str(self.source))
-            state = dl._load_downloads(self.uid)
-            view = dl._download_view(self.uid, state)
-            specific = next(r for r in view["rules"] if r["id"] == specific_id)
-            self.assertFalse(specific["enabled"])
+            with self.assertRaisesRegex(ValueError, "移动方向"):
+                self.action("move", id=specific_id, direction="left")
 
     def test_new_rule_baseline_shares_provider_without_swallowing(self):
         first = self.add()
         existing = self.archive(self.source, "existing.zip")
         self.report(existing)
         # 新规则保存时共享下载器结果只登记历史，不抢占既有规则尚未处理的新下载。
-        second = self.action("save", source=str(self.source), providers=["fnos"], recursive=True)["rules"][-1]["id"]
+        second = self.action("save", source=str(self.source), dest=str(self.output), providers=["fnos"],
+                             recursive=True)["rules"][-1]["id"]
         with patch.object(api, "fncli", side_effect=self.request) as calls, patch.object(jobs, "submit_job") as submit:
             self.action("check", id=second)
             submit.assert_called_once()
@@ -1207,6 +1226,73 @@ class DownloadTest(unittest.TestCase):
             self.assertEqual(calls.call_count, 1)
             self.action("check", id=rid)
             self.assertEqual(calls.call_count, 3)
+
+    def test_duplicate_monitor_rejected(self):
+        rid = self.action("save", source=str(self.source), dest=str(self.output),
+                          providers=["fnos", "baidu"], recursive=True)["rules"][0]["id"]
+        with self.assertRaisesRegex(ValueError, "已存在相同的监控任务"):
+            self.action("save", source=str(self.source), dest=str(self.output),
+                        providers=["baidu", "fnos"], recursive=False)
+        # 编辑自身不视为重复。
+        saved = self.action("save", id=rid, source=str(self.source), dest=str(self.output),
+                            providers=["baidu", "fnos"], recursive=True)["rules"][0]
+        self.assertEqual(set(saved["providers"]), {"fnos", "baidu"})
+        # 输出目录或下载器选择不同则允许。
+        other = self.action("save", source=str(self.source), dest="",
+                            providers=["fnos", "baidu"], recursive=True)["rules"]
+        self.assertEqual(len(other), 2)
+        different_providers = self.action("save", source=str(self.source), dest=str(self.output),
+                                          providers=["fnos"], recursive=True)["rules"]
+        self.assertEqual(len(different_providers), 3)
+
+    def test_history_preview_add_selected_only(self):
+        rid = self.action("save", provider="fnos", source=str(self.source), dest=str(self.output),
+                          followGlobal=False)["rules"][0]["id"]
+        first = self.archive(self.source, "first.zip")
+        second = self.archive(self.source, "second.zip")
+        self.report(first)
+        self.report(second)
+        with patch.object(jobs, "submit_job") as submit:
+            preview = self.action("history", id=rid)["history"]
+            submit.assert_not_called()
+            self.assertEqual(len(preview["candidates"]), 2)
+            self.assertIn("共 2 个可添加的压缩包", preview["lines"][-1])
+            chosen = preview["candidates"][1]
+            result = self.action("history_add", id=rid, token=preview["token"], ids=[chosen["id"]])
+            self.assertEqual((result["added"], result["already"]), (1, 0))
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(second))
+            remaining = self.action("history", id=rid)["history"]
+            self.assertEqual([c["path"] for c in remaining["candidates"]], [str(first)])
+            with self.assertRaisesRegex(ValueError, "失效|过期"):
+                self.action("history_add", id=rid, token=preview["token"], ids=[preview["candidates"][0]["id"]])
+            with self.assertRaisesRegex(ValueError, "请选择"):
+                self.action("history_add", id=rid, token=remaining["token"], ids=[])
+            with self.assertRaisesRegex(ValueError, "无效"):
+                self.action("history_add", id=rid, token=remaining["token"], ids=["bad"])
+
+    def test_provider_error_lines_separate(self):
+        rid = self.action("save", source=str(self.source), dest=str(self.output),
+                          providers=["fnos", "baidu"], recursive=True)["rules"][0]["id"]
+        path = self.archive(self.source, "cloud.zip")
+        self.report(path)
+        state = dl._load_downloads(self.uid)
+        state["providerErrors"]["baidu"] = "百度未授权"
+        dl._save_downloads(self.uid, state)
+        view = dl._download_view(self.uid, state)
+        rule = view["rules"][0]
+        self.assertIn("百度网盘 · 百度未授权", rule["error"])
+        self.assertNotIn("飞牛下载中心 · 百度未授权", rule["error"])
+        def failing(uid, *args):
+            if args[0] == "baidu-netdisk":
+                raise ValueError("百度未授权")
+            return self.request(uid, *args)
+        with patch.object(api, "fncli", side_effect=failing), patch.object(jobs, "submit_job") as submit:
+            rule = self.action("check", id=rid)["rules"][0]
+            submit.assert_called_once()
+            self.assertIn("百度网盘 · 百度未授权", rule["error"])
+            self.assertIn("飞牛下载中心 · 任务列表", rule["summary"])
+            self.assertNotIn("飞牛下载中心 · 百度未授权", rule["error"])
 
     def test_7z(self):
         (self.source / "item").write_bytes(b"test")

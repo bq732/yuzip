@@ -164,14 +164,7 @@ def _probe_baidu(uid, stats=None, *, first_only=False, report=None):
         if first_only:
             next(_baidu_tasks(uid, first_page=True), None)
             return 0
-        rows = list(_baidu_tasks(uid))
-        if stats is not None:
-            stats.update(received=0, accepted=0, skipped={})
-        result = _filter_tasks("baidu", uid, rows, stats, ())
-        if report is not None:
-            report.extend(_baidu_report(rows))
-            report.append(_audit_line(uid, "baidu", result))
-        return len(result)
+        return len(scan(uid, "baidu", stats, report))
     except ValueError as exc:
         if str(exc) != BAIDU_ROUTE:
             raise
@@ -185,6 +178,33 @@ def _probe_baidu(uid, stats=None, *, first_only=False, report=None):
                          "/app-baidu-netdisk/api/v1/fileTask/list 被拒绝") from None
 
 
+def scan(uid, provider, stats=None, report=None):
+    """完整读取完成列表并返回筛选后的任务；report 收集检测核对结果。只读。"""
+    if provider == "baidu":
+        rows = list(_baidu_tasks(uid))
+        if stats is not None:
+            stats.update(received=0, accepted=0, skipped={})
+        result = _filter_tasks("baidu", uid, rows, stats, ())
+        if report is not None:
+            report.extend(_baidu_report(rows))
+            report.append(_audit_line(uid, "baidu", result))
+        return result
+    if provider != "fnos":
+        raise ValueError("未知下载器")
+    stats = {} if stats is None else stats
+    raw = _fnos_tasks(uid, stats)
+    if stats.get("statsOnly"):
+        if report is not None:
+            report.append(task_summary(stats))
+        return {}
+    filtered = [r for r in raw if _download_number(r.get("id")) > 0 and str(r.get("uid", uid)) == uid]
+    result = _filter_tasks("fnos", uid, raw, stats, ())
+    if report is not None:
+        report.extend(_fnos_report(filtered))
+        report.append(_audit_line(uid, "fnos", result))
+    return result
+
+
 def probe(uid, provider, stats=None, report=None, *, first_only=False):
     if provider == "baidu":
         return _probe_baidu(uid, stats, first_only=first_only, report=report)
@@ -193,16 +213,7 @@ def probe(uid, provider, stats=None, report=None, *, first_only=False):
     if first_only:
         _fnos_tasks(uid)
         return 0
-    stats = {} if stats is None else stats
-    raw = _fnos_tasks(uid, stats)
-    if stats.get("statsOnly"):
-        return 0
-    filtered = [r for r in raw if _download_number(r.get("id")) > 0 and str(r.get("uid", uid)) == uid]
-    result = _filter_tasks("fnos", uid, raw, stats, ())
-    if report is not None:
-        report.extend(_fnos_report(filtered))
-        report.append(_audit_line(uid, "fnos", result))
-    return len(result)
+    return len(scan(uid, "fnos", stats, report))
 
 
 def _task_key(provider, tid, created):

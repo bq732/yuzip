@@ -35,7 +35,7 @@ function createCallbackQueue(deliver) {
 }
 
 
-const MODAL_IDS = ['alert-modal', 'pwd-modal', 'vault-edit-modal', 'backup-modal', 'browse-modal', 'size-confirm-modal'];
+const MODAL_IDS = ['alert-modal', 'pwd-modal', 'vault-edit-modal', 'backup-modal', 'browse-modal', 'size-confirm-modal', 'download-history-modal'];
 let modalTrigger = null;
 function anyModalOpen() {
   return MODAL_IDS.some(id => !$(id).hidden);
@@ -73,6 +73,7 @@ document.addEventListener('keydown', (e) => {
     else if (open[open.length - 1] === 'vault-edit-modal') closeVaultEdit();
     else if (open[open.length - 1] === 'backup-modal') $('backup-cancel').click();
     else if (open[open.length - 1] === 'size-confirm-modal') $('size-confirm-cancel').click();
+    else if (open[open.length - 1] === 'download-history-modal') $('download-history-cancel').click();
     else closeBrowseModal();
     return;
   }

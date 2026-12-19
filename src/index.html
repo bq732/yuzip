@@ -322,17 +322,17 @@
         <div class="card-head">
           <div class="head-main"><h2 id="download-heading">下载联动</h2><span class="hint" id="download-summary"></span></div>
           <div class="path-row">
-            <button class="ghost" id="download-refresh">刷新</button>
-            <button class="primary" id="download-new" hidden>添加监控</button>
+            <button class="ghost" id="download-toggle" type="button" aria-expanded="true" aria-controls="download-body">收起</button>
           </div>
         </div>
+        <div id="download-body">
         <p class="hint">通过飞牛 AI Agent 接口查询下载进度，默认约每 3 秒检查一次，可在下方设置所有监控共用的检查间隔。同一账号的多个监控任务共享每个下载器的查询结果；未填写监控目录时监控所选下载器的全部下载，仅处理当前账号有读写权限的目录。检测按钮会全量读取完成记录并核对文件是否存在及读取权限。</p>
-        <p id="download-alert" class="hint" role="alert"></p>
         <details id="download-limited" hidden>
           <summary id="download-available"></summary>
           <p class="hint" id="download-unavailable"></p>
         </details>
         <div class="path-row">
+          <button class="primary" id="download-new" hidden>添加监控</button>
           <button class="ghost" id="download-auth">连接飞牛账号</button>
           <button class="ghost" id="download-logout" hidden>断开连接</button>
           <button class="ghost" id="download-test-baidu" hidden>检测百度网盘</button>
@@ -422,11 +422,12 @@
             <label class="check"><input type="checkbox" id="download-delete"> 全部解压成功后删除原始压缩包</label>
             <p class="hint" id="download-risk" hidden></p>
           </div>
-          <p class="hint">新建、切换监控范围或重新启用时登记历史记录。仅修改解压设置或输出目录会保留待处理记录。同一文件命中多个监控时，由监控目录更具体的启用任务处理；未填写监控目录的全盘监控优先级最低。</p>
+          <p class="hint">新建、切换监控范围或重新启用时登记历史记录。仅修改解压设置或输出目录会保留待处理记录。同一文件命中多个监控时，按列表从上到下的顺序决定优先级，可用任务上的「上移」「下移」调整。</p>
           <p class="hint download-error" role="alert" id="download-form-error"></p>
           <div class="path-row"><button class="primary" id="download-save">保存并启用</button><button class="ghost" id="download-cancel">取消</button></div>
         </div>
         <div id="download-list"></div>
+        </div>
       </section>
     </section>
 
@@ -674,6 +675,20 @@
     <div class="modal-actions">
       <button id="backup-cancel" class="ghost" type="button">取消</button>
       <button id="backup-ok" class="primary" type="button">确定</button>
+    </div>
+  </div>
+</div>
+
+<!-- 补查历史结果 -->
+<div class="modal" id="download-history-modal" hidden>
+  <div class="modal-box history-box" role="dialog" aria-modal="true" aria-labelledby="download-history-title">
+    <h3 id="download-history-title">补查历史结果</h3>
+    <p class="hint" id="download-history-report" role="status"></p>
+    <div class="history-list" id="download-history-list" hidden></div>
+    <p class="hint download-error" id="download-history-error" role="alert"></p>
+    <div class="modal-actions">
+      <button id="download-history-cancel" class="ghost" type="button">取消</button>
+      <button id="download-history-ok" class="primary" type="button">添加所选任务</button>
     </div>
   </div>
 </div>

@@ -5,6 +5,50 @@ let downloadRevision = 'initial';
 const downloadNames = {fnos:'飞牛下载中心', baidu:'百度网盘'};
 let downloadEditVersion = 0;
 let downloadProviderErrors = {};
+let downloadCollapsed = false;
+let downloadHistoryPreview = null;
+let downloadHistoryRule = '';
+let downloadHistoryBusy = false;
+
+function applyDownloadCollapsed() {
+  $('download-body').hidden = downloadCollapsed;
+  $('download-toggle').textContent = downloadCollapsed ? '展开' : '收起';
+  $('download-toggle').setAttribute('aria-expanded', String(!downloadCollapsed));
+}
+
+function closeHistoryModal() {
+  downloadHistoryPreview = null;
+  downloadHistoryRule = '';
+  closeModal('download-history-modal');
+}
+
+function openHistoryModal(ruleId, preview) {
+  downloadHistoryPreview = preview || {token:'', lines:[], candidates:[]};
+  downloadHistoryRule = ruleId;
+  $('download-history-report').textContent = (downloadHistoryPreview.lines || []).join('\n');
+  const list = $('download-history-list');
+  list.replaceChildren();
+  const items = downloadHistoryPreview.candidates || [];
+  list.hidden = !items.length;
+  $('download-history-error').textContent = '';
+  for (const item of items) {
+    const row = document.createElement('label');
+    row.className = 'history-item';
+    const box = document.createElement('input');
+    box.type = 'checkbox'; box.checked = true; box.value = item.id;
+    const path = document.createElement('span');
+    path.className = 'history-path'; path.textContent = item.path;
+    const meta = document.createElement('span');
+    meta.className = 'history-meta'; meta.textContent = item.provider + ' · ' + humanSize(item.size);
+    row.append(box, path, meta);
+    list.append(row);
+  }
+  const ok = $('download-history-ok');
+  ok.hidden = !items.length;
+  ok.disabled = false;
+  $('download-history-cancel').textContent = items.length ? '取消' : '关闭';
+  openModal('download-history-modal', items.length ? '#download-history-ok' : '#download-history-cancel');
+}
 
 function selectedDownloadProviders() {
   return Object.keys(downloadNames).filter(key => $('download-provider-' + key).checked);
@@ -148,27 +192,25 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
     if (!downloadProviderErrors[key]) available.push(downloadNames[key]);
   }
   applyProviderAvailability();
-  $('download-limited').hidden = !connected || !Object.keys(providerErrors).length;
-  $('download-available').textContent = '当前可用 · ' + available.join('、') + '（查看其他下载器状态）';
+  $('download-limited').hidden = !Object.keys(providerErrors).length;
+  $('download-available').textContent = available.length
+    ? '当前可用 · ' + available.join('、') + '（查看其他下载器状态）'
+    : '暂无可用下载器（查看状态）';
   $('download-unavailable').textContent = Object.entries(providerErrors)
     .map(([key, error]) => downloadNames[key] + ' · ' + error).join('\n');
   $('download-new').hidden = !connected;
   $('download-logout').hidden = !sessionSaved;
   $('download-auth').textContent = sessionSaved || loginError ? '重新授权' : '连接飞牛账号';
+  if (loginError) $('download-notice').textContent = loginError;
   const failures = rules.filter(r => r.enabled && r.error);
-  const warnings = new Set(failures.map(r =>
-    (r.providers || []).map(p => downloadNames[p]).filter(Boolean).join('、') + ' · ' + r.error));
   const pending = sessionSaved && !connected;
-  const alert = pending ? '授权会话已保存，两个下载器暂时都无法查询。可点击下方检测按钮分别重试。\n' +
-    $('download-unavailable').textContent : loginError || [...warnings].join('\n');
-  if ($('download-alert').textContent !== alert) $('download-alert').textContent = alert;
   $('download-summary').textContent = connected
     ? rules.filter(r => r.enabled && !r.error).length + ' 项已启用' + (failures.length ? ' · ' + failures.length + ' 项异常' : '')
     : pending ? '等待检测' : loginError ? '请重新授权' : '未连接';
   if (!connected) $('download-form').hidden = true;
   const list = $('download-list');
   list.replaceChildren();
-  for (const rule of rules) {
+  for (const [ruleIndex, rule] of rules.entries()) {
     const row = document.createElement('article');
     const title = document.createElement('strong');
     const names = (rule.providers || []).map(p => downloadNames[p]).filter(Boolean).join(' + ');
@@ -190,13 +232,14 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
     const details = document.createElement('p');
     details.className = rule.error ? 'hint download-error' : 'hint';
     details.textContent = (rule.checked ? '最近检查 ' + new Date(rule.checked * 1000).toLocaleString() + ' · ' : '') +
-      (rule.error || [rule.summary, rule.last].filter(Boolean).join('\n'));
+      [rule.error, rule.summary, rule.last].filter(Boolean).join('\n');
     const actions = document.createElement('div');
     actions.className = 'path-row';
-    function add(label, click) {
+    function add(label, click, disabled = false) {
       const b = document.createElement('button');
       b.className = 'ghost';
       b.textContent = label;
+      b.disabled = disabled;
       b.onclick = click;
       actions.append(b);
     }
@@ -205,10 +248,12 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
       ? '「' + rule.source + '」' + (rule.recursive ? '及子目录' : '')
       : '全部下载目录';
     if (connected && rule.enabled) add('立即检查', () => run('check'));
-    if (connected && rule.enabled) add('补查历史', () => showConfirm(
-      '检查下载器中' + scopeText + '的全部已完成记录，提交未处理的压缩包。此次补查保留原包，遇到重名自动另存。',
-      () => run('history'), { title: '补查历史下载', action: '开始补查' }));
+    if (connected && rule.enabled) add('补查历史', () => run('history'));
     if (connected) add('编辑', () => editDownload(rule));
+    if (connected && rules.length > 1) {
+      add('上移', () => refreshDownloads({action:'move', id:rule.id, direction:'up'}), ruleIndex === 0);
+      add('下移', () => refreshDownloads({action:'move', id:rule.id, direction:'down'}), ruleIndex === rules.length - 1);
+    }
     if (connected || rule.enabled) add(rule.enabled ? '暂停' : '启用', () => run(rule.enabled ? 'pause' : 'resume'));
     add('移除', () => showConfirm('移除对' + scopeText + '的监控？已提交的任务和文件不受影响。',
       () => run('remove'), { title: '移除监控', action: '移除' }));
@@ -238,14 +283,15 @@ async function refreshDownloads(request = {action:'list'}, rule) {
       if (version !== downloadEditVersion || request.id !== editingDownload || $('download-form').hidden ||
           JSON.stringify(config) !== JSON.stringify(downloadConfig())) throw Error('配置已变化，请重新保存');
       Object.assign(request, config);
-    } else if (rule && ['resume','check','history'].includes(action)) {
-      await checkDownloadDirs({...rule,deleteOriginal:action !== 'history' && rule.deleteOriginal});
+    } else if (rule && ['resume','check'].includes(action)) {
+      await checkDownloadDirs({...rule,deleteOriginal:rule.deleteOriginal});
     }
-    if (action !== 'interval') panel.inert = true;
-    if (action !== 'list') notice.textContent = '正在处理…';
-    if (action !== 'probe') $('download-report').textContent = '';
     const result = await api('/api/downloads', 'POST', request, 60000);
     notice.textContent = '';
+    if (action === 'history') {
+      openHistoryModal(request.id, result.history);
+      return;
+    }
     if (action === 'authorize') {
       const url = new URL(result.url, location.origin);
       if (url.origin !== location.origin || url.pathname !== '/signin') throw Error('授权地址无效');
@@ -274,7 +320,7 @@ async function refreshDownloads(request = {action:'list'}, rule) {
       $('download-report').textContent = result.probeReport || '';
     }
     if (action === 'interval') notice.textContent = '检查间隔已保存';
-    if (action === 'check' || action === 'history') startMonitor(true);
+    if (action === 'check') startMonitor(true);
     if (action === 'save') notice.textContent = '目录权限已确认，监控配置已保存';
   } catch (e) {
     notice.textContent = e.message;
@@ -291,7 +337,6 @@ async function refreshDownloads(request = {action:'list'}, rule) {
     }
   } finally {
     downloadBusy = false;
-    panel.inert = false;
     panel.removeAttribute('aria-busy');
   }
 }
@@ -303,12 +348,43 @@ for (const name of ['source','dest']) {
   };
 }
 $('download-form').onchange = syncDownloadOptions;
+$('download-toggle').onclick = () => { downloadCollapsed = !downloadCollapsed; applyDownloadCollapsed(); };
 $('download-new').onclick = () => editDownload();
 $('download-cancel').onclick = () => { $('download-form').hidden = true; editingDownload = ''; applyProviderAvailability(); };
-$('download-refresh').onclick = () => refreshDownloads();
 for (const provider of Object.keys(downloadNames)) {
   $('download-test-' + provider).onclick = () => refreshDownloads({action:'probe',provider});
 }
+$('download-history-cancel').onclick = () => { if (!downloadHistoryBusy) closeHistoryModal(); };
+$('download-history-ok').onclick = async () => {
+  if (downloadHistoryBusy || !downloadHistoryPreview || !downloadHistoryRule) return;
+  const ids = [...$('download-history-list').querySelectorAll('input[type=checkbox]:checked')].map(el => el.value);
+  if (!ids.length) { $('download-history-error').textContent = '请选择要添加的压缩包'; return; }
+  const ruleId = downloadHistoryRule;
+  const token = downloadHistoryPreview.token;
+  downloadHistoryBusy = true;
+  $('download-history-ok').disabled = true;
+  $('download-history-error').textContent = '';
+  try {
+    const result = await api('/api/downloads', 'POST',
+      {action:'history_add', id:ruleId, token, ids}, 60000);
+    closeModal('download-history-modal');
+    downloadHistoryPreview = null;
+    downloadHistoryRule = '';
+    if (result.rules) renderDownloads(result);
+    const parts = [];
+    if (result.added) parts.push('已添加 ' + result.added + ' 个解压任务');
+    if (result.already) parts.push(result.already + ' 个已提交过');
+    if (result.errors) parts.push(result.errors);
+    $('download-notice').textContent = parts.join('；') || '未添加任务';
+    startMonitor(true);
+  } catch (e) {
+    $('download-history-error').textContent = e.message;
+  } finally {
+    downloadHistoryBusy = false;
+    $('download-history-ok').disabled = false;
+  }
+};
+applyDownloadCollapsed();
 $('download-interval').onchange = () => {
   $('download-interval-status').textContent = '';
   refreshDownloads({action:'interval', seconds: $('download-interval').value.trim()});
