@@ -1282,6 +1282,39 @@ class DownloadTest(unittest.TestCase):
             dl._download_check(self.uid, state, state["rules"])
             self.assertEqual(submit.call_count, 5)
 
+    def test_dedup_records_cleaned_when_original_missing_or_changed(self):
+        rid = self.add()
+        path = self.archive(self.source, "dedup.zip")
+        self.report(path)
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            submit.assert_called_once()
+        state = dl._load_downloads(self.uid)
+        self.assertEqual(len(state["submitted"]), 1)
+        self.assertEqual(len(state["delivered"]), 1)
+        self.assertEqual(len(state["dedupPaths"]), 2)
+        path.unlink()
+        state = dl._load_downloads(self.uid)
+        dl._download_check(self.uid, state, state["rules"])
+        state = dl._load_downloads(self.uid)
+        self.assertEqual(state["submitted"], [])
+        self.assertEqual(state["delivered"], [])
+        self.assertEqual(state["dedupPaths"], {})
+
+        other = self.archive(self.source, "changed.zip")
+        self.report(other)
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            submit.assert_called_once()
+        other.write_bytes(b"changed content")
+        state = dl._load_downloads(self.uid)
+        dl._download_check(self.uid, state, state["rules"])
+        state = dl._load_downloads(self.uid)
+        self.assertEqual(state["submitted"], [])
+        self.assertEqual(len(state["delivered"]), 1)
+        self.assertFalse(any(key.startswith("f:") for key in state["dedupPaths"]))
+        self.assertTrue(any(key.startswith("m:") for key in state["dedupPaths"]))
+
     def test_content_detection_for_renamed_bare_and_hidden_archives(self):
         rid = self.add("fnos", True, self.output)
         data = self.archive(self.source, "source.zip").read_bytes()

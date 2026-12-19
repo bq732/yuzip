@@ -165,6 +165,7 @@ def _migrate_downloads(state):
     state.setdefault("monitors", {})
     state.setdefault("submitted", [])
     state.setdefault("delivered", [])
+    state.setdefault("dedupPaths", {})
     rules = state["rules"]
     migrated_pending = []
     for rule in rules:
@@ -232,7 +233,8 @@ def _load_downloads(uid):
             migrated = True
     except FileNotFoundError:
         return {"version": _DOWNLOAD_VERSION, "connected": False, "rules": [],
-                "monitors": {}, "submitted": [], "delivered": []}
+                "monitors": {}, "submitted": [], "delivered": [], "dedupPaths": {}}
+    state.setdefault("dedupPaths", {})
     if migrated:
         try:
             _write_downloads(uid, state)
@@ -334,6 +336,72 @@ def _path_within_roots(path, roots):
     return False
 
 
+_DEDUP_LIMIT = 4096
+_DEDUP_CHECK_PER_ROUND = 64
+
+
+def _dedup_fingerprint(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    return hashlib.sha256(repr((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)).encode()).hexdigest()
+
+
+def _cleanup_dedup_paths(uid, state, *, full=False):
+    """轮转清理原文件已不存在或身份已变化的去重记录，避免无效指纹长期占用。"""
+    paths = state.get("dedupPaths")
+    if not isinstance(paths, dict) or not paths:
+        return False
+    submitted = state.get("submitted")
+    delivered = state.get("delivered")
+    if not isinstance(submitted, list):
+        submitted = state["submitted"] = []
+    if not isinstance(delivered, list):
+        delivered = state["delivered"] = []
+    changed = False
+    limit = len(paths) if full else min(_DEDUP_CHECK_PER_ROUND, len(paths))
+    for _ in range(limit):
+        if not paths:
+            break
+        key = next(iter(paths))
+        path = paths.pop(key)
+        kind, _, value = key.partition(":")
+        if not isinstance(path, str) or not path:
+            changed = True
+            key_missing = True
+        elif kind == "f":
+            key_missing = value not in submitted or _dedup_fingerprint(path) != value
+        elif kind == "m":
+            key_missing = value not in delivered or not os.path.lexists(path)
+        else:
+            key_missing = True
+        if key_missing:
+            changed = True
+            if kind == "f" and value in submitted:
+                submitted.remove(value)
+            elif kind == "m" and value in delivered:
+                delivered.remove(value)
+        else:
+            # 仍有效的条目移到末尾，下一轮继续检查其余记录。
+            paths[key] = path
+    return changed
+
+
+def _record_dedup(state, fingerprint, marker, path):
+    submitted = (state.get("submitted", []) + [fingerprint])[-_DEDUP_LIMIT:]
+    delivered = (state.get("delivered", []) + [marker])[-_DEDUP_LIMIT:]
+    state["submitted"] = submitted
+    state["delivered"] = delivered
+    paths = state.setdefault("dedupPaths", {})
+    paths["f:" + fingerprint] = path
+    paths["m:" + marker] = path
+    keep = {"f:" + value for value in submitted} | {"m:" + value for value in delivered}
+    for key in list(paths):
+        if key not in keep:
+            paths.pop(key, None)
+
+
 def verify_download(path, dest, uid, expected=None, remove=False):
     """授权、文件身份与归档边界在排队及执行时均须成立。"""
     if pathutil.safe_path(path, must_exist=True) != path or os.path.realpath(dest) != dest:
@@ -399,8 +467,8 @@ def _queue_download(uid, rule, state, path, size, prefs, task_key, provider):
         with core.JOBS_LOCK:
             core.JOBS[jid]["_settings_snapshot"] = dict(prefs)
         before = state["submitted"], state.get("delivered", [])
-        state["submitted"] = (before[0] + [fingerprint])[-4096:]
-        state["delivered"] = (before[1] + [marker])[-4096:]
+        before_paths = dict(state.get("dedupPaths") or {})
+        _record_dedup(state, fingerprint, marker, path)
         try:
             _save_downloads(uid, state)
             jobs.submit_job(jid, extract.do_extract, params)
@@ -408,6 +476,7 @@ def _queue_download(uid, rule, state, path, size, prefs, task_key, provider):
             with core.JOBS_LOCK:
                 core.JOBS.pop(jid, None)
             state["submitted"], state["delivered"] = before
+            state["dedupPaths"] = before_paths
             _save_downloads(uid, state)
             raise
         return True
@@ -731,6 +800,8 @@ def _download_check(uid, state, rules, *, providers=None, full=False):
                 run = runs[rule["id"]]
                 run["touched"] = True
                 run["provider_errors"].append(message)
+    if _cleanup_dedup_paths(uid, state, full=full):
+        dirty = True
     now = time.time()
     for rule in rules:
         run = runs[rule["id"]]
