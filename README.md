@@ -262,7 +262,7 @@ python3 tools/tests-uninstall.py
 
 设置 `YUZIP_WEBKIT=1` 可用 Playwright WebKit 运行相同流程，包括没有主题事件总线时的移动端模拟。Linux x86 构建后可运行 `python3 tools/smoke_fpk.py dist/com.yu.yuzip-1.1.6-x86.fpk` 验证未签名包的启动与接口。`python3 tools/bench-extract.py --runs 5` 报告耗时中位数、P95、Python 和子进程 CPU、峰值 RSS 及块 I/O。峰值是各自进程的高水位，不能相加当作同时占用量。
 
-主回归套件覆盖 226 项，缺少 zstd 支持时会跳过相关用例。另有 90 项功能测试、18 项前端测试和 7 项卸载测试，覆盖目录授权与撤销、跨账号隔离、自解压包验密、按账号保存设置、选择性解压、批次复用、分卷配对、内层重试、累计展开上限、多层隐写包清理及卸载后保留或删除数据。完整检查流程见 [CI 配置](.github/workflows/ci.yml)。
+主回归套件覆盖 228 项，缺少 zstd 支持时会跳过相关用例。另有 90 项功能测试、18 项前端测试和 7 项卸载测试，覆盖目录授权与撤销、跨账号隔离、自解压包验密、按账号保存设置、选择性解压、批次复用、分卷配对、内层重试、累计展开上限、多层隐写包清理及卸载后保留或删除数据。完整检查流程见 [CI 配置](.github/workflows/ci.yml)。
 
 ## 项目结构
 

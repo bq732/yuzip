@@ -206,9 +206,11 @@ def job_view(jid, uid=None, compact=False):
             "needConfirm": job.get("needConfirm", False),
             # 超限任务是否已处理（继续/取消），处理后不再弹框。
             "confirmResolved": job.get("confirmResolved", None),
-            # 内层包等待输入密码时的提示（可选；前端据此弹密码框，不阻塞其他任务）。
+# 内层包等待输入密码时的提示（可选；前端据此弹密码框，不阻塞其他任务）。
             "passwordPrompt": ({"id": wait.get("promptId"), "name": wait.get("name") or "",
                                 "message": wait.get("message") or ""} if wait else None),
+            # 只回显提交时的路径，供前端重新输入密码时判断会话密码归属，不回显任何密码参数。
+            "path": ((job.get("params") or {}).get("path") or ""),
         }
 
 def list_jobs(uid=None, compact=False):
@@ -424,7 +426,6 @@ def job_queue_info():
 
 # MP4 头伪装 ZIP 时，从文件头往后有界扫描 PK 魔数的上限（16 MiB）。
 MP4_ZIP_SCAN_LIMIT = _yz_config.ZIP_PREFIX_SCAN
-
 
 def ephemeral_job(kind="list"):
     """临时任务载体：供不经过 worker 的同步接口（列目录/批量预检）直接调用。"""

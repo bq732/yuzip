@@ -2968,11 +2968,18 @@ async function refreshTasks() {
 
     for (const j of jobs) {
       if (!j.done) handleActiveJobPrompt(j);
-      if (j.done && j.state !== 'settling' && !seenJobs.has(j.id)) {
+      if (j.done && !seenJobs.has(j.id)) {
+        // 等待批次收尾的任务先跳过，收尾完成后进入终态提示
+        if (j.state === 'settling') continue;
         // 服务端按任务 id 封存参数，待密码/待确认任务即使首刷也要弹框，不依赖本会话 jobParams
         if (j.needPassword && !j.ok) {
           rememberJob(j.id);
-          retryPasswordJob(j.id, j.kind);
+          // 仅当缓存密码属于本任务包才清，否则会清空用户另一个包的密码
+          const taskPath = j.path || '';
+          if (!sessionPasswordPath || sessionPasswordPath === taskPath) clearSessionPassword();
+          askPassword(j.error || '重新输入该任务的密码', (pwd, encoding) => {
+            submitRetryPassword(j.id, pwd, encoding);
+          }, passwordModeForEndpoint(j.kind));
         } else if (j.needConfirm && !j.ok) {
           rememberJob(j.id);
           showSizeConfirm(j.id, j.error);
@@ -2995,43 +3002,29 @@ async function refreshTasks() {
   }
 }
 
-// 重试须拆成单包，否则一次密码错误会重提整批（未出错包也重跑）
-
-function retryTarget(params) {
-  const payload = params.payload || {};
-  if (params.endpoint === '/api/batch-extract' && Array.isArray(payload.paths)) {
-    // 优先用 retryPath：同名文件(不同目录)按 basename 反查会选错包
-    
-    let path = params.retryPath;
-    if (!path) {
-      const wanted = String(params.title || '').replace(/^解压\s*/, '').trim();
-      path = payload.paths.find(p => String(p).split('/').pop() === wanted);
+// 密码重试由服务端按任务 id 取封存参数并新建单任务，不再依赖本会话 jobParams 或整批重提
+async function submitRetryPassword(id, pwd, encoding) {
+  try {
+    const r = await api('/api/retry-password', 'POST', {
+      id, password: pwd, passwordEncoding: encoding || ''
+    });
+    if (r && r.path && (!sessionPasswordPath || sessionPasswordPath === r.path)) {
+      setSessionPassword(pwd, encoding || '', r.path);
     }
-    if (!path) path = payload.paths[0];
-    const single = Object.assign({}, payload, { path, paths: undefined, autoRename: payload.autoRename });
-    delete single.paths;
-    return { endpoint: '/api/extract', payload: single, title: '解压 ' + String(path).split('/').pop() };
+    // 新任务不登记 seenJobs：若密码仍错，下一次轮询仍会弹出输入框
+    startMonitor();
+    return r;
+  } catch (e) {
+    toast('重新提交密码失败: ' + e.message);
+    refreshTasks();
+    return null;
   }
-  return { endpoint: params.endpoint, payload, title: params.title };
 }
 
 function retryPasswordJob(id, kind) {
-  const params = jobParams.get(id);
-  const target = params ? retryTarget(params) : null;
-  const mode = passwordModeForEndpoint(target ? target.endpoint : kind);
-  askPassword('重新输入该任务的密码', async (pwd, encoding) => {
-    try {
-      const r = await api('/api/job-retry', 'POST', { id, password: pwd, passwordEncoding: encoding || '' });
-      if (!r || !r.id) return;
-      const taskPath = (target && target.payload && target.payload.path) || '';
-      // 不覆盖用户为另一个包设置的会话密码；刷新后无参数则作为通用密码
-      if (!sessionPasswordPath || !taskPath || sessionPasswordPath === taskPath) {
-        setSessionPassword(pwd, encoding, taskPath);
-      }
-      jobParams.set(r.id, {endpoint: '/api/' + kind, payload: {path: taskPath}});
-      startMonitor();
-    } catch (e) { toast('重试失败: ' + e.message); }
-  }, mode, null);
+  askPassword('重新输入该任务的密码', (pwd, encoding) => {
+    submitRetryPassword(id, pwd, encoding);
+  }, passwordModeForEndpoint(kind), null);
 }
 
 // 服务端按 id 存参数，前端重开后仍可处理，不依赖 jobParams
@@ -3312,8 +3305,10 @@ function syncExtractMode() {
     btn.title = !canOpen && pickedN >= 2 ? '已选多个包，请在下方点「批量解压」' : '';
   }
   if (exBtn) {
+    // 单包解压按钮文案统一为「开始解压」，多包走「批量解压」；未选文件时仍通过 empty 禁用
     const empty = listing?.paged ? listing.empty : listing && !listing.selectAll && listing.selected && !listing.selected.size && !listing.selected.length;
-    exBtn.textContent = n >= 2 ? '批量解压' : empty ? '请选择文件' : listing?.selectAll ? '解压全部' : '解压所选';
+    exBtn.textContent = n >= 2 ? '批量解压' : '开始解压';
+    // 单包必须等该包内容列出后才可用；换包后旧列表不能让新包误解锁（path 须等于当前包）
     const ready = n === 1 && listing?.path === currentExtractPath() && (listing.paged || listing.entries?.length);
     exBtn.disabled = extracting || batchExtracting || (n < 2 && (!ready || !!empty));
   }
@@ -3324,16 +3319,25 @@ function syncExtractMode() {
   }
 }
 function onExtractPrimary() {
-  const paths = extractSelection();
-  if (!paths.length) { toast('请先选择要解压的压缩包'); return; }
-  if (paths.length >= 2 && !extractTyped().length) {
-    toast('已在批量模式，请在下方点击「批量解压」开始');
+  // 输入框有手输路径：点「打开」= 把这些路径增加到已选列表（chip），不列举内容
+  const typed = extractTyped();
+  if (typed.length) {
+    addExtractPicked(typed);
+    $('open-path').value = '';
+    invalidateListing();
     return;
   }
-  if (cfg?.canRequestAccess) {
+  // 输入框为空：仅当恰好选中一个包时列举其内容；其余情况按钮本就禁用
+  if (extractPicked.length !== 1) {
+    toast(extractPicked.length > 1
+      ? '已选多个包，请在下方点击「批量解压」开始'
+      : '请先输入路径或选择压缩包');
+    return;
+  }
+  if (typeof cfg !== 'undefined' && cfg?.canRequestAccess) {
     const seq = listGuard.next();
-    return ensureAccess({files:[paths[0]]}).then(ok => {
-      if (!ok || !listGuard.isCurrent(seq) || currentExtractPath() !== paths[0]) return;
+    return ensureAccess({files:[extractPicked[0]]}).then(ok => {
+      if (!ok || !listGuard.isCurrent(seq) || currentExtractPath() !== extractPicked[0]) return;
       extractStatKey = '';
       loadExtractStats();
       return doList();
