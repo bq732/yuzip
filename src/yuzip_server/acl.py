@@ -234,7 +234,10 @@ def _existing_child_dirs(path, limit=3):
 
 
 def _children_prove_grant(path, uid, mode):
-    """网关对已授权共享目录根有误报（writable=false），最多抽查 3 个已存在子目录，全部可写才放行。"""
+    """网关对已授权共享目录根有误报（writable=false），最多抽查 3 个已存在子目录，全部可写才放行。
+    目标目录本身必须位于授权根边界内：只有子目录获授权、父目录不在任何授权根时不得反推放行。"""
+    if _within_authorized(path, uid, mode) is not True:
+        return False
     # _existing_child_dirs 内部已 scandir，无需预判。
     children = _existing_child_dirs(path)
     if not children:

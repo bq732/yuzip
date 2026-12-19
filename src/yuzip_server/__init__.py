@@ -191,6 +191,7 @@ for _name, _names in {
     ),
     "vault": (
         'TEMP_JOURNAL',
+        'VaultKeyError',
         'VAULT_FILE',
         'VAULT_KEY_FILE',
         'VAULT_LOCK',

@@ -6,22 +6,27 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 
 from . import config as _yz_config
 
 
 _libzstd = None
-_LIBZSTD_FAILED = False   # 加载失败后不再重试，避免每次压缩都去 dlopen
+_LIBZSTD_FAILED = False   # 加载失败后冷却期内不重试，避免每次压缩都去 dlopen
+_LIBZSTD_FAILED_AT = 0.0
+_LIBZSTD_RETRY_SECONDS = 60.0
 _ZSTD_LIB_NAMES = (
     None,                                  # 当前进程（可能已静态链接 libzstd）
     "libzstd.so.1", "libzstd.so", "libzstd.dylib",
 )
 
 def _load_libzstd():
-    """尝试加载 libzstd 并绑定所需符号；失败时返回 None 并记住失败。"""
-    global _libzstd, _LIBZSTD_FAILED
-    if _libzstd is not None or _LIBZSTD_FAILED:
+    """尝试加载 libzstd 并绑定所需符号；失败进入冷却期，到期后重探。"""
+    global _libzstd, _LIBZSTD_FAILED, _LIBZSTD_FAILED_AT
+    if _libzstd is not None:
         return _libzstd
+    if _LIBZSTD_FAILED and time.monotonic() - _LIBZSTD_FAILED_AT < _LIBZSTD_RETRY_SECONDS:
+        return None
     candidates = list(_ZSTD_LIB_NAMES)
     found = ctypes.util.find_library("zstd")
     if found and found not in candidates:
@@ -47,6 +52,7 @@ def _load_libzstd():
         except Exception:
             continue
     _LIBZSTD_FAILED = True
+    _LIBZSTD_FAILED_AT = time.monotonic()
     return None
 def _source_total_bytes(paths):
     """估算源文件总字节数（目录递归累加），用于流式压缩的进度百分比。"""
@@ -391,8 +397,31 @@ def _do_archive_impl(job, params):
                                   cwd=stream_dir, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             # 必须二进制块读：text 流 read(n) 会攒满块或等到 EOF 才返回，导致进度积压到进程退出才显示。
-            p2 = subprocess.Popen(p2cmd, stdin=p1.stdout, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, bufsize=0)
+            try:
+                p2 = subprocess.Popen(p2cmd, stdin=p1.stdout, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, bufsize=0)
+            except Exception:
+                # p2 启动失败会让 p1 沦为孤儿：关掉其输入管道并终止回收，再抛出。
+                try:
+                    p1.stdout.close()
+                except Exception:
+                    pass
+                try:
+                    p1.terminate()
+                except Exception:
+                    pass
+                try:
+                    p1.wait(timeout=5)
+                except Exception:
+                    try:
+                        p1.kill()
+                    except Exception:
+                        pass
+                    try:
+                        p1.wait(timeout=5)
+                    except Exception:
+                        pass
+                raise
             p1.stdout.close()
             _yz_core._job_update(job, proc=p2)
             # 保留两端，这样取消操作也会停止 tar 生产者。
