@@ -1089,6 +1089,11 @@ input[type=checkbox]{accent-color:#1869e3}
 #download-notice:not(:empty){color:var(--warn)}
 #download-alert:not(:empty){padding:10px 12px;background:var(--danger-weak);border-radius:10px}
 #download-panel .download-error,#download-alert:not(:empty){color:var(--danger)}
+.download-providers{border:0;padding:0;margin:10px 0 0;display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center}
+.download-providers legend{float:none;width:100%;padding:0;margin:0 0 2px;font-size:13px;color:var(--ink-2)}
+.download-providers .check{margin:0}
+#download-full-hint{margin:6px 0 0;line-height:1.55}
+#download-form #download-full-hint:not([hidden]){display:block}
 #download-alert:empty{display:none}
 #download-form,#download-login,#download-list article{border-top:1px solid var(--line);margin-top:14px;padding:12px 0 0}
 #download-form .field{margin-top:10px}

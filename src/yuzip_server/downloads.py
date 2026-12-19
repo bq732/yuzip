@@ -1,4 +1,4 @@
-"""下载联动。按用户和下载器查询完成记录，从不枚举监控目录。"""
+"""下载联动。共享每个下载器的轮询结果，按监控任务匹配并提交解压。"""
 import hashlib
 import json
 import os
@@ -17,12 +17,23 @@ _DOWNLOAD_STATUS = {}
 _DOWNLOAD_VIEWS = {}
 _DOWNLOAD_USERS = set()
 _DOWNLOAD_GUARD = threading.Lock()
-_BAIDU_RULE_VERSION = 2
+_DOWNLOAD_VERSION = 3
+_TASK_NEW, _TASK_DONE, _TASK_PENDING = 0, 1, 2
+_MAX_TASKS = 4096
+_MAX_PENDING_TRIES = 10
 _RULE_OPTIONS = (
     "defaultPolicy", "defaultThreads", "autoPassword", "passwordOrder",
     "recursiveExtract", "recursiveDepth", "recursiveLimit", "nestedBudgetMiB",
     "protectResources", "detectHiddenArchives", "cleanupNested", "keepHiddenCarriers",
 )
+_FULL_DISK_SKIP_MARKERS = (
+    "指向链接", "不是独立的普通文件", "未能按内容识别", "未能确认自解压",
+    "归档边界", "分卷",
+)
+
+
+class DownloadPermissionError(ValueError):
+    """下载路径或目标目录缺少读写授权。全盘监控下这类记录静默跳过。"""
 
 
 def _rule_options(data, uid):
@@ -53,6 +64,14 @@ def _effective_settings(rule, uid):
     return prefs
 
 
+def _join_lines(parts):
+    seen = []
+    for part in parts:
+        if part and part not in seen:
+            seen.append(part)
+    return "\n".join(seen)
+
+
 def download_snapshot(uid, revision):
     # 任务页轮询只读内存快照，不等待下载器网络请求。
     with _DOWNLOAD_GUARD:
@@ -73,21 +92,137 @@ def _download_store(uid):
     return os.path.join(sources.DOWNLOAD_VAR, "downloads-%d.json" % int(uid))
 
 
+def _monitor_for(state, provider):
+    monitors = state.setdefault("monitors", {})
+    monitor = monitors.get(provider)
+    if (not isinstance(monitor, dict) or not isinstance(monitor.get("seq"), int)
+            or not isinstance(monitor.get("tasks"), dict)):
+        monitor = {"seq": 0, "tasks": {}}
+        monitors[provider] = monitor
+    return monitor
+
+
+def _register_task(monitor, key):
+    entry = monitor["tasks"].get(key)
+    if isinstance(entry, list) and len(entry) >= 2 and isinstance(entry[0], int):
+        return entry
+    if len(monitor["tasks"]) >= _MAX_TASKS:
+        _prune_tasks(monitor)
+    monitor["seq"] += 1
+    entry = [monitor["seq"], _TASK_NEW]
+    monitor["tasks"][key] = entry
+    return entry
+
+
+def _prune_tasks(monitor):
+    tasks = monitor["tasks"]
+    if len(tasks) < _MAX_TASKS:
+        return
+    target = int(_MAX_TASKS * 0.9)
+    removable = sorted((entry[0], key) for key, entry in tasks.items()
+                       if isinstance(entry, list) and len(entry) >= 2 and entry[1] == _TASK_DONE)
+    for _, key in removable:
+        if len(tasks) <= target:
+            break
+        tasks.pop(key, None)
+
+
+def _normalize_providers(value):
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list) or not value:
+        raise ValueError("请选择下载器")
+    if any(not isinstance(provider, str) or provider not in sources.PROVIDERS for provider in value):
+        raise ValueError("请选择下载器")
+    chosen = set(value)
+    return [provider for provider in sources.PROVIDERS if provider in chosen]
+
+
+def _migrate_downloads(state):
+    """把逐监控保存 seen/pending 的旧存储迁到共享下载器账本。"""
+    state["version"] = _DOWNLOAD_VERSION
+    state.setdefault("connected", False)
+    state.setdefault("rules", [])
+    state.setdefault("monitors", {})
+    state.setdefault("submitted", [])
+    state.setdefault("delivered", [])
+    rules = state["rules"]
+    migrated_pending = []
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        old_provider = rule.get("provider")
+        if "providers" not in rule:
+            rule["providers"] = [old_provider] if old_provider in sources.PROVIDERS else ["fnos"]
+        try:
+            rule["providers"] = _normalize_providers(rule["providers"])
+        except ValueError:
+            rule["providers"] = ["fnos"]
+        rule.setdefault("source", "")
+        rule.setdefault("dest", "")
+        rule.setdefault("recursive", True)
+        rule.setdefault("enabled", True)
+        rule.pop("provider", None)
+        seen = rule.pop("seen", [])
+        pending = rule.pop("pending", {})
+        version = rule.pop("baiduVersion", None)
+        born = rule.get("born") if isinstance(rule.get("born"), dict) else {}
+        primary = rule["providers"][0]
+        for provider in rule["providers"]:
+            monitor = _monitor_for(state, provider)
+            born[provider] = monitor["seq"]
+            if provider == "baidu" and version is None:
+                born[provider] = None
+        monitor = _monitor_for(state, primary)
+        for key in seen if isinstance(seen, list) else ():
+            if isinstance(key, str) and 0 < len(key) <= 128:
+                entry = _register_task(monitor, key)
+                entry[1] = _TASK_DONE
+                entry[2:] = []
+        if not (primary == "baidu" and version is None):
+            born[primary] = monitor["seq"]
+        for key, count in pending.items() if isinstance(pending, dict) else ():
+            if not isinstance(key, str) or not (0 < len(key) <= 128):
+                continue
+            try:
+                tries = int(count)
+            except (TypeError, ValueError):
+                tries = 1
+            migrated_pending.append((primary, key, max(1, min(tries, _MAX_PENDING_TRIES - 1))))
+        rule["born"] = {provider: born[provider] for provider in rule["providers"] if provider in born}
+    for provider, key, tries in migrated_pending:
+        monitor = _monitor_for(state, provider)
+        monitor["seq"] += 1
+        monitor["tasks"][key] = [monitor["seq"], _TASK_PENDING, tries]
+
+
 def _load_downloads(uid):
+    migrated = False
     try:
         with open(_download_store(uid), encoding="utf8") as stream:
             state = json.load(stream)
         # 旧会话无法确认最初授予的范围，暂停使用，保留监控和去重记录。
-        state.pop("baiduOnly", None)
-        if state["connected"] and "providerErrors" not in state:
+        if state.pop("baiduOnly", None) is not None:
+            migrated = True
+        if state.get("version") != _DOWNLOAD_VERSION:
+            _migrate_downloads(state)
+            migrated = True
+        if state.get("connected") and "providerErrors" not in state:
             state["connected"] = False
             state["loginError"] = "授权范围已收窄。请在飞牛中撤销旧的雨压缩授权，再按需授权下载器。监控记录已保留。"
-        return state
+            migrated = True
     except FileNotFoundError:
-        return {"connected": False, "rules": [], "submitted": []}
+        return {"version": _DOWNLOAD_VERSION, "connected": False, "rules": [],
+                "monitors": {}, "submitted": [], "delivered": []}
+    if migrated:
+        try:
+            _write_downloads(uid, state)
+        except OSError:
+            pass
+    return state
 
 
-def _save_downloads(uid, state):
+def _write_downloads(uid, state):
     os.makedirs(sources.DOWNLOAD_VAR, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=sources.DOWNLOAD_VAR, prefix=".YuZip-download-")
     try:
@@ -99,8 +234,13 @@ def _save_downloads(uid, state):
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+
+
+def _save_downloads(uid, state):
+    state["version"] = _DOWNLOAD_VERSION
+    _write_downloads(uid, state)
     with _DOWNLOAD_GUARD:
-        if state["connected"] and any(r["enabled"] for r in state["rules"]):
+        if state.get("connected") and any(r.get("enabled") for r in state.get("rules", [])):
             _DOWNLOAD_USERS.add(uid)
         else:
             _DOWNLOAD_USERS.discard(uid)
@@ -114,53 +254,72 @@ def _download_directory(value, uid, mode, label="输出目录"):
         raise ValueError(label + "不能使用链接或相对路径")
     # 监控需要完整目录授权，不接受单文件授权、缓存读权限或子目录写入兜底。
     if acl._within_authorized(path, uid, "write") is False:
-        raise ValueError(label + "未获得目录授权，请重新选择并授权")
+        raise DownloadPermissionError(label + "未获得目录授权，请重新选择并授权")
     if not os.path.isdir(path):
         raise ValueError(label + "不存在或不是文件夹")
     required = (os.R_OK if mode == "read" else os.W_OK) | os.X_OK
     if acl.check_acl(path, uid, mode, fresh=True) is False or not os.access(path, required):
-        raise ValueError(label + ("不可读，请检查读取权限" if mode == "read" else "不可写，请检查写入权限"))
+        raise DownloadPermissionError(label + ("不可读，请检查读取权限" if mode == "read" else "不可写，请检查写入权限"))
     return path
 
 
 def _download_matches(rule, folder):
-    return folder == rule["source"] or (rule["recursive"] and folder.startswith(rule["source"] + "/"))
+    source = rule.get("source") or ""
+    if not source:
+        return True
+    return folder == source or (rule.get("recursive") and folder.startswith(source + "/"))
 
 
 def _validate_directories(data, uid):
-    source = _download_directory(data.get("source"), uid, "read", "监控目录")
+    raw = data.get("source", "")
+    if not isinstance(raw, str):
+        raise ValueError("监控目录无效")
+    source = _download_directory(raw, uid, "read", "监控目录") if raw.strip() else ""
     dest = data.get("dest", "")
     if not isinstance(dest, str):
         raise ValueError("输出目录无效")
-    if not dest.strip() or data.get("deleteOriginal"):
+    output = _download_directory(dest, uid, "write") if dest.strip() else ""
+    if source and (not output or data.get("deleteOriginal")):
         label = "删除原包所需的监控目录" if data.get("deleteOriginal") else "原地解压所需的监控目录"
         _download_directory(source, uid, "write", label)
-    return source, _download_directory(dest, uid, "write") if dest.strip() else ""
+    return source, output
 
 
 def _download_rule(data, uid, rules):
-    provider = data.get("provider")
-    if provider not in tuple(sources.PROVIDERS) or not isinstance(data.get("recursive", False), bool):
+    raw_providers = data.get("providers") if "providers" in data else (
+        [data.get("provider")] if "provider" in data else [])
+    providers = _normalize_providers(raw_providers)
+    recursive = data.get("recursive", False)
+    if not isinstance(recursive, bool):
         raise ValueError("请选择下载器及子目录选项")
     options = _rule_options(data, uid)
     source, output = _validate_directories(data, uid)
-    rule = dict(id=data.get("id") or uuid.uuid4().hex, provider=provider, source=source,
-                dest=output, recursive=data.get("recursive", False), enabled=True, **options)
-    for other in rules:
-        if other["id"] == rule["id"] or other["provider"] != provider:
-            continue
-        if (_download_matches(other, source) or _download_matches(rule, other["source"])):
-            raise ValueError("该下载器已有覆盖相同目录的监控任务，请编辑原任务")
-    return rule
+    if not source:
+        recursive = True
+    return dict(id=data.get("id") or uuid.uuid4().hex, providers=providers, source=source,
+                dest=output, recursive=recursive, enabled=True, **options)
+
+
+def _path_within_roots(path, roots):
+    if roots is None:
+        return True
+    real = os.path.realpath(path)
+    for root in roots:
+        base = root.rstrip("/") or "/"
+        if real == base or real.startswith((base if base == "/" else base + "/")):
+            return True
+    return False
 
 
 def verify_download(path, dest, uid, expected=None, remove=False):
     """授权、文件身份与归档边界在排队及执行时均须成立。"""
     if pathutil.safe_path(path, must_exist=True) != path or os.path.realpath(dest) != dest:
         raise ValueError("文件或输出目录指向链接")
-    if (acl._within_authorized(path, uid, "write") is False or acl.acl_denied(path, uid)
-            or acl.check_acl(path, uid, fresh=True) is False or not os.access(path, os.R_OK)):
-        raise ValueError("没有下载文件读取权限")
+    if acl._within_authorized(path, uid, "write") is False:
+        raise DownloadPermissionError("没有下载文件读写权限")
+    if (acl.acl_denied(path, uid) or acl.check_acl(path, uid, fresh=True) is False
+            or not os.access(path, os.R_OK)):
+        raise DownloadPermissionError("没有下载文件读取权限")
     st = os.lstat(path)
     if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
         raise ValueError("下载文件不是独立的普通文件")
@@ -168,7 +327,7 @@ def verify_download(path, dest, uid, expected=None, remove=False):
         raise ValueError("文件大小不符（本地 %d 字节，任务 %s 字节）" % (st.st_size, expected))
     _download_directory(dest, uid, "write")
     if remove and not acl.may_remove_original(path, uid):
-        raise ValueError("缺少原包写入、删除或所在目录写入权限")
+        raise DownloadPermissionError("缺少原包写入、删除或所在目录写入权限")
     identity = listing.selection_identity(path)
     if acl._needs_siblings(path):
         raise ValueError("请手动处理分卷压缩包")
@@ -185,7 +344,7 @@ def verify_download(path, dest, uid, expected=None, remove=False):
     return identity
 
 
-def _queue_download(uid, rule, state, path, size, prefs, task_key):
+def _queue_download(uid, rule, state, path, size, prefs, task_key, provider):
     from . import http_server
     dest = rule["dest"] or os.path.dirname(path)
     marker = hashlib.sha256(repr((task_key, path, size)).encode()).hexdigest()
@@ -206,7 +365,7 @@ def _queue_download(uid, rule, state, path, size, prefs, task_key):
                   "threads": int(prefs["defaultThreads"]),
                   "options": {"keepOriginal": not prefs["deleteOriginal"], "pairVolumes": False}}
         # 先保存去重记录，崩溃重启也不会自动重放不可确认的提交。
-        title = sources.PROVIDERS[rule["provider"]] + " · " + os.path.basename(path)
+        title = sources.PROVIDERS[provider] + " · " + os.path.basename(path)
         jid = jobs.new_job("extract", title, uid, params)
         with core.JOBS_LOCK:
             core.JOBS[jid]["_settings_snapshot"] = dict(prefs)
@@ -227,113 +386,312 @@ def _queue_download(uid, rule, state, path, size, prefs, task_key):
         http_server._release_admission(uid, 1)
 
 
-def _set_download_baseline(rule, rows, upgrading=False):
-    # 旧版会漏掉部分百度记录。首次升级只登记历史，避免把恢复识别的旧下载批量解压。
-    if rule["provider"] == "baidu":
-        rule["baiduVersion"] = _BAIDU_RULE_VERSION
-    previous = [key for key in rule.get("seen", []) if key not in rows][-1024:] if upgrading else []
-    rule["seen"] = previous + list(rows)
-    rule["last"] = ("升级后已同步" if upgrading else "已登记") + " %d 条历史记录，仅处理后续新下载" % len(rows)
-
-
-def _check_rule(uid, state, rule, rows, files, *, history=False):
-    provider = rule["provider"]
-    _validate_directories({**rule, "deleteOriginal": False} if history else rule, uid)
-    if not history and provider == "baidu" and rule.get("baiduVersion") != _BAIDU_RULE_VERSION:
-        _set_download_baseline(rule, rows, upgrading=True)
-        _save_downloads(uid, state)
-        return ""
-    prefs = _effective_settings(rule, uid)
-    if history:
-        # 人工补查可能包含较早的记录，不能覆盖文件或删除原包。
-        prefs.update(deleteOriginal=False, defaultPolicy="rename")
-    known = set(rule["seen"])
-    new = [key for key in rows if history or key not in known]
-    if not new:
-        return ""
-    added = skipped = matched = 0
-    reason = ""
-    pending = {}
-    for key in new:
-        if _DOWNLOAD_STOP.is_set():
-            return ""
-        if key not in files:
-            # 保留同一下载中已经确认的文件和明细错误，其他监控共用这次查询。
-            items = []
-            problem = ""
-            try:
-                items.extend(sources.completed_files(uid, provider, rows[key]))
-            except (ValueError, OSError) as exc:
-                problem = str(exc) if isinstance(exc, ValueError) else "下载明细暂不可用"
-            files[key] = items, problem
-        items, problem = files[key]
-        for path, size in items:
-            if not _download_matches(rule, os.path.dirname(path)):
-                continue
-            matched += 1
-            if _DOWNLOAD_STOP.is_set():
-                return ""
-            try:
-                added += int(_queue_download(uid, rule, state, path, size, prefs, key))
-            except (ValueError, OSError) as exc:
-                skipped += 1
-                reason = str(exc) if isinstance(exc, ValueError) else "文件暂不可访问"
-                if not history:
-                    pending[key] = rule.get("pending", {}).get(key, 0) + 1
-        if problem:
-            skipped += 1
-            reason = problem
-            if not history:
-                pending[key] = rule.get("pending", {}).get(key, 0) + 1
-    if not history:
-        # 一个文件暂时未落盘时不能消耗整条下载记录。已提交的同组文件由 delivered 去重。
-        pending = {k: n for k, n in pending.items() if n < 10}
-        rule["pending"] = pending
-        rule["seen"] = ([k for k in rule["seen"] if k not in rows][-1024:]
-                        + [k for k in rows if k not in pending])
-    rule["last"] = ("补查" if history else "本次检查") + " %d 条完成记录，提交 %d 个压缩包" % (len(new), added)
-    if skipped:
-        rule["last"] += "，未提交 %d 个（%s）" % (skipped, reason)
-        rule["last"] += "，下次重试" if pending else "，可在处理后补查历史"
-    elif not matched:
-        rule["last"] += "，未匹配到监控范围内有完整路径和大小的独立压缩包"
-    elif not added:
-        rule["last"] += "，匹配文件均已提交"
-    _save_downloads(uid, state)
-    return rule["last"] if skipped else ""
-
-
 def _check_error(exc):
     if isinstance(exc, (ValueError, RuntimeError)):
         return str(exc)
     return "监控检查失败，请检查目录、下载器及应用数据权限"
 
 
-def _download_check(uid, state, rules, *, history=False):
-    """每个下载器只取一次完整快照。目录和单项异常不能阻塞同账号其他监控。"""
-    for provider in sources.PROVIDERS:
-        group = [r for r in rules if r["enabled"] and r["provider"] == provider]
-        if not group or _DOWNLOAD_STOP.is_set():
+def _task_text(run):
+    text = "本次检查 %d 条完成记录，提交 %d 个压缩包" % (run["inspected"], run["added"])
+    if run["skipped"]:
+        text += "，未提交 %d 个（%s）" % (run["skipped"], run["reasons"][-1])
+        text += "，下次重试" if run["pending"] else "，可在处理后补查历史"
+    elif not run["matched"]:
+        if run["deferred"]:
+            text += "，匹配文件由范围更具体的监控处理"
+        else:
+            text += "，未匹配到监控范围内有完整路径和大小的独立压缩包"
+    elif not run["added"] and not (run["permission"] or run["invalid"]):
+        text += "，匹配文件均已提交"
+    if run["permission"]:
+        text += "，跳过 %d 个无读写权限的下载" % run["permission"]
+    if run["invalid"]:
+        text += "，跳过 %d 个无法处理的下载" % run["invalid"]
+    return text
+
+
+def _new_run():
+    return {"inspected": 0, "added": 0, "skipped": 0, "reasons": [], "matched": False,
+            "matched_scope": False, "deferred": False, "already": 0, "pending": False,
+            "pending_errors": [], "permission": 0, "invalid": 0, "summaries": [],
+            "provider_errors": [], "touched": False}
+
+
+def _full_disk_skip_kind(exc):
+    if isinstance(exc, DownloadPermissionError):
+        return "permission"
+    if isinstance(exc, ValueError) and not isinstance(exc, OSError):
+        message = str(exc)
+        if any(marker in message for marker in _FULL_DISK_SKIP_MARKERS):
+            return "invalid"
+    return ""
+
+
+def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs_cache):
+    """获取一次下载器完成记录，按所有订阅该下载器的监控复用并提交。"""
+    monitor = _monitor_for(state, provider)
+    stats = {}
+    done_keys = {key for key, entry in monitor["tasks"].items()
+                 if isinstance(entry, list) and len(entry) >= 2 and entry[1] == _TASK_DONE}
+    rows = sources.completed_tasks(uid, provider, stats, known=done_keys)
+    dirty = False
+    for key in rows:
+        monitor_entry = monitor["tasks"].get(key)
+        if monitor_entry is None:
+            _register_task(monitor, key)
+            dirty = True
+    for rule in provider_rules:
+        if rule.get("born", {}).get(provider, 0) is None:
+            rule.setdefault("born", {})[provider] = monitor["seq"]
+            rule["last"] = "升级后已同步 %d 条历史记录，仅处理后续新下载" % len(rows)
+            runs[rule["id"]]["touched"] = True
+            dirty = True
+    summary = sources.task_summary(stats)
+    for rule in provider_rules:
+        run = runs[rule["id"]]
+        run["touched"] = True
+        prefix = (sources.PROVIDERS[provider] + " · ") if len(rule["providers"]) > 1 else ""
+        if summary:
+            run["summaries"].append(prefix + summary)
+    rows_keys = set(rows)
+    for key, entry in list(monitor["tasks"].items()):
+        if (isinstance(entry, list) and len(entry) >= 2 and entry[1] == _TASK_PENDING
+                and key not in rows_keys):
+            entry[1] = _TASK_DONE
+            entry[2:] = []
+            dirty = True
+    roots = None
+    roots_loaded = not any(not rule["source"] for rule in provider_rules)
+    for key, row in rows.items():
+        if _DOWNLOAD_STOP.is_set():
+            return dirty
+        entry = monitor["tasks"].get(key)
+        if not isinstance(entry, list) or len(entry) < 2:
+            entry = _register_task(monitor, key)
+            dirty = True
+        if entry[1] == _TASK_DONE:
+            continue
+        seq = entry[0]
+        eligible = [rule for rule in provider_rules if seq > (rule.get("born", {}).get(provider, 0) or 0)]
+        if not eligible:
+            if entry[1] != _TASK_DONE:
+                entry[1] = _TASK_DONE
+                entry[2:] = []
+                dirty = True
+            continue
+        for rule in eligible:
+            runs[rule["id"]]["inspected"] += 1
+        tries = entry[2] if entry[1] == _TASK_PENDING and len(entry) >= 3 else 0
+        items = []
+        problem = ""
+        try:
+            for item in sources.completed_files(uid, provider, row):
+                items.append(item)
+        except (ValueError, OSError) as exc:
+            problem = str(exc) if isinstance(exc, ValueError) else "下载明细暂不可用"
+        task_pending = []
+        for path, size in items:
+            if _DOWNLOAD_STOP.is_set():
+                return dirty
+            folder = os.path.dirname(path)
+            candidates = [rule for rule in eligible if _download_matches(rule, folder)]
+            if not candidates:
+                continue
+            for rule in candidates:
+                runs[rule["id"]]["matched_scope"] = True
+            owner = min(candidates, key=lambda rule: (-len(rule["source"] or ""), order.get(rule["id"], 0)))
+            run = runs[owner["id"]]
+            for rule in candidates:
+                if rule is not owner:
+                    runs[rule["id"]]["deferred"] = True
+            run["matched"] = True
+            if not owner["source"]:
+                if not roots_loaded:
+                    roots = acl.directory_roots(uid, fresh=True)
+                    roots_loaded = True
+                if not _path_within_roots(folder, roots):
+                    run["permission"] += 1
+                    continue
+            try:
+                prefs = prefs_cache.get(owner["id"])
+                if prefs is None:
+                    prefs = prefs_cache[owner["id"]] = _effective_settings(owner, uid)
+                if _queue_download(uid, owner, state, path, size, prefs, key, provider):
+                    run["added"] += 1
+                else:
+                    run["already"] += 1
+            except (ValueError, OSError, RuntimeError) as exc:
+                kind = _full_disk_skip_kind(exc) if not owner["source"] else ""
+                if kind == "permission":
+                    run["permission"] += 1
+                    continue
+                if kind == "invalid":
+                    run["invalid"] += 1
+                    continue
+                message = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else "文件暂不可访问"
+                run["skipped"] += 1
+                run["reasons"].append(message)
+                task_pending.append((owner["id"], message))
+        if problem:
+            for rule in eligible:
+                run = runs[rule["id"]]
+                run["skipped"] += 1
+                run["reasons"].append(problem)
+                task_pending.append((rule["id"], problem))
+        if task_pending:
+            next_tries = tries + 1
+            keep_pending = next_tries < _MAX_PENDING_TRIES
+            if keep_pending:
+                for rule_id, _ in task_pending:
+                    runs[rule_id]["pending_errors"].append(rule_id)
+            entry[1] = _TASK_PENDING if keep_pending else _TASK_DONE
+            entry[2:] = [next_tries] if keep_pending else []
+            dirty = True
+        else:
+            if entry[1] != _TASK_DONE:
+                entry[1] = _TASK_DONE
+                entry[2:] = []
+                dirty = True
+    return dirty
+
+
+def _download_check(uid, state, rules, *, providers=None):
+    """每个下载器只取一次完整快照，所有订阅它的启用监控共享处理。"""
+    selected = [p for p in sources.PROVIDERS if providers is None or p in providers]
+    order = {rule["id"]: index for index, rule in enumerate(rules)}
+    runs = {rule["id"]: _new_run() for rule in rules}
+    dirty = False
+    prefs_cache = {}
+    for provider in selected:
+        if _DOWNLOAD_STOP.is_set():
+            break
+        provider_rules = [r for r in rules if r["enabled"] and provider in r["providers"]]
+        if not provider_rules:
             continue
         try:
             _check_provider(state, provider)
-            stats = {}
-            # 同一账号的多个监控共用列表与详情。所有监控都已处理的历史项无需反复查详情。
-            known = set.intersection(*(set(r["seen"]) for r in group)) if not history else set()
-            rows = sources.completed_tasks(uid, provider, stats, known=known)
-            summary = sources.task_summary(stats)
-        except Exception as exc:
-            for rule in group:
-                _DOWNLOAD_STATUS[uid, rule["id"]] = (time.time(), _check_error(exc), "")
+        except ValueError as exc:
+            for rule in provider_rules:
+                run = runs[rule["id"]]
+                run["touched"] = True
+                run["provider_errors"].append(str(exc))
             continue
-        files = {}
-        for rule in group:
-            try:
-                error = _check_rule(uid, state, rule, rows, files, history=history)
-            except Exception as exc:
-                error = _check_error(exc)
-            _DOWNLOAD_STATUS[uid, rule["id"]] = (time.time(), error, summary)
+        try:
+            dirty = _reconcile_provider(uid, state, provider, provider_rules,
+                                        runs, order, prefs_cache) or dirty
+        except Exception as exc:
+            message = _check_error(exc)
+            for rule in provider_rules:
+                run = runs[rule["id"]]
+                run["touched"] = True
+                run["provider_errors"].append(message)
+    now = time.time()
+    for rule in rules:
+        run = runs[rule["id"]]
+        if not run["touched"]:
+            continue
+        local_error = ""
+        if run["inspected"]:
+            run["pending"] = bool(run["pending_errors"])
+            rule["last"] = _task_text(run)
+            if run["skipped"]:
+                local_error = rule["last"]
+            dirty = True
+        errors = list(run["provider_errors"])
+        if local_error:
+            errors.append(local_error)
+        error_text = _join_lines(errors)
+        summary = _join_lines(run["summaries"])
+        _DOWNLOAD_STATUS[(uid, rule["id"])] = (now, error_text, summary)
+    if dirty:
+        _save_downloads(uid, state)
     _download_view(uid, state)
+
+
+def _check_history(uid, state, rule):
+    """补查历史：读取所选监控全部范围的完成记录，不改共享账本，强制保留原包并另存。"""
+    errors = []
+    summaries = []
+    inspected = added = skipped = permission = invalid = 0
+    reason = ""
+    matched = False
+    for provider in rule["providers"]:
+        if _DOWNLOAD_STOP.is_set():
+            break
+        try:
+            _check_provider(state, provider)
+            _validate_directories({**rule, "deleteOriginal": False}, uid)
+            stats = {}
+            rows = sources.completed_tasks(uid, provider, stats)
+            summary = sources.task_summary(stats)
+            if summary:
+                prefix = (sources.PROVIDERS[provider] + " · ") if len(rule["providers"]) > 1 else ""
+                summaries.append(prefix + summary)
+        except Exception as exc:
+            errors.append(_check_error(exc))
+            continue
+        prefs = _effective_settings(rule, uid)
+        prefs.update(deleteOriginal=False, defaultPolicy="rename")
+        roots = acl.directory_roots(uid, fresh=True) if not rule["source"] else None
+        files = {}
+        for key in rows:
+            if _DOWNLOAD_STOP.is_set():
+                break
+            inspected += 1
+            if key not in files:
+                items = []
+                problem = ""
+                try:
+                    items.extend(sources.completed_files(uid, provider, rows[key]))
+                except (ValueError, OSError) as exc:
+                    problem = str(exc) if isinstance(exc, ValueError) else "下载明细暂不可用"
+                files[key] = items, problem
+            items, problem = files[key]
+            for path, size in items:
+                if _DOWNLOAD_STOP.is_set():
+                    break
+                if not _download_matches(rule, os.path.dirname(path)):
+                    continue
+                matched = True
+                if not rule["source"] and not _path_within_roots(os.path.dirname(path), roots):
+                    permission += 1
+                    continue
+                try:
+                    added += int(_queue_download(uid, rule, state, path, size, prefs, key, provider))
+                except (ValueError, OSError, RuntimeError) as exc:
+                    kind = _full_disk_skip_kind(exc) if not rule["source"] else ""
+                    if kind == "permission":
+                        permission += 1
+                        continue
+                    if kind == "invalid":
+                        invalid += 1
+                        continue
+                    skipped += 1
+                    reason = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else "文件暂不可访问"
+            if problem:
+                skipped += 1
+                reason = problem
+    if inspected:
+        text = "补查 %d 条完成记录，提交 %d 个压缩包" % (inspected, added)
+        if skipped:
+            text += "，未提交 %d 个（%s），可在处理后补查历史" % (skipped, reason)
+        elif not matched:
+            text += "，未匹配到监控范围内有完整路径和大小的独立压缩包"
+        elif not added and not (permission or invalid):
+            text += "，匹配文件均已提交"
+        if permission:
+            text += "，跳过 %d 个无读写权限的下载" % permission
+        if invalid:
+            text += "，跳过 %d 个无法处理的下载" % invalid
+        rule["last"] = text
+        if skipped:
+            errors.append(text)
+        _save_downloads(uid, state)
+    else:
+        if errors:
+            rule["last"] = rule.get("last", "")
+    _DOWNLOAD_STATUS[(uid, rule["id"])] = (time.time(), _join_lines(errors), _join_lines(summaries))
 
 
 def _download_view(uid, state):
@@ -341,9 +699,11 @@ def _download_view(uid, state):
     for rule in state["rules"]:
         checked, error, summary = _DOWNLOAD_STATUS.get((uid, rule["id"]), (None, "", ""))
         if rule["enabled"]:
-            error = state.get("providerErrors", {}).get(rule["provider"], error)
-        result.append({**{k: v for k, v in rule.items() if k not in ("seen", "baiduVersion", "pending")},
-                       "checked": checked, "error": error, "summary": summary})
+            provider_errors = [state.get("providerErrors", {}).get(p, "") for p in rule["providers"]]
+            error = _join_lines([err for err in provider_errors if err] + ([error] if error else []))
+        item = {k: v for k, v in rule.items() if k not in ("born", "seen", "pending", "baiduVersion", "provider")}
+        item["providers"] = list(rule["providers"])
+        result.append({**item, "checked": checked, "error": error, "summary": summary})
     view = {"connected": state["connected"], "sessionSaved": "providerErrors" in state, "rules": result,
             "providerErrors": dict(state.get("providerErrors", {})), "loginError": state.get("loginError", "")}
     with _DOWNLOAD_GUARD:
@@ -355,13 +715,37 @@ def _download_view(uid, state):
     return view
 
 
+def _baseline_provider(uid, state, provider, other_rules=()):
+    monitor = _monitor_for(state, provider)
+    done_keys = {key for key, entry in monitor["tasks"].items()
+                 if isinstance(entry, list) and len(entry) >= 2 and entry[1] == _TASK_DONE}
+    rows = sources.completed_tasks(uid, provider, None, known=done_keys)
+    older = [rule for rule in other_rules
+             if rule.get("enabled") and provider in rule.get("providers", [])]
+    for key in rows:
+        entry = _register_task(monitor, key)
+        if entry[1] == _TASK_NEW:
+            seq = entry[0]
+            if not any(seq > (rule.get("born", {}).get(provider, 0) or 0) for rule in older):
+                entry[1] = _TASK_DONE
+                entry[2:] = []
+    return monitor["seq"], len(rows)
+
+
 def download_action(uid, data):
     action = data.get("action", "list")
     if action == "validate":
-        if data.get("field") == "source":
-            _download_directory(data.get("source"), uid, "read", "监控目录")
-        elif data.get("field") == "dest":
-            _download_directory(data.get("dest"), uid, "write")
+        field = data.get("field")
+        if field == "source":
+            value = data.get("source", "")
+            if isinstance(value, str) and not value.strip():
+                return {"verified": True}
+            _download_directory(value, uid, "read", "监控目录")
+        elif field == "dest":
+            value = data.get("dest", "")
+            if isinstance(value, str) and not value.strip():
+                return {"verified": True}
+            _download_directory(value, uid, "write")
         else:
             _validate_directories(data, uid)
         return {"verified": True}
@@ -414,7 +798,7 @@ def download_action(uid, data):
             if state["providerErrors"].pop(provider, None):
                 state["connected"] = True
                 for rule in rules:
-                    if rule["provider"] == provider:
+                    if provider in rule["providers"]:
                         _DOWNLOAD_STATUS.pop((uid, rule["id"]), None)
                 _save_downloads(uid, state)
             return {**_download_view(uid, state), "probeCount": stats.get("received", count),
@@ -433,7 +817,10 @@ def download_action(uid, data):
             elif action in ("check", "history"):
                 if not old["enabled"]:
                     raise ValueError("请先启用监控任务")
-                _download_check(uid, state, [old], history=action == "history")
+                if action == "history":
+                    _check_history(uid, state, old)
+                else:
+                    _download_check(uid, state, rules, providers=old["providers"])
                 return _download_view(uid, state)
             elif action in ("save", "resume"):
                 if not old and len(rules) >= 32:
@@ -443,22 +830,44 @@ def download_action(uid, data):
                     # 保留旧监控的兼容策略，恢复监控不能改动其解压偏好。
                     for key in ("followGlobal", "options", "deleteOriginal"):
                         rule.pop(key, None)
-                _check_provider(state, rule["provider"])
-                same_scope = old and all(rule[k] == old[k] for k in ("provider", "source", "recursive"))
+                for provider in rule["providers"]:
+                    _check_provider(state, provider)
+                others = [r for r in rules if r is not old] if old else rules
                 if old and action == "save":
                     rule["enabled"] = old["enabled"]
-                if same_scope and action == "save":
-                    # 只编辑输出或解压选项不能吞掉两轮检查间完成的任务。
-                    for key in ("seen", "baiduVersion", "pending", "last"):
-                        if key in old:
-                            rule[key] = old[key]
+                    same_shape = old.get("source", "") == rule["source"] and old.get("recursive") == rule["recursive"]
+                    old_providers = set(old.get("providers", []))
+                    old_born = old.get("born", {})
+                    preserved = {}
+                    if same_shape:
+                        for provider in rule["providers"]:
+                            if provider in old_born:
+                                preserved[provider] = old_born[provider]
+                    if same_shape:
+                        baselines = [p for p in rule["providers"] if p not in old_providers]
+                    else:
+                        baselines = list(rule["providers"])
+                    total = 0
+                    for provider in baselines:
+                        seq, count = _baseline_provider(uid, state, provider, others)
+                        preserved[provider] = seq
+                        total += count
+                    rule["born"] = preserved
+                    if baselines:
+                        # 重新登记范围时只说明登记数量，避免回显文件名或路径。
+                        rule["last"] = "已登记 %d 条历史记录，仅处理后续新下载" % total
+                    elif same_shape and "last" in old:
+                        rule["last"] = old["last"]
                     _DOWNLOAD_STATUS.pop((uid, rule["id"]), None)
                 else:
-                    stats = {}
-                    rows = sources.completed_tasks(uid, rule["provider"], stats)
-                    _set_download_baseline(rule, rows)
-                    if rule["enabled"]:
-                        _DOWNLOAD_STATUS[uid, rule["id"]] = (time.time(), "", sources.task_summary(stats))
+                    rule["born"] = {}
+                    total = 0
+                    for provider in rule["providers"]:
+                        seq, count = _baseline_provider(uid, state, provider, others)
+                        rule["born"][provider] = seq
+                        total += count
+                    rule["last"] = "已登记 %d 条历史记录，仅处理后续新下载" % total
+                    _DOWNLOAD_STATUS.pop((uid, rule["id"]), None)
                 if old:
                     rules[rules.index(old)] = rule
                 else:
@@ -500,7 +909,7 @@ def start_downloads():
             uid = match[1]
             try:
                 state = _load_downloads(uid)
-                if state["connected"] and any(r["enabled"] for r in state["rules"]):
+                if state["connected"] and any(r.get("enabled") for r in state["rules"]):
                     _DOWNLOAD_USERS.add(uid)
             except (OSError, ValueError, KeyError, TypeError):
                 continue

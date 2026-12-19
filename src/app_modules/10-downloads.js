@@ -4,9 +4,31 @@ let editingDownload = '';
 let downloadRevision = 'initial';
 const downloadNames = {fnos:'飞牛下载中心', baidu:'百度网盘'};
 let downloadEditVersion = 0;
+let downloadProviderErrors = {};
+
+function selectedDownloadProviders() {
+  return Object.keys(downloadNames).filter(key => $('download-provider-' + key).checked);
+}
+
+function applyProviderAvailability() {
+  for (const key of Object.keys(downloadNames)) {
+    const box = $('download-provider-' + key);
+    const unavailable = !!downloadProviderErrors[key];
+    if (!editingDownload) {
+      if (unavailable) box.checked = false;
+      box.disabled = unavailable;
+    } else {
+      box.disabled = unavailable && !box.checked;
+    }
+  }
+}
 
 function syncDownloadOptions() {
   const follow = $('download-follow').checked;
+  const fullDisk = !$('download-source').value.trim();
+  $('download-recursive').disabled = fullDisk;
+  if (fullDisk) $('download-recursive').checked = true;
+  $('download-full-hint').hidden = !fullDisk;
   $('download-custom').hidden = follow;
   $('download-follow-hint').hidden = !follow;
   $('download-order-row').hidden = !$('download-password').checked;
@@ -16,7 +38,9 @@ function syncDownloadOptions() {
   if ((follow ? currentSettings().defaultPolicy : $('download-policy').value) === 'overwrite')
     warnings.push('将自动覆盖输出目录中的同名文件。');
   if ($('download-delete').checked)
-    warnings.push('需要原包写入、删除和所在目录写入权限。删除可能影响做种或后续校验。');
+    warnings.push(fullDisk
+      ? '删除原包仅对拥有原包写入、删除和所在目录写入权限的下载生效；无权限的下载不会入队。'
+      : '需要原包写入、删除和所在目录写入权限。删除可能影响做种或后续校验。');
   $('download-risk').hidden = !warnings.length;
   $('download-risk').textContent = warnings.join(' ');
 }
@@ -33,16 +57,17 @@ function downloadConfig() {
     options[field.dataset.dl] = field.type === 'checkbox' ? field.checked :
       field.type === 'number' ? field.valueAsNumber : field.value;
   }
-  return {source:grantPath($('download-source').value.trim()),
-    dest:$('download-dest').value.trim() ? grantPath($('download-dest').value.trim()) : '',
-    provider:$('download-provider').value, recursive:$('download-recursive').checked,
-    followGlobal, deleteOriginal:$('download-delete').checked, options};
+  const source = $('download-source').value.trim();
+  return {source: source ? grantPath(source) : '',
+    dest: $('download-dest').value.trim() ? grantPath($('download-dest').value.trim()) : '',
+    providers: selectedDownloadProviders(), recursive: source ? $('download-recursive').checked : true,
+    followGlobal, deleteOriginal: $('download-delete').checked, options};
 }
 
 async function checkDownloadDirs(data, field) {
   const {source, dest, deleteOriginal} = data;
   const dirs = field ? [data[field]] : [source, dest].filter(Boolean);
-  if (!await ensureAccess({dirs, exactDirs:true})) throw Error('未取得目录授权，请检查飞牛授权后重试');
+  if (dirs.length && !await ensureAccess({dirs, exactDirs:true})) throw Error('未取得目录授权，请检查飞牛授权后重试');
   const result = await api('/api/downloads','POST',{action:'validate',field,source,dest,deleteOriginal});
   if (result.verified !== true) throw Error('未确认目录权限，请更新雨压缩后重试');
 }
@@ -59,6 +84,7 @@ async function pickDownloadDirectory(target, value) {
     await checkDownloadDirs({[field]:path},field);
     if (version !== downloadEditVersion || target.value !== previous || $('download-form').hidden) return false;
     target.value = path;
+    syncDownloadOptions();
     info.textContent = field === 'source' ? '已确认读取权限' : '已确认写入权限';
     return true;
   } catch (e) {
@@ -73,8 +99,10 @@ async function pickDownloadDirectory(target, value) {
 function editDownload(rule) {
   downloadEditVersion++;
   editingDownload = rule?.id || '';
-  const provider = $('download-provider');
-  provider.value = rule?.provider || [...provider.options].find(option => !option.disabled)?.value || '';
+  const providers = new Set(rule?.providers || []);
+  for (const key of Object.keys(downloadNames)) {
+    $('download-provider-' + key).checked = rule ? providers.has(key) : !downloadProviderErrors[key];
+  }
   $('download-source').value = rule?.source || '';
   $('download-dest').value = rule?.dest || '';
   $('download-recursive').checked = rule?.recursive ?? true;
@@ -92,9 +120,11 @@ function editDownload(rule) {
   $('download-form-title').textContent = rule ? '编辑监控' : '添加监控';
   $('download-save').textContent = rule ? '保存修改' : '保存并启用';
   for (const id of ['download-source-status','download-dest-status','download-form-error']) $(id).textContent = '';
+  applyProviderAvailability();
   syncDownloadOptions();
   $('download-form').hidden = false;
-  $('download-provider').focus();
+  const first = Object.keys(downloadNames).map(key => $('download-provider-' + key)).find(box => !box.disabled);
+  (first || $('download-source')).focus();
 }
 
 function hideDownloadLogin() {
@@ -105,14 +135,15 @@ function hideDownloadLogin() {
 
 function renderDownloads({connected, sessionSaved = connected, rules = [], providerErrors = {}, revision, loginError}) {
   downloadRevision = revision || 'initial';
+  downloadProviderErrors = {...providerErrors};
   $('download-test-baidu').hidden = !sessionSaved;
   $('download-test-fnos').hidden = !sessionSaved;
   $('download-diagnostics').hidden = !sessionSaved;
   const available = [];
-  for (const option of $('download-provider').options) {
-    option.disabled = !!providerErrors[option.value];
-    if (!option.disabled) available.push(downloadNames[option.value]);
+  for (const key of Object.keys(downloadNames)) {
+    if (!downloadProviderErrors[key]) available.push(downloadNames[key]);
   }
+  applyProviderAvailability();
   $('download-limited').hidden = !connected || !Object.keys(providerErrors).length;
   $('download-available').textContent = '当前可用 · ' + available.join('、') + '（查看其他下载器状态）';
   $('download-unavailable').textContent = Object.entries(providerErrors)
@@ -121,7 +152,8 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
   $('download-logout').hidden = !sessionSaved;
   $('download-auth').textContent = sessionSaved || loginError ? '重新授权' : '连接飞牛账号';
   const failures = rules.filter(r => r.enabled && r.error);
-  const warnings = new Set(failures.map(r => downloadNames[r.provider] + ' · ' + r.error));
+  const warnings = new Set(failures.map(r =>
+    (r.providers || []).map(p => downloadNames[p]).filter(Boolean).join('、') + ' · ' + r.error));
   const pending = sessionSaved && !connected;
   const alert = pending ? '授权会话已保存，两个下载器暂时都无法查询。可点击下方检测按钮分别重试。\n' +
     $('download-unavailable').textContent : loginError || [...warnings].join('\n');
@@ -135,12 +167,15 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
   for (const rule of rules) {
     const row = document.createElement('article');
     const title = document.createElement('strong');
-    const name = downloadNames[rule.provider];
-    title.textContent = [name, rule.recursive ? '含子目录' : '仅本层',
+    const names = (rule.providers || []).map(p => downloadNames[p]).filter(Boolean).join(' + ');
+    const scope = rule.source ? (rule.recursive ? '含子目录' : '仅本层') : '全盘下载';
+    title.textContent = [names, scope,
       rule.enabled ? (rule.error ? '检查失败' : connected ? '已启用' : '等待授权') : '已暂停'].join(' · ');
     const paths = document.createElement('p');
     paths.className = 'download-path';
-    paths.textContent = rule.source + '\n→ ' + (rule.dest || '各压缩包所在目录');
+    paths.textContent = (rule.source
+      ? rule.source + '\n→ '
+      : '全部下载（仅处理有读写权限的目录）\n→ ') + (rule.dest || '各压缩包所在目录');
     const prefs = document.createElement('p');
     prefs.className = 'hint';
     prefs.textContent = [rule.followGlobal === false ? '独立设置' : '跟随全局设置',
@@ -159,14 +194,16 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
       actions.append(b);
     }
     const run = action => refreshDownloads({action, id:rule.id},rule);
+    const scopeText = rule.source
+      ? '「' + rule.source + '」' + (rule.recursive ? '及子目录' : '')
+      : '全部下载目录';
     if (connected && rule.enabled) add('立即检查', () => run('check'));
     if (connected && rule.enabled) add('补查历史', () => showConfirm(
-      '检查下载器中「' + rule.source + '」' + (rule.recursive ? '及子目录' : '') +
-      '的全部已完成记录，提交未处理的压缩包。此次补查保留原包，遇到重名自动另存。',
+      '检查下载器中' + scopeText + '的全部已完成记录，提交未处理的压缩包。此次补查保留原包，遇到重名自动另存。',
       () => run('history'), { title: '补查历史下载', action: '开始补查' }));
     if (connected) add('编辑', () => editDownload(rule));
     if (connected || rule.enabled) add(rule.enabled ? '暂停' : '启用', () => run(rule.enabled ? 'pause' : 'resume'));
-    add('移除', () => showConfirm('移除对「' + rule.source + '」的监控？已提交的任务和文件不受影响。',
+    add('移除', () => showConfirm('移除对' + scopeText + '的监控？已提交的任务和文件不受影响。',
       () => run('remove'), { title: '移除监控', action: '移除' }));
     row.append(title, paths, prefs, details, actions);
     list.append(row);
@@ -186,7 +223,8 @@ async function refreshDownloads(request = {action:'list'}, rule) {
     if (action === 'save') {
       $('download-form-error').textContent = '';
       const config = downloadConfig();
-      if (!config.provider || $('download-provider').selectedOptions[0]?.disabled) throw Error('请先授权或检测所选下载器');
+      if (!config.providers.length) throw Error('请至少选择一个下载器');
+      if (config.providers.some(key => downloadProviderErrors[key])) throw Error('请先授权或检测所选下载器');
       const version = downloadEditVersion;
       notice.textContent = '正在确认监控和输出目录权限…';
       await checkDownloadDirs(config);
@@ -250,11 +288,14 @@ async function refreshDownloads(request = {action:'list'}, rule) {
 }
 
 for (const name of ['source','dest']) {
-  $('download-' + name).oninput = () => { $('download-' + name + '-status').textContent = ''; };
+  $('download-' + name).oninput = () => {
+    $('download-' + name + '-status').textContent = '';
+    syncDownloadOptions();
+  };
 }
 $('download-form').onchange = syncDownloadOptions;
 $('download-new').onclick = () => editDownload();
-$('download-cancel').onclick = () => { $('download-form').hidden = true; editingDownload = ''; };
+$('download-cancel').onclick = () => { $('download-form').hidden = true; editingDownload = ''; applyProviderAvailability(); };
 $('download-refresh').onclick = () => refreshDownloads();
 for (const provider of Object.keys(downloadNames)) {
   $('download-diagnose-' + provider).onclick = () => {

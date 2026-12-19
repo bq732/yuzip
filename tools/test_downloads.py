@@ -66,9 +66,9 @@ class DownloadTest(unittest.TestCase):
     def action(self, action, **args):
         return dl.download_action(self.uid, dict(action=action, **args))
 
-    def add(self, provider="fnos", recursive=False, dest=""):
-        return self.action("save", source=str(self.source), dest=str(dest), provider=provider,
-                           recursive=recursive)["rules"][-1]["id"]
+    def add(self, provider="fnos", recursive=False, dest="", source=None, providers=None):
+        return self.action("save", source=str(self.source if source is None else source), dest=str(dest),
+                           providers=providers or [provider], recursive=recursive)["rules"][-1]["id"]
 
     def archive(self, folder, name="test.zip"):
         path = folder / name
@@ -263,14 +263,25 @@ class DownloadTest(unittest.TestCase):
     def test_baidu_migration_ignores_recovered_history(self):
         rid = self.add("baidu")
         state = dl._load_downloads(self.uid)
-        del state["rules"][0]["baiduVersion"]
-        dl._save_downloads(self.uid, state)
+        rule = state["rules"][0]
+        # 旧版单下载器记录：无 providers/born/monitors，baiduVersion 缺失表示旧实验版升级。
+        rule["provider"] = "baidu"
+        rule.pop("providers")
+        rule.pop("born")
+        state.pop("version")
+        state.pop("monitors")
+        rule["seen"] = []
+        rule["pending"] = {}
+        dl._write_downloads(self.uid, state)
         old = self.archive(self.source, "old.zip")
         row = dict(id=1, status=5, uid=888888, name=old.name, size=old.stat().st_size, savePath=str(old))
         self.cloud.append(row)
         with patch.object(jobs, "submit_job") as submit:
             rule = self.action("check", id=rid)["rules"][0]
             self.assertIn("升级后已同步 1 条", rule["last"])
+            self.assertEqual(rule["providers"], ["baidu"])
+            self.assertNotIn("seen", rule)
+            self.assertEqual(dl._load_downloads(self.uid)["version"], 3)
             submit.assert_not_called()
             new = self.archive(self.source, "new.zip")
             self.cloud.append(dict(row, id=2, name=new.name, size=new.stat().st_size, savePath=str(new)))
@@ -434,8 +445,6 @@ class DownloadTest(unittest.TestCase):
 
     def test_pause_resume_and_failure(self):
         rid = self.add(recursive=True)
-        with self.assertRaises(ValueError):
-            self.action("save", source=str(self.sub), provider="fnos")
         self.action("pause", id=rid)
         self.report(self.archive(self.source))
         self.action("resume", id=rid)
@@ -741,6 +750,210 @@ class DownloadTest(unittest.TestCase):
             self.action("check", id=rid)
             submit.assert_called_once()
             self.assertEqual(submit.call_args.args[2]["path"], str(path))
+
+    def test_rule_multi_provider_shared_snapshot(self):
+        rid = self.action("save", source=str(self.source), dest=str(self.output),
+                          providers=["fnos", "baidu"], recursive=True)["rules"][0]["id"]
+        fnos_path = self.archive(self.source, "fnos.zip")
+        baidu_path = self.archive(self.source, "baidu.zip")
+        self.report(fnos_path)
+        self.cloud.append(dict(id="m1", status=5, name=baidu_path.name, savePath=str(baidu_path),
+                               size=baidu_path.stat().st_size, currentSize=0))
+        calls = []
+        def counted(uid, *args):
+            calls.append(args)
+            return self.request(uid, *args)
+        with patch.object(api, "fncli", side_effect=counted), patch.object(jobs, "submit_job") as submit:
+            rule = self.action("check", id=rid)["rules"][0]
+            self.assertEqual(rule["providers"], ["fnos", "baidu"])
+            self.assertFalse(rule["error"])
+            self.assertEqual(submit.call_count, 2)
+            self.assertEqual(sorted(call.args[2]["path"] for call in submit.call_args_list),
+                             sorted([str(fnos_path), str(baidu_path)]))
+            list_calls = [c for c in calls if c[:2] == ("download", "ls")]
+            info_calls = [c for c in calls if c[:2] == ("download", "info")]
+            files_calls = [c for c in calls if c[:2] == ("download", "files")]
+            baidu_calls = [c for c in calls if c[0] == "baidu-netdisk" and c[1:3] == ("task", "list")]
+            self.assertEqual((len(list_calls), len(info_calls), len(files_calls), len(baidu_calls)), (1, 1, 1, 1))
+            calls.clear()
+            submit.reset_mock()
+            self.action("check", id=rid)
+            submit.assert_not_called()
+            self.assertEqual(sum(1 for c in calls if c[:2] == ("download", "ls")), 1)
+            self.assertEqual(sum(1 for c in calls if c[0] == "baidu-netdisk" and c[1:3] == ("task", "list")), 1)
+            self.assertFalse([c for c in calls if c[:2] in (("download", "info"), ("download", "files"))])
+
+    def test_shared_provider_results_used_by_all_rules(self):
+        first = self.add()
+        second = self.action("save", source=str(self.sub), providers=["fnos"], recursive=True)["rules"][-1]["id"]
+        top = self.archive(self.source, "top.zip")
+        nested = self.archive(self.sub, "nested.zip")
+        self.report(top)
+        self.report(nested)
+        with patch.object(api, "fncli", side_effect=self.request) as calls, patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=first)
+            self.assertEqual(submit.call_count, 2)
+            self.assertEqual(sorted(call.args[2]["path"] for call in submit.call_args_list),
+                             sorted([str(top), str(nested)]))
+            self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "ls")]), 1)
+            self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "info")]), 2)
+            self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "files")]), 2)
+            next_top = self.archive(self.source, "top2.zip")
+            self.report(next_top)
+            calls.reset_mock()
+            submit.reset_mock()
+            # 对任一共享监控点立即检查，都会处理订阅同一下载器的其他监控新任务。
+            self.action("check", id=second)
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(next_top))
+            self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "ls")]), 1)
+            self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "info")]), 1)
+            self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "files")]), 1)
+
+    def test_full_disk_permission_filtering_and_silent_skip(self):
+        rid = self.action("save", source="", dest="", providers=["fnos"])["rules"][0]["id"]
+        allowed = self.archive(self.source, "allowed.zip")
+        denied_acl = self.archive(self.source, "denied.zip")
+        restricted_dir = self.folder / "restricted"
+        restricted_dir.mkdir()
+        restricted = self.archive(restricted_dir, "restricted.zip")
+        bad = self.source / "bad.zip"
+        bad.write_bytes(b"not an archive")
+        for path in (allowed, denied_acl, restricted, bad):
+            self.report(path)
+        def acl_denied(path, uid, mode="read"):
+            return path == str(denied_acl)
+        with patch.object(acl, "directory_roots", return_value=[str(self.source)]), \
+                patch.object(acl, "acl_denied", side_effect=acl_denied), \
+                patch.object(jobs, "submit_job") as submit:
+            rule = self.action("check", id=rid)["rules"][0]
+            self.assertEqual(rule["source"], "")
+            self.assertTrue(rule["recursive"])
+            self.assertFalse(rule["error"])
+            self.assertIn("跳过 2 个无读写权限的下载", rule["last"])
+            self.assertIn("跳过 1 个无法处理的下载", rule["last"])
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(allowed))
+            self.assertEqual(dl._load_downloads(self.uid)["rules"][0]["last"], rule["last"])
+            submit.reset_mock()
+            self.action("check", id=rid)
+            submit.assert_not_called()
+
+    def test_full_disk_delete_original_permission_skip(self):
+        rid = self.action("save", source="", dest="", providers=["fnos"], deleteOriginal=True)["rules"][0]["id"]
+        locked = self.archive(self.source, "locked.zip")
+        removable = self.archive(self.source, "removable.zip")
+        self.report(locked)
+        self.report(removable)
+        with patch.object(acl, "directory_roots", return_value=[str(self.source)]), \
+                patch.object(acl, "may_remove_original", side_effect=lambda path, uid: path == str(removable)), \
+                patch.object(jobs, "submit_job") as submit:
+            rule = self.action("check", id=rid)["rules"][0]
+            self.assertFalse(rule["error"])
+            self.assertIn("跳过 1 个无读写权限的下载", rule["last"])
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(removable))
+            self.assertFalse(submit.call_args.args[2]["options"]["keepOriginal"])
+
+    def test_overlap_priority_specific_rule_then_full_disk(self):
+        full_id = self.action("save", source="", dest="", providers=["fnos"])["rules"][-1]["id"]
+        specific_id = self.action("save", source=str(self.source), dest=str(self.output),
+                                  providers=["fnos"], recursive=True)["rules"][-1]["id"]
+        first = self.archive(self.source, "first.zip")
+        self.report(first)
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=full_id)
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(first))
+            self.assertEqual(submit.call_args.args[2]["dest"], str(self.output))
+            submit.reset_mock()
+            self.action("pause", id=specific_id)
+            second = self.archive(self.source, "second.zip")
+            self.report(second)
+            self.action("check", id=full_id)
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(second))
+            self.assertEqual(submit.call_args.args[2]["dest"], str(self.source))
+            state = dl._load_downloads(self.uid)
+            view = dl._download_view(self.uid, state)
+            specific = next(r for r in view["rules"] if r["id"] == specific_id)
+            self.assertFalse(specific["enabled"])
+
+    def test_new_rule_baseline_shares_provider_without_swallowing(self):
+        first = self.add()
+        existing = self.archive(self.source, "existing.zip")
+        self.report(existing)
+        # 新规则保存时共享下载器结果只登记历史，不抢占既有规则尚未处理的新下载。
+        second = self.action("save", source=str(self.source), providers=["fnos"], recursive=True)["rules"][-1]["id"]
+        with patch.object(api, "fncli", side_effect=self.request) as calls, patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=second)
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(existing))
+            # 基线共享列表一次，检查再查询一次，不为新规则单独查询明细两次。
+            self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "info")]), 1)
+            new = self.archive(self.source, "new.zip")
+            self.report(new)
+            submit.reset_mock()
+            calls.reset_mock()
+            self.action("check", id=first)
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(new))
+            self.assertEqual(len([c for c in calls.call_args_list if c.args[1:3] == ("download", "info")]), 1)
+            state = dl._load_downloads(self.uid)
+            first_rule = next(r for r in state["rules"] if r["id"] == first)
+            second_rule = next(r for r in state["rules"] if r["id"] == second)
+            self.assertEqual(first_rule["born"]["fnos"], second_rule["born"]["fnos"] - 1)
+
+    def test_multi_provider_one_unavailable_still_processes_other(self):
+        rid = self.action("save", source=str(self.source), dest=str(self.output),
+                          providers=["fnos", "baidu"], recursive=True)["rules"][0]["id"]
+        state = dl._load_downloads(self.uid)
+        state["providerErrors"]["fnos"] = "下载中心未授权"
+        dl._save_downloads(self.uid, state)
+        path = self.archive(self.source, "cloud.zip")
+        self.cloud.append(dict(id="p1", status=5, name=path.name, savePath=str(path),
+                               size=path.stat().st_size))
+        with patch.object(jobs, "submit_job") as submit:
+            rule = self.action("check", id=rid)["rules"][0]
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(path))
+            self.assertIn("下载中心未授权", rule["error"])
+
+    def test_legacy_seen_and_pending_migration(self):
+        rid = self.add()
+        done = self.archive(self.source, "done.zip")
+        self.report(done)
+        with patch.object(jobs, "submit_job"):
+            self.action("check", id=rid)
+        pending = self.archive(self.source, "pending.zip")
+        self.report(pending)
+        pending.unlink()
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            submit.assert_not_called()
+        state = dl._load_downloads(self.uid)
+        rule = state["rules"][0]
+        tasks = state["monitors"]["fnos"]["tasks"]
+        seen = [key for key, entry in tasks.items() if entry[1] == 1]
+        pending_keys = {key: 1 for key, entry in tasks.items() if entry[1] == 2}
+        self.assertTrue(seen and pending_keys)
+        rule["provider"] = "fnos"
+        rule.pop("providers")
+        rule.pop("born")
+        rule["seen"] = seen
+        rule["pending"] = pending_keys
+        state.pop("version")
+        state.pop("monitors")
+        dl._write_downloads(self.uid, state)
+        pending.write_bytes(done.read_bytes())
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(pending))
+            migrated = dl._load_downloads(self.uid)
+            self.assertEqual(migrated["version"], 3)
+            self.assertNotIn("seen", migrated["rules"][0])
+            self.assertNotIn("pending", migrated["rules"][0])
 
     def test_7z(self):
         (self.source / "item").write_bytes(b"test")

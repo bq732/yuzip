@@ -326,7 +326,7 @@
             <button class="primary" id="download-new" hidden>添加监控</button>
           </div>
         </div>
-        <p class="hint">通过飞牛 AI Agent 接口查询下载进度，约每 30 秒检查一次。自动处理启用后新完成的独立压缩包。</p>
+        <p class="hint">通过飞牛 AI Agent 接口查询下载进度，约每 30 秒检查一次。同一账号的多个监控任务共享每个下载器的查询结果；未填写监控目录时监控所选下载器的全部下载，仅处理当前账号有读写权限的目录。</p>
         <p id="download-alert" class="hint" role="alert"></p>
         <details id="download-limited" hidden>
           <summary id="download-available"></summary>
@@ -360,15 +360,18 @@
         <p id="download-notice" role="status" class="hint"></p>
         <div id="download-form" hidden>
           <h3 id="download-form-title">添加监控</h3>
-          <div class="path-row">
-            <label class="inline-field">下载器
-              <select id="download-provider"><option value="fnos">飞牛下载中心</option><option value="baidu">百度网盘</option></select>
-            </label>
-            <label class="check"><input id="download-recursive" type="checkbox" checked> 包含所有子目录</label>
-          </div>
-          <div class="field"><label for="download-source">监控目录</label>
-            <div class="path-row"><input type="text" id="download-source" placeholder="选择或输入下载保存目录"><button class="ghost" id="download-pick-source">选择目录</button></div>
+          <fieldset class="download-providers" id="download-providers">
+            <legend>下载器（可多选）</legend>
+            <label class="check"><input type="checkbox" id="download-provider-fnos" data-dl-provider value="fnos"> 飞牛下载中心</label>
+            <label class="check"><input type="checkbox" id="download-provider-baidu" data-dl-provider value="baidu"> 百度网盘</label>
+          </fieldset>
+          <div class="field"><label for="download-source">监控目录（可选）</label>
+            <div class="path-row"><input type="text" id="download-source" placeholder="留空则监控所选下载器的全部下载"><button class="ghost" id="download-pick-source">选择目录</button></div>
             <small id="download-source-status" role="status"></small>
+            <p class="hint" id="download-full-hint" hidden>未指定监控目录：监控所选下载器的全部下载，仅处理当前账号有读写权限的目录；下载到无权限目录时不会触发任务。</p>
+          </div>
+          <div class="path-row">
+            <label class="check"><input id="download-recursive" type="checkbox" checked> 包含所有子目录</label>
           </div>
           <div class="field"><label for="download-dest">输出目录（可选）</label>
             <div class="path-row"><input type="text" id="download-dest" placeholder="留空则解压到各压缩包所在目录"><button class="ghost" id="download-pick-dest">选择目录</button></div>
@@ -412,7 +415,7 @@
             <label class="check"><input type="checkbox" id="download-delete"> 全部解压成功后删除原始压缩包</label>
             <p class="hint" id="download-risk" hidden></p>
           </div>
-          <p class="hint">新建、切换监控范围或重新启用时登记历史记录。仅修改解压设置或输出目录会保留待处理记录。</p>
+          <p class="hint">新建、切换监控范围或重新启用时登记历史记录。仅修改解压设置或输出目录会保留待处理记录。同一文件命中多个监控时，由监控目录更具体的启用任务处理；未填写监控目录的全盘监控优先级最低。</p>
           <p class="hint download-error" role="alert" id="download-form-error"></p>
           <div class="path-row"><button class="primary" id="download-save">保存并启用</button><button class="ghost" id="download-cancel">取消</button></div>
         </div>
