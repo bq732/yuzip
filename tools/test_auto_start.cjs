@@ -274,9 +274,11 @@ test('任务列表区分等待密码、部分完成和完成', () => {
 test('主题跟随飞牛，手动固定时忽略宿主变化', async () => {
   const ctx = setup();
   let change;
-  ctx.app = { getPlatformConfig: async () => ({ theme: 'dark' }), $on: (event, fn) => {
-    assert.equal(event, 'os/theme'); change = fn;
-  } };
+  ctx.app = {
+    isWeb: true, isStandaloneWeb: false, ready: async () => {},
+    getPlatformConfig: async () => ({ theme: 'dark' }),
+    $on: (event, fn) => { assert.equal(event, 'os/theme'); change = fn; }
+  };
   Object.assign(ctx, {setTimeout, clearTimeout});
   ctx.window = ctx.document;
   ctx.document.addEventListener = () => {};

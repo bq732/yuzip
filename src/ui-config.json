@@ -2,6 +2,7 @@
     ".url": {
         "com.yu.yuzip.Application": {
             "title": "雨压缩",
+            "feature": { "app": { "backgroundColor": "auto" } },
             "icon": "images/icon_{0}.png",
             "type": "iframe",
             "protocol": "",
@@ -17,6 +18,7 @@
         },
         "com.yu.yuzip.Open": {
             "title": "用雨压缩打开",
+            "feature": { "app": { "backgroundColor": "auto" } },
             "icon": "images/icon_{0}.png",
             "type": "iframe",
             "protocol": "",

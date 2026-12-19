@@ -24,7 +24,7 @@ _PREF_CHOICES = {
 }
 FEATURE_DEFAULTS = {
     **{key: values[0] for key, values in _PREF_CHOICES.items()},
-    "autoPassword": False,       # 自动尝试密码：当前输入按设定编码 + 密码库（UTF-8）
+    "autoPassword": False,       # 自动尝试密码：当前输入与密码库条目均按各自设置的编码
     "autoPasswordCache": True,   # 记住已验证的密码（仅内存，按压缩包；仅 autoPassword 开启时生效）
     "autoPasswordCacheTtl": 60,  # 缓存有效期（分钟，1-1440）
     "batchPassword": False,      # 同一批解压共用已验证密码
@@ -149,7 +149,7 @@ def update_settings(patch, uid=None):
         return updated
 
 
-# ---------- 密码候选（仅当前输入 + 密码库，统一 UTF-8） ----------
+# ---------- 密码候选（当前输入 + 密码库，均按各自编码尝试） ----------
 MAX_PASSWORD_CANDIDATES = 240
 
 _AUTO_PWD_CACHE = collections.OrderedDict()
@@ -192,11 +192,22 @@ def candidate_raw(cand):
         return None
 
 
-def _password_sources(uid, password, settings):
-    """密码来源：当前输入 +（开启自动尝试密码时）密码库条目。"""
+def _vault_has_entry(uid, password, encoding=""):
+    """密码库中是否存在同一密码与编码组合。"""
+    try:
+        enc = _normalize_password_encoding(encoding)
+        return any(isinstance(it, dict) and it.get("password") == password
+                   and _normalize_password_encoding(it.get("encoding")) == enc
+                   for it in _yz_vault.vault_list(uid))
+    except Exception:
+        return False
+
+
+def _password_sources(uid, password, settings, password_encoding=""):
+    """密码来源：当前输入 +（开启自动尝试密码时）密码库条目；每项带各自编码。"""
     sources = []
     if isinstance(password, str) and password:
-        sources.append((password, "input"))
+        sources.append((password, "input", _normalize_password_encoding(password_encoding)))
     if settings.get("autoPassword") and _yz_core.valid_uid(uid):
         try:
             items = _yz_vault.vault_list(uid)
@@ -213,17 +224,23 @@ def _password_sources(uid, password, settings):
                     # 每过一周降低历史次数的权重，未命中项仍按保存顺序。
                     return (hits / (1 + max(0, now - recent) / 604800), recent)
                 items.sort(key=rank, reverse=True)
+            seen = {(text, enc) for text, _src, enc in sources}
             for item in items:
                 pwd = item.get("password") if isinstance(item, dict) else ""
-                if isinstance(pwd, str) and pwd and all(pwd != existing for existing, _ in sources):
-                    sources.append((pwd, "vault"))
+                if not isinstance(pwd, str) or not pwd:
+                    continue
+                enc = _normalize_password_encoding(item.get("encoding"))
+                if (pwd, enc) in seen:
+                    continue
+                seen.add((pwd, enc))
+                sources.append((pwd, "vault", enc))
         except Exception as exc:
             _yz_http_helpers.log("读取密码库失败: %s" % exc)
     return sources
 
 
 def password_candidates(uid, password="", password_encoding="", settings=None):
-    """生成自动尝试的候选密码（输入密码按设定编码，密码库条目统一 UTF-8；按真实字节去重）。
+    """生成自动尝试的候选密码（当前输入与密码库条目各按设置编码；按真实字节去重）。
 
     顺序：当前输入密码 → 密码库条目（按尝试顺序设置，默认智能排序）；最多 MAX_PASSWORD_CANDIDATES 个。
     关闭「自动尝试密码」或没有任何来源时返回空列表（此时仅尝试用户本次输入的密码）。
@@ -232,13 +249,11 @@ def password_candidates(uid, password="", password_encoding="", settings=None):
     settings = settings if isinstance(settings, dict) else get_settings(uid)
     if not settings.get("autoPassword"):
         return []
-    sources = _password_sources(uid, password, settings)
+    sources = _password_sources(uid, password, settings, password_encoding)
     if not sources:
         return []
-    input_enc = _normalize_password_encoding(password_encoding)
     out, seen_raw = [], set()
-    for text, src in sources:
-        enc = input_enc if src == "input" else "utf-8"
+    for text, src, enc in sources:
         try:
             raw = text.encode(enc)
         except (UnicodeEncodeError, LookupError):
@@ -257,17 +272,13 @@ def auto_password_enabled(settings=None):
     return bool(settings.get("autoPassword"))
 
 
-def auto_password_source_label(source, uid=None, password=None):
+def auto_password_source_label(source, uid=None, password=None, encoding=""):
     src = str(source or "")
     if src == "cache":
-        # 缓存命中的密码若仍在密码库中，按“密码库”提示；否则明确标注来自缓存。
-        if password is not None and uid is not None and _yz_core.valid_uid(uid):
-            try:
-                if any(isinstance(it, dict) and it.get("password") == password
-                       for it in _yz_vault.vault_list(uid)):
-                    return "密码库"
-            except Exception:
-                pass
+        # 缓存命中的密码与编码若仍在密码库中，按“密码库”提示；否则明确标注来自缓存。
+        if (password is not None and uid is not None and _yz_core.valid_uid(uid)
+                and _vault_has_entry(uid, password, encoding)):
+            return "密码库"
         return "缓存"
     if src == "batch":
         return "本批次"
@@ -570,7 +581,8 @@ def auto_list_with_password(job, params):
             auto_password_cache_put(uid, path, cand, settings=settings, job=job)
             _yz_vault._record_vault_hit(uid, cand, settings)
             label = auto_password_source_label(cand["source"], uid=uid,
-                                               password=cand.get("password"))
+                                               password=cand.get("password"),
+                                               encoding=cand.get("encoding"))
             result = dict(result)
             result["autoPassword"] = {
                 "used": True, "source": label,

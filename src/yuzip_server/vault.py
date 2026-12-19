@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -30,6 +31,87 @@ VAULT_KEY_FILE = VAULT_FILE + ".key"
 VAULT_LOCK = threading.RLock()  # 可重入：_vault_key_bytes 会在已持锁的 _vault_load/_vault_save 内被调用
 VAULT_MAX = 200
 _VAULT_KEY = None
+_VAULT_LABEL_BASE = time.time()
+
+
+def vault_time_label(ts=None):
+    """未填写备注时的默认名称，与前端保存密码弹窗的时间命名一致。"""
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() if ts is None else ts))
+
+
+_TIME_LABEL_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+
+
+def _vault_normalize_label(label, ts=None):
+    text = (label or "").strip()
+    return text if text and text != "未命名" else vault_time_label(ts)
+
+
+def _vault_unique_label(label, items, exclude=None):
+    """自动时间名称与现有条目撞名时追加序号；用户自定义备注保持不变。"""
+    if not isinstance(label, str) or not _TIME_LABEL_RE.match(label):
+        return label
+    used = {it.get("label") for it in (items or [])
+            if isinstance(it, dict) and it is not exclude}
+    if label not in used:
+        return label
+    n = 2
+    while "%s (%d)" % (label, n) in used:
+        n += 1
+    return "%s (%d)" % (label, n)
+
+
+def _vault_migrate_labels(data):
+    """旧版本保存的无备注条目（未命名/空）按导入时基准时间顺延命名，避免多条同名。"""
+    changed = False
+    offset = 0
+    for items in data.values():
+        if not isinstance(items, list):
+            continue
+        seen = {(it.get("label") or "").strip() for it in items
+                if isinstance(it, dict) and (it.get("label") or "").strip()
+                and (it.get("label") or "").strip() != "未命名"}
+        for it in items:
+            if not isinstance(it, dict) or "password" not in it:
+                continue
+            raw = (it.get("label") or "").strip()
+            if raw and raw != "未命名":
+                continue
+            name = vault_time_label(_VAULT_LABEL_BASE - offset)
+            while name in seen:
+                offset += 1
+                name = vault_time_label(_VAULT_LABEL_BASE - offset)
+            offset += 1
+            seen.add(name)
+            if it.get("label") != name:
+                it["label"] = name
+                changed = True
+    return changed
+
+
+def vault_normalize_encoding(encoding, password=None):
+    """归一化密码库条目的编码；操作密码时同时拒绝无法用该编码表示的字符。"""
+    enc = str(encoding or "").strip().lower()
+    if not enc or enc in ("auto", "utf8", "utf-8"):
+        enc = "utf-8"
+    if enc not in ("utf-8",) + tuple(_yz_codec.CODEPAGES):
+        raise ValueError("不支持的密码编码: %s" % (encoding,))
+    if password:
+        try:
+            password.encode(enc)
+        except (UnicodeEncodeError, LookupError):
+            raise ValueError("密码包含该编码无法表示的字符，请更换编码或改用 UTF-8")
+    return enc
+
+
+def vault_entry_encoding(item):
+    """条目的有效编码；旧库无 encoding 字段或值损坏时按 UTF-8 兼容读取。"""
+    if not isinstance(item, dict):
+        return "utf-8"
+    try:
+        return vault_normalize_encoding(item.get("encoding"))
+    except ValueError:
+        return "utf-8"
 
 def _vault_key_bytes():
     """0600 的随机密钥文件；密钥文件损坏（缺失/过短）时重建，避免启动崩溃。"""
@@ -154,6 +236,8 @@ def _vault_load():
         for it in items:
             if isinstance(it, dict) and "password" in it:
                 it["password"] = _vault_dec(it["password"])
+                it["encoding"] = vault_entry_encoding(it)
+    _vault_migrate_labels(data)
     for owner, items in data.items():
         if not isinstance(items, list):
             continue
@@ -201,20 +285,23 @@ def vault_list(uid):
     """某个用户已保存的密码条目（包含密码：用户自己拥有这些密码）。"""
     with VAULT_LOCK:
         items = _vault_load().get(_vault_key(uid)) or []
-    return [it for it in items if isinstance(it, dict) and it.get("password")]
+    return [dict(it, encoding=vault_entry_encoding(it))
+            for it in items if isinstance(it, dict) and it.get("password")]
 
-def vault_remember(uid, password, label=""):
-    """保存一次密码；已存在则原样保留该条目，不覆盖用户自定义的备注。"""
+def vault_remember(uid, password, label="", encoding="utf-8"):
+    """保存一次密码；密码与编码组合已存在则保留原条目及备注，不覆盖用户自定义备注。"""
     password = password if password is not None else ""
     if not password:
         return False
+    enc = vault_normalize_encoding(encoding, password)
     with VAULT_LOCK:
         data = _vault_load()
         key = _vault_key(uid)
         items = data.get(key) or []
         entry = None
         for it in items:
-            if isinstance(it, dict) and it.get("password") == password:
+            if (isinstance(it, dict) and it.get("password") == password
+                    and vault_entry_encoding(it) == enc):
                 entry = it
                 break
         is_new = entry is None
@@ -222,15 +309,18 @@ def vault_remember(uid, password, label=""):
             if len(items) >= VAULT_MAX:
                 raise ValueError("密码库已满，请先整理已有条目")
             entry = {"id": uuid.uuid4().hex[:10], "password": password,
-                     "label": (label or "未命名").strip()}
+                     "label": _vault_unique_label(_vault_normalize_label(label), items),
+                     "encoding": enc}
             items.append(entry)
+        elif entry.get("encoding") != enc:
+            entry["encoding"] = enc
         data[key] = items
         _vault_save(data)
     # 返回是否新建，界面据此区分「已存入」与「已存在」。
     return is_new
 
-def vault_update(uid, entry_id, password, label, *, merge=True):
-    """按条目 id 修改密码或备注；密码不能为空，且改后不能与别的条目重复。"""
+def vault_update(uid, entry_id, password, label, *, merge=True, encoding=None):
+    """按条目 id 修改密码、备注或编码；密码不能为空，且改后不能与别的条目重复。"""
     password = password if password is not None else ""
     if not password:
         return False
@@ -245,18 +335,39 @@ def vault_update(uid, entry_id, password, label, *, merge=True):
                 break
         if target is None:
             return False
-        if not merge and any(it is not target and it.get("password") == password for it in items):
-            raise ValueError("该密码已存在，请保留或手动删除重复条目")
-        items = [it for it in items if it is target or it.get("password") != password]
-        if target.get("password") != password:
+        old_enc = vault_entry_encoding(target)
+        new_enc = old_enc if encoding is None else vault_normalize_encoding(encoding, password)
+        if encoding is None:
+            vault_normalize_encoding(new_enc, password)
+        if not merge and any(it is not target and it.get("password") == password
+                             and vault_entry_encoding(it) == new_enc for it in items):
+            raise ValueError("该密码与编码组合已存在，请保留或手动删除重复条目")
+        items = [it for it in items if it is target or
+                 not (it.get("password") == password and vault_entry_encoding(it) == new_enc)]
+        if target.get("password") != password or old_enc != new_enc:
             target.pop("hits", None)
             target.pop("lastHit", None)
         target["password"] = password
+        target["encoding"] = new_enc
         if label is not None:
-            target["label"] = (label or "未命名").strip()
+            target["label"] = _vault_unique_label(_vault_normalize_label(label), items, exclude=target)
         data[key] = items
         _vault_save(data)
         return True
+
+
+def vault_match(uid, password, encoding=""):
+    """按密码与编码组合查找条目；返回不含密码明文的摘要，未命中返回 None。"""
+    if not isinstance(password, str) or not password:
+        return None
+    enc = vault_normalize_encoding(encoding)
+    with VAULT_LOCK:
+        items = _vault_load().get(_vault_key(uid)) or []
+    for it in items:
+        if (isinstance(it, dict) and it.get("password") == password
+                and vault_entry_encoding(it) == enc):
+            return {"id": it.get("id"), "label": it.get("label"), "encoding": enc}
+    return None
 
 def vault_forget(uid, entry_id):
     with VAULT_LOCK:
@@ -277,8 +388,10 @@ def _record_vault_hit(uid, cand, settings):
     try:
         with VAULT_LOCK:
             data = _vault_load()
+            cand_enc = vault_entry_encoding(cand)
             for item in data.get(_vault_key(uid), []):
-                if item.get("password") == cand["password"]:
+                if (item.get("password") == cand.get("password")
+                        and vault_entry_encoding(item) == cand_enc):
                     global _hit_timer
                     key = (_vault_key(uid), item["id"])
                     _pending_hits[key] = (_pending_hits.get(key, (0,))[0] + 1, time.time())

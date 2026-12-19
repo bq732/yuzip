@@ -1968,7 +1968,8 @@ def _retry_extract_password(job, params, settings, nested, path, uid, first_exc,
             _yz_settings.auto_password_cache_put(uid, path, cand, settings=settings, job=job)
             _yz_batch._verified_hit(job, uid, cand, settings)
             label = _yz_settings.auto_password_source_label(cand["source"], uid=uid,
-                                               password=cand.get("password"))
+                                               password=cand.get("password"),
+                                               encoding=cand.get("encoding"))
             enc_label = "" if (cand.get("encoding") or "utf-8") == "utf-8" else cand.get("encoding")
             _yz_core._job_update(job, stage="已自动匹配密码")
             _yz_core._job_log(job, ("内层包" if nested else "") + "已自动匹配密码（来源：%s%s）" % (

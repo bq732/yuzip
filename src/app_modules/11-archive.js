@@ -37,8 +37,8 @@ async function startExtractNow(automatic = false) {
       if (probe && probe.notice) toast(probe.notice);
       // 探测期间换包或改为多选，不能再按原路径提交全量解压。
       if (extractSelection().length !== 1 || path !== currentExtractPath() || listing !== originalListing) return;
-      if (automatic && (probe.fromSuffix || listing?.path !== path
-          || listing.fromSuffix || !cfg?.settings?.autoStartFromOpen)) return;
+      if (automatic && (probe.fromSuffix || listing?.path !== path || $('panel-extract').hidden
+          || listing.fromSuffix || cfg?.settings?.autoStartFromOpen !== true)) return;
     } catch (e) {
       showAlert('无法解压', e.message + '。已中止操作。');
       return;
@@ -348,7 +348,7 @@ const SINGLE_STREAM_FORMATS = ['xz', 'bz2', 'gz'];
 // 格式基础能力：优先取后端 /api/config 下发的 archiveCapabilities（唯一口径），
 // 仅在配置未加载/缺项时回退到 06a-config.js 的同构兜底表。
 function formatCapabilities(fmt) {
-  const table = (cfg && cfg.archiveCapabilities) || FALLBACK_CONFIG.archiveCapabilities;
+  const table = (cfg && cfg.archiveCapabilities) || fallbackCapabilities;
   return table[fmt] || { volume: false, archiveCodepage: false, password: false, passwordEncoding: false };
 }
 
@@ -551,7 +551,8 @@ $('btn-clear-tasks').onclick = async () => {
   try {
     const {ids} = await api('/api/jobs/clear', 'POST', {preview:true});
     if (!ids?.length) { toast('没有可清除的成功记录'); return; }
-    if (!confirm('清除 ' + ids.length + ' 条成功记录？待处理任务和磁盘文件将保留。')) return;
+    if (!(await confirmDialog('清除 ' + ids.length + ' 条成功记录？待处理任务和磁盘文件将保留。',
+      { title: '清除成功记录', action: '清除' }))) return;
     const r = await api('/api/jobs/clear','POST',{ids});
     refreshTasks(); toast('已清除 ' + r.ids.length + ' 条记录');
   }

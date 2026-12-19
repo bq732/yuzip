@@ -78,51 +78,83 @@ function syncThemeButtonStyle() {
 if (mobileNavigation?.addEventListener) mobileNavigation.addEventListener('change', syncThemeButtonStyle);
 else mobileNavigation?.addListener?.(syncThemeButtonStyle);
 
-// 两项风格独立保存。连选时立即预览，过期的响应不能回滚后一次选择。
-function loadAppearance() {
-  const state = $('appearance-state');
-  let pending = 0;
-  const failed = new Set();
-  for (const key of ['navStyle', 'uiStyle']) {
-    const control = $('pref-' + key);
-    const apply = value => {
-      control.value = value === 'glass' ? 'glass' : 'flat';
-      document.documentElement.dataset[key] = control.value;
-      syncThemeButtonStyle();
-    };
-    apply(currentSettings()[key]);
-    control.disabled = false;
-    let version = 0;
-    control.onchange = () => {
-      const change = ++version;
-      const value = control.value;
-      apply(value);
-      pending++;
-      state.textContent = '正在保存…';
-      settingsSaveChain = settingsSaveChain.then(async () => {
-        try {
-          const result = await api('/api/settings', 'POST', {[key]: value});
-          if (result.settings?.[key] !== value) throw new Error('服务器未保存外观设置');
-          cfg.settings = result.settings;
-          failed.delete(key);
-          saveRetry(key);
-        } catch (e) {
-          if (change === version) {
-            failed.add(key);
-            retryPreference(key,control,value);
-            apply(currentSettings()[key]);
-            toast('外观保存失败，已恢复原设置。' + e.message);
-          }
-        } finally {
-          if (!--pending) state.textContent = failed.size ? '保存失败，请重新选择' : '已保存';
-          updateFoldSummaries();
-        }
-      });
-    };
+// 只迁移从未设置过的风格。慢响应不能覆盖用户在等待期间的选择。
+const appearanceKeys = ['navStyle', 'uiStyle'];
+const missingStyles = new Set();
+const appearanceLabels = {navStyle:'导航栏风格',uiStyle:'界面风格'};
+function normalizeStyle(value) {
+  return value === 'glass' ? 'glass' : 'flat';
+}
+// 分段按钮替代原生下拉：直接显示全部选项，点一次即生效，不依赖下拉展开状态。
+function syncStyleButtons(key, value) {
+  const group = $('pref-' + key);
+  if (!group) return;
+  const selected = normalizeStyle(value);
+  for (const btn of group.querySelectorAll('button[data-value]')) {
+    const on = btn.dataset.value === selected;
+    btn.setAttribute('aria-pressed', String(on));
+    btn.classList.toggle('active', on);
   }
 }
+function applyStyle(key, value) {
+  const selected = normalizeStyle(value);
+  syncStyleButtons(key, selected);
+  document.documentElement.dataset[key] = selected;
+  syncThemeButtonStyle();
+  updateFoldSummaries();
+}
+function selectAppearance(key, value) {
+  const selected = normalizeStyle(value);
+  const state = $('appearance-state');
+  missingStyles.delete(key);
+  applyStyle(key, selected);
+  try {
+    localStorage.setItem('com.yu.yuzip.' + key, selected);
+    saveRetry(key);
+    state.textContent = '已保存在此浏览器';
+  } catch {
+    state.textContent = '保存失败，仅本次窗口生效';
+    // 恢复存储后点击重试：再次应用并尝试写入当前浏览器。
+    saveRetry(key, appearanceLabels[key], () => selectAppearance(key, selected));
+  }
+}
+function loadAppearance() {
+  for (const key of appearanceKeys) {
+    const group = $('pref-' + key);
+    const value = document.documentElement.dataset[key];
+    if (!value) missingStyles.add(key);
+    applyStyle(key, value);
+    for (const btn of group.querySelectorAll('button[data-value]')) {
+      btn.disabled = false;
+      btn.onclick = () => {
+        if (btn.getAttribute('aria-pressed') === 'true') return;
+        selectAppearance(key, btn.dataset.value);
+      };
+    }
+  }
+  window.addEventListener('storage', event => {
+    for (const key of appearanceKeys) {
+      if (event.key !== null && event.key !== 'com.yu.yuzip.' + key) continue;
+      missingStyles.delete(key);
+      saveRetry(key);
+      applyStyle(key, event.newValue);
+    }
+  });
+}
+function migrateAppearance(settings) {
+  for (const key of missingStyles) {
+    const storageKey = 'com.yu.yuzip.' + key;
+    let value = settings[key] === 'glass' ? 'glass' : 'flat';
+    try {
+      const saved = localStorage.getItem(storageKey);
+      if (saved === 'flat' || saved === 'glass') value = saved;
+      else localStorage.setItem(storageKey, value);
+    } catch { /* 禁用本地存储时继续使用本次窗口的外观。 */ }
+    applyStyle(key, value);
+  }
+  missingStyles.clear();
+}
 function loadDefaults() {
-  loadAppearance();
   const s = currentSettings();
   for (const [key, field] of [['defaultFormat','archive-fmt'],['defaultLevel','level'],['defaultPolicy','policy'],['defaultThreads','ex-threads']]) {
     const original = $(field);
@@ -157,6 +189,7 @@ function loadDefaults() {
 }
 // 折叠摘要与保存状态分开，避免后台返回时覆盖摘要或展开后恢复旧状态。
 const foldControls = [];
+let appearanceToggled = false;
 // 现有五栏的折叠位已持久化，新增栏使用第 6 位，不随显示顺序变化。
 const settingCards = [...document.querySelectorAll('#panel-settings .card:not(.authorizations)'),
   document.querySelector('#panel-settings .authorizations')];
@@ -166,7 +199,10 @@ function updateFoldSummaries() {
     if (!card.classList.contains('folded')) continue;
     const summary = card.querySelector('.fold-summary');
     if (card.classList.contains('appearance')) {
-      const style = key => $('pref-' + key).selectedOptions[0].textContent;
+      const style = key => {
+        const btn = $('pref-' + key)?.querySelector('button[aria-pressed="true"]');
+        return btn ? btn.textContent : '';
+      };
       summary.textContent = '导航栏 ' + style('navStyle') + ' · 界面 ' + style('uiStyle');
     } else if (card.classList.contains('defaults')) {
       summary.textContent = [...card.querySelectorAll('select')].map(el => {
@@ -204,7 +240,8 @@ for (const card of settingCards) {
   };
   toggle.onclick = () => {
     setExpanded(card.classList.contains('folded'));
-    persistFolds();
+    if (cfg) persistFolds();
+    else if (card.classList.contains('appearance')) appearanceToggled = true;
     if (card.classList.contains('folded')) {
       if (card.querySelector('#vault-list')) maskVaultPasswords();
       updateFoldSummaries();
@@ -250,13 +287,15 @@ function saveRetry(id,label,retry) {
   area.hidden = !area.childElementCount;
 }
 function retryPreference(key,control,value) {
-  const labels = {navStyle:'导航栏风格',uiStyle:'界面风格',defaultFormat:'压缩格式',
-    defaultLevel:'压缩等级',defaultPolicy:'同名处理',defaultThreads:'线程数'};
+  const labels = {defaultFormat:'压缩格式',defaultLevel:'压缩等级',defaultPolicy:'同名处理',defaultThreads:'线程数'};
   saveRetry(key,labels[key],() => { control.value = value; control.onchange(); });
 }
 function restoreFolds() {
   const mask = cfg?.settings?.foldedSettings ?? 24;
-  foldControls.forEach((apply,i) => apply(!(mask & (1 << i))));
+  foldControls.forEach((apply,i) => {
+    if (!appearanceToggled || !settingCards[i].classList.contains('appearance')) apply(!(mask & (1 << i)));
+  });
+  if (cfg && appearanceToggled) persistFolds();
   updateFoldSummaries();
 }
 let foldVersion = 0;

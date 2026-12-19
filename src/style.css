@@ -133,27 +133,33 @@
 :root:not([data-theme-mode="auto"]) .half-disc{display:none}
 @media(max-width:640px){.topbar:has(#theme-toggle){position:static}}
 
-/* 模块和样式表下载期间只绘制底色，避免默认控件先出现并触发颜色过渡。 */
-html[data-starting] body { display:none }
-html[data-starting="window"] { background:var(--bg); color:var(--muted) }
-html[data-starting="window"]:not([data-theme]) { background:Canvas; color:CanvasText; color-scheme:light dark }
-html[data-starting="frame"] { background:transparent; color-scheme:light dark }
+/* 底色已由入口绘制，玻璃背景与正文使用相同的渐变。 */
+html[data-starting][data-theme][data-ui-style=glass] { background-image:var(--wave),var(--sky) }
 html[data-starting]::before {
   content:"正在加载雨压缩…"; position:fixed; inset:0; display:grid; place-items:center;
   font:14px system-ui,sans-serif; visibility:hidden; animation:startup-wait 0s .6s forwards;
 }
 @keyframes startup-wait { to { visibility:visible } }
+#config-status:not([hidden]){
+  position:fixed;left:50%;transform:translateX(-50%);bottom:calc(var(--nav-h,0px) + 24px);
+  z-index:50;display:flex;align-items:center;gap:10px;width:max-content;max-width:calc(100% - 32px);
+  padding:10px 16px;border:1px solid var(--edge);border-radius:16px;box-shadow:var(--float);
+  background:var(--sheet);color:var(--ink);font-size:14px;overflow-wrap:anywhere
+}
+#config-status.pending{visibility:hidden;animation:startup-wait 0s .25s forwards}
+#config-retry{flex:none}
+main [inert]{pointer-events:none}
 
 *{box-sizing:border-box}
-/* 传统滚动条始终预留同一宽度，覆盖式滚动条不额外占位。 */
-html{-webkit-text-size-adjust:100%;scrollbar-gutter:stable}
+/* 在应用内部滚动，根背景铺满 iframe，包括短页面右侧预留的滚动条区域。 */
+html{-webkit-text-size-adjust:100%;height:100%;overflow:hidden;background:var(--bg)}
+body{height:100%;overflow-y:auto;scrollbar-gutter:stable}
 @supports not (scrollbar-gutter:stable){
   body{overflow-y:scroll}
 }
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 body{
   margin:0;
-  background:var(--bg);
   color:var(--ink);
   font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
   -webkit-font-smoothing:antialiased;
@@ -250,6 +256,10 @@ button.tab:active{transform:scale(.94)}
 
 /* 表单控件 */
 input,select,button{font:inherit;color:var(--ink);font-family:inherit}
+input[type=password]::-ms-reveal{display:none}
+input[type=password]::-ms-clear{display:none}
+input[type=password]::-webkit-credentials-auto-fill-button{display:none!important;visibility:hidden;pointer-events:none;position:absolute;right:0}
+input[type=password]::-webkit-strong-password-auto-fill-button{display:none!important}
 input[type=text],input[type=password],input[type=number],select{
   border:1px solid var(--line-strong);border-radius:var(--r-sm);
   padding:8px 11px;background:var(--bg-elev);
@@ -295,14 +305,32 @@ label.inline-field select{min-width:88px}
 .ex-pwd,.pw-picker{display:flex;flex-direction:column;align-items:flex-start;gap:2px}
 /* 密码输入右侧清除键：只占输入框内的一小块 */
 .pwd-field{position:relative;display:block}
-.pwd-field #pwd-input{width:100%;padding-right:34px}
+.pwd-field input[type=password],.pwd-field input[type=text]{width:100%;padding-right:36px}
+.pwd-field.has-two-actions input{padding-right:66px}
 .pwd-clear{
   position:absolute;top:50%;right:6px;transform:translateY(-50%);
-  width:22px;height:22px;padding:0;border:0;border-radius:50%;
+  width:24px;height:24px;min-width:0;min-height:0;padding:0;border:0;border-radius:50%;
+  display:flex;align-items:center;justify-content:center;
   background:transparent;color:var(--muted);font-size:16px;line-height:1;
-  cursor:pointer;
+  cursor:pointer;z-index:2;transition:background .15s var(--ease),color .15s var(--ease);
 }
+.pwd-clear[hidden]{display:none}
+.pwd-clear svg{display:block;width:16px;height:16px;flex:none;pointer-events:none}
+.pwd-show .eye-off{display:none}
+.pwd-show.active{color:var(--accent);background:var(--accent-weak)}
+.pwd-show.active .eye-on{display:none}
+.pwd-show.active .eye-off{display:inline}
+/* 明文切换按钮始终存在放最右；清除 X 仅在可清除/有内容时出现，放在其左侧。 */
+.pwd-field.has-two-actions .pwd-show{right:6px}
+.pwd-field.has-two-actions .pwd-clear:not(.pwd-show){right:34px}
 .pwd-clear:hover{background:var(--line);color:var(--ink)}
+.pwd-show.active:hover{background:color-mix(in srgb,var(--accent) 18%,transparent);color:var(--accent)}
+.pwd-clear:focus-visible,.pwd-show:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+/* 覆盖全局 button:active 的下压位移，点击时保持按钮位置不动。 */
+.pwd-field .pwd-clear:active{transform:translateY(-50%)}
+.vault-pass-field{flex:1 1 160px;min-width:0}
+#vault-encoding{flex:0 1 190px;min-width:0}
+.vault-enc{font-size:11px;line-height:1.5;padding:1px 5px;border:1px solid var(--line);border-radius:6px;color:var(--muted)}
 .ar-divider{grid-column:1/-1;width:100%;height:0;margin:0;border:0;border-top:1px solid var(--line)}
 
 button{
@@ -326,7 +354,16 @@ button.icon{padding:7px 10px;line-height:1}
   background:var(--blue);border-color:#2171da;color:white;font-weight:600;
   box-shadow:inset 0 1px 1px #ffffff73,inset 0 -2px 3px #032c961a,0 4px 12px #0750c629;
 }
-.primary:not(:disabled):hover{filter:brightness(1.07)}
+/* 主按钮悬浮保持品牌蓝/白字：不能落到通用 button:hover 的浅色底上。 */
+.primary:not(:disabled):hover,
+#btn-archive.primary:not(:disabled):hover{
+  background:var(--accent-hover);border-color:var(--accent-hover);color:#fff;
+  filter:brightness(1.07);
+}
+:root[data-ui-style=glass] .primary:not(:disabled):hover,
+:root[data-ui-style=glass] #btn-archive.primary:not(:disabled):hover{
+  background:var(--blue);border-color:#2171da;color:#fff;filter:brightness(1.07);
+}
 :where([data-ui-style=glass]) :is(.primary,.ghost){border-radius:30px}
 .ghost{box-shadow:var(--shine)}
 .primary:disabled{
@@ -353,6 +390,7 @@ button.icon{padding:7px 10px;line-height:1}
 
 .action-bar{margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}
 .action-fields{display:flex;flex-direction:column;gap:10px}
+.action-fields-main,.action-fields-more{display:contents}
 .action-options{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
 /* 批量模式隐藏文件列表与开始按钮。 */
 #list-card.batch-mode .list-tools,
@@ -534,9 +572,9 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
   padding:22px;width:min(420px,100%);
   box-shadow:var(--shadow-3);
   display:flex;flex-direction:column;gap:12px;
-  animation:pop .18s var(--ease);
+  /* 只淡入不位移/缩放：弹窗刚出现时按钮位置固定，避免显示密码等控件跳动难点击。 */
+  animation:fade .16s var(--ease);
 }
-@keyframes pop{from{opacity:0;transform:translateY(8px) scale(.985)}to{opacity:1;transform:none}}
 .modal-box h3{margin:0;font-size:16px;font-weight:600;letter-spacing:-.01em}
 .modal-box p{margin:0}
 .modal-box input[type=password],.modal-box input[type=text]{
@@ -546,7 +584,7 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
 .pwd-saved select{width:100%}
 #pwd-save-wrap{align-self:flex-start}
 /* label 的 display 会压过 hidden，需强制隐藏。 */
-#pwd-save-wrap[hidden]{display:none}
+#pwd-save-wrap[hidden],#pwd-save-label-wrap[hidden]{display:none}
 .modal-actions{
   display:flex;justify-content:flex-end;gap:8px;
   margin-top:6px;padding-top:14px;border-top:1px solid var(--line);
@@ -652,7 +690,8 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
   /* 只约束直接子级提示，避免影响嵌套的密码提示。 */
   /* 备注只作短标识，不必占满整行。 */
   .vault-add{display:grid;grid-template-columns:minmax(0,1fr) auto}
-  #vault-pass{grid-column:1/-1;min-width:0}
+  .vault-pass-field{grid-column:1/-1;min-width:0}
+  #vault-encoding{grid-column:1/-1;width:100%;min-width:0}
   #vault-label{min-width:0}
 
   .grid{grid-template-columns:1fr;gap:12px}
@@ -691,9 +730,8 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
     border-radius:18px 18px 0 0;
     max-height:88vh;overflow:auto;
     padding:20px 18px calc(18px + env(safe-area-inset-bottom));
-    animation:sheet .22s var(--ease);
+    animation:fade .16s var(--ease);
   }
-  @keyframes sheet{from{transform:translateY(16px);opacity:.6}to{transform:none;opacity:1}}
   .modal-actions{gap:10px}
   .modal-actions button{flex:1;min-height:46px}
 
@@ -793,6 +831,29 @@ textarea:focus,input[type=search]:focus{outline:2px solid var(--accent)}
 .fold[aria-expanded=false]::after{transform:translateY(-3px) rotate(135deg)}
 :is(.defaults,.appearance) select{width:100%;min-width:0}
 :is(.defaults,.appearance) label{min-width:0}
+.field-label{font-size:12.5px;color:var(--muted);line-height:1.35}
+.appearance-choice{min-width:0;display:flex;flex-direction:column;gap:5px}
+/* 外观风格用分段按钮：一次点击直接切换，避免下拉首次点开被关闭。 */
+.seg{
+  display:flex;gap:3px;padding:3px;min-width:0;
+  border:1px solid var(--line-strong);border-radius:var(--r-sm);
+  background:var(--bg-sunken);
+}
+.seg button{
+  flex:1 1 0;min-width:0;padding:7px 8px;line-height:1.25;
+  border:1px solid transparent;background:transparent;color:var(--muted);
+  box-shadow:none;border-radius:calc(var(--r-sm) - 2px);font-weight:500;
+}
+.seg button:hover:not(:disabled){background:var(--line);border-color:transparent;color:var(--ink)}
+.seg button[aria-pressed=true],
+.seg button[aria-pressed=true]:hover{
+  background:var(--bg-elev);border-color:var(--line);color:var(--ink);
+  font-weight:600;box-shadow:var(--shadow-1);
+}
+.seg button:disabled{opacity:.55;cursor:not-allowed}
+.seg button:active{transform:none}
+:where([data-ui-style=glass]) .seg{border-radius:30px}
+:where([data-ui-style=glass]) .seg button{border-radius:28px}
 .browse-crumb{white-space:normal}
 .browse-crumb .ghost{padding:4px 7px}
 .batch-group{text-align:left;color:var(--accent-ink)}
@@ -805,7 +866,9 @@ dialog::backdrop{background:#08112180}
   #list-card:not(.batch-mode)>:not(.action-bar){grid-column:1;min-width:0}
   #list-card:not(.batch-mode)>.action-bar{grid-column:2;grid-row:1/7;position:sticky;top:96px;margin:0;padding:0 0 0 23px;border-top:0;border-left:1px solid var(--line)}
   #list-card.batch-mode .action-bar{margin-top:0;border:0}
-  #list-card.batch-mode .action-fields{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  #list-card.batch-mode .action-fields{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px 24px;align-items:start}
+  #list-card.batch-mode .action-fields-main,
+  #list-card.batch-mode .action-fields-more{display:flex;flex-direction:column;gap:10px;min-width:0}
   .tree-tools{margin-top:6px}
   #panel-create:not([hidden]){display:grid;grid-template-columns:minmax(0,.87fr) minmax(0,1.13fr);align-items:start;gap:18px}
   #panel-create .grid{grid-template-columns:1fr 1fr}
@@ -829,7 +892,7 @@ dialog::backdrop{background:#08112180}
   #btn-archive{min-height:52px;padding:10px 16px}
   #sel-count{font-size:13px}
   #panel-settings .fold{min-height:44px}
-  html{scroll-padding-bottom:calc(var(--nav-h) + 80px)}
+  body{scroll-padding-bottom:calc(var(--nav-h) + 80px)}
   .toast{bottom:calc(var(--nav-h) + 84px);pointer-events:none}
   .tree-tools input{flex:1 1 145px}
   .tree-tools button,.list-tools button{min-height:40px}
@@ -901,7 +964,7 @@ input[type=checkbox]{accent-color:#1869e3}
 #theme-toggle.ghost[data-style=glass]:hover{background:linear-gradient(148deg,var(--ice),transparent 68%),var(--lens)}
 #panel-settings .card-head small{font-size:13px}
 @media(min-width:641px){
-  html{scroll-padding-top:96px}
+  body{scroll-padding-top:96px}
   :root[data-nav-style=glass] .topbar::before{
     content:"";position:absolute;inset:0 min(-16px,calc(50% - 50vw + 8px));z-index:-1;pointer-events:none;
     background:linear-gradient(var(--sheet),transparent);
@@ -962,12 +1025,12 @@ input[type=checkbox]{accent-color:#1869e3}
   :root:not([data-nav-style=glass]) .topbar{
     background:var(--bg);padding:14px 0;margin-bottom:18px;
   }
+  /* 玻璃整体+扁平导航：顶栏完全透明，不再铺半透明渐变框；导航自身保持扁平实底。 */
   :root[data-ui-style=glass]:not([data-nav-style=glass]) .topbar{
     background:transparent;
   }
   :root[data-ui-style=glass]:not([data-nav-style=glass]) .topbar::before{
-    content:"";position:absolute;inset:0;z-index:-1;
-    background:linear-gradient(var(--sheet),transparent);pointer-events:none;
+    content:none;
   }
   :root:not([data-nav-style=glass]) .tabs{width:min(360px,50vw)}
   :root:not([data-nav-style=glass]) .tab-ico{width:16px;height:16px}

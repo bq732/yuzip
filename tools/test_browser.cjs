@@ -24,11 +24,27 @@ const path = require('node:path');
     page.setDefaultTimeout(8000);
     const errors = [];
     let paged = false, recovered = false, taskRows = [];
-    let submitted, browsed = 0, rejectStyle = false;
-    let configGate, failConfig = false;
+    let submitted, browsed = 0, failConfirmOnce = false;
+    const checkConfirmation = async (title, action, sizeLimit = false) => {
+      await page.waitForSelector('#size-confirm-modal:visible');
+      assert.equal(await page.textContent('#size-confirm-title'),title);
+      assert.equal(await page.textContent('#size-confirm-ok'),action);
+      assert.equal(await page.textContent('#size-confirm-cancel'),sizeLimit ? '取消解压' : '取消');
+      assert.equal(await page.isVisible('#size-confirm-hint'),sizeLimit);
+      const text = await page.textContent('#size-confirm-modal');
+      if (sizeLimit) assert.match(text,/绕过体积上限.*占满磁盘/);
+      else assert.doesNotMatch(text,/绕过体积上限|占满磁盘|继续解压|取消解压/);
+    };
+    let configGate, moduleGate, styleGate, heldVersion = 0, failConfig = false, configReads = 0, rootReads = 0;
     const settings = {deleteOriginal:true,defaultFormat:'7z',protectResources:true,pairVolumes:true};
     const grants = new Set(), files = new Set(), shared = new Set(['/vol1/shared']), asked = [];
-    let admin = false, denyDelete = false, deleteChecks = 0;
+    let admin = false, denyDelete = false, deleteChecks = 0, grantLists = 0;
+    const vaultDb = [{id:'ref', label:'常用', password:'库密码', encoding:'utf-8'}];
+    const vaultCalls = [];
+    const vaultEnc = value => {
+      const v = String(value || '').trim().toLowerCase();
+      return (!v || v === 'auto' || v === 'utf8' || v === 'utf-8') ? 'utf-8' : v;
+    };
     await page.exposeFunction('authorize', (p, explicit, kind) => {
       if (!explicit) asked.push(p);
       if (p.includes('/拒绝')) return false;
@@ -46,13 +62,19 @@ const path = require('node:path');
       if (url.host !== 'yuzip.test') return r.abort();
       if (name.startsWith('api/')) {
         const obj = {ok:true};
+        if (name === 'api/config') {
+          assert.equal(url.searchParams.get('startup'),'1');
+          configReads++;
+        }
+        if (name === 'api/browse-roots') rootReads++;
         if (name === 'api/config' && failConfig) return r.abort();
         if (name === 'api/config' && configGate) await configGate;
         if (name === 'api/config') Object.assign(obj, {
-          canRequestAccess:true,settings,codepages:[{label:'自动',value:''}],formats:['7z','zip'],extractOnly:[]
+          canRequestAccess:true,deferBrowseRoots:true,settings,codepages:[{label:'自动',value:''},{label:'GBK',value:'gbk'},{label:'GB18030',value:'gb18030'},{label:'Big5',value:'big5'},{label:'Shift-JIS',value:'cp932'}],formats:['7z','zip'],extractOnly:[]
         });
         if (name === 'api/authorizations') {
           const body = r.request().postDataJSON();
+          if (body.action === 'list') grantLists++;
           if (body.action === 'revoke') grants.delete(body.path);
           if (body.action === 'revoke-shared' && admin) shared.delete(body.path);
           if (body.action === 'verify' || body.action === 'check-files') obj.files = body.paths.filter(p => files.has(p));
@@ -65,13 +87,61 @@ const path = require('node:path');
         }
         if (name === 'api/jobs') obj.jobs = taskRows;
         if (name === 'api/resolve-confirm') {
+          if (failConfirmOnce) {
+            failConfirmOnce = false;
+            return r.fulfill({status:503,json:{ok:false,error:'稍后重试'}});
+          }
           obj.id = 'continued';
           taskRows = [{id:obj.id,kind:'extract',done:true,ok:false,needPassword:true,state:'waiting'}];
         }
         if (name === 'api/browse') browsed++;
-        if (name === 'api/vault') obj.items = [{id:'ref',label:'常用'}];
+        if (name === 'api/vault') {
+          const body = r.request().postDataJSON() || {};
+          const action = body.action || 'list';
+          vaultCalls.push(body);
+          if (action === 'reveal') {
+            const item = vaultDb.find(v => v.id === body.id);
+            if (!item) return r.fulfill({status:404,json:{ok:false,error:'密码条目已失效'}});
+            return r.fulfill({json:{ok:true,password:item.password,encoding:item.encoding}});
+          }
+          if (action === 'match') {
+            const enc = vaultEnc(body.encoding);
+            const item = vaultDb.find(v => v.password === body.password && vaultEnc(v.encoding) === enc);
+            return r.fulfill({json:{ok:true,item:item ? {id:item.id,label:item.label,encoding:item.encoding} : null}});
+          }
+          if (action === 'save') {
+            const enc = vaultEnc(body.encoding);
+            const existed = vaultDb.some(v => v.password === body.password && vaultEnc(v.encoding) === enc);
+            if (!existed) vaultDb.push({id:'v' + vaultDb.length,label:body.label || '未命名',
+              password:body.password,encoding:enc});
+            return r.fulfill({json:{ok:true,existed,capacity:200,
+              items:vaultDb.map(({id,label,encoding}) => ({id,label,encoding}))}});
+          }
+          if (action === 'update') {
+            const item = vaultDb.find(v => v.id === body.id);
+            if (!item) return r.fulfill({status:400,json:{ok:false,error:'没有找到要修改的密码条目'}});
+            item.password = body.password;
+            item.label = body.label || '未命名';
+            item.encoding = vaultEnc(body.encoding !== undefined ? body.encoding : item.encoding);
+            for (let i = vaultDb.length - 1; i >= 0; i--) {
+              const other = vaultDb[i];
+              if (other !== item && other.password === item.password &&
+                  vaultEnc(other.encoding) === item.encoding) vaultDb.splice(i,1);
+            }
+            return r.fulfill({json:{ok:true,capacity:200,
+              items:vaultDb.map(({id,label,encoding}) => ({id,label,encoding}))}});
+          }
+          if (action === 'delete') {
+            const i = vaultDb.findIndex(v => v.id === body.id);
+            if (i >= 0) vaultDb.splice(i,1);
+            return r.fulfill({json:{ok:true,capacity:200,
+              items:vaultDb.map(({id,label,encoding}) => ({id,label,encoding}))}});
+          }
+          return r.fulfill({json:{ok:true,capacity:200,existed:false,
+            items:vaultDb.map(({id,label,encoding}) => ({id,label,encoding}))}});
+        }
         if (name === 'api/settings') {
-          if (rejectStyle) return r.fulfill({status:400,json:{ok:false,error:'拒绝修改'}});
+          for (const key of ['navStyle','uiStyle']) assert(!(key in r.request().postDataJSON()));
           Object.assign(settings,r.request().postDataJSON());
           obj.settings = settings;
         }
@@ -101,19 +171,37 @@ const path = require('node:path');
         }
         return r.fulfill({json:obj});
       }
-      if (name === 'host.html') return r.fulfill({contentType:'text/html',
-        body:'<iframe name="app" src="index.html?startup&slowHost&mobileHost=1"></iframe>'});
+      if (name === 'index.html' && moduleGate) {
+        // 使用独立模块地址，防止 WebKit 直接使用上一页已解析的模块。
+        const html = require('node:fs').readFileSync('src/index.html','utf8');
+        return r.fulfill({contentType:'text/html', body:html.replaceAll('"app.js"',`"app.js?held=${++heldVersion}"`)
+          .replaceAll('"style.css"',`"style.css?held=${heldVersion}"`)});
+      }
+      if (name === 'app.js' && url.searchParams.has('held')) await moduleGate;
+      if (name === 'style.css' && url.searchParams.has('held')) await styleGate;
+      if (name === 'host.html') {
+        const background = url.searchParams.has('dark') ? '#101827' :
+          url.searchParams.has('light') ? '#f2f5fb' : url.searchParams.has('clear') ? 'transparent' : '#ff0044';
+        const overlay = url.searchParams.has('overlay') ? 'rgba(255,255,255,.65)' : 'transparent';
+        const scheme = url.searchParams.has('darkScheme') ? 'dark' : 'light';
+        return r.fulfill({contentType:'text/html',
+          body:'<!doctype html><style>body{margin:0;background:' + background + '}main{background:' + overlay +
+            '}iframe{display:block;border:0;width:100vw;height:100vh;color-scheme:' + scheme + '}</style>' +
+            '<main><div><iframe name="app" ' + (moduleGate ? 'data-src' : 'src') +
+            '="index.html?startup&slowHost&mobileHost=1"></iframe></div></main>'});
+      }
       if (name === 'vendor/trimjs.js') return r.fulfill({
         contentType:'application/javascript',
         body:`export class TrimApp {
           isWeb = !location.search.includes('mobileHost');
+          async ready(){ this.isStandaloneWeb = location.search.includes('standalone') }
           getPlatformConfig(){
             window.themeReads = (window.themeReads || 0)+1;
             if (location.search.includes('noHost')) throw Error('unavailable');
             if (location.search.includes('slowHost')) return new Promise(resolve => (window.reads ||= []).push(resolve));
             return {theme:window.mode||'dark'};
           }
-          $on(e,f){ if(!this.isWeb) throw Error('mobile'); if(e==='os/theme') window.change=f }
+          $on(e,f){ window.subscribed=true; if(!this.isWeb) throw Error('mobile'); if(e==='os/theme') window.change=f }
           async openFileManager(path){
             (window.openedFolders ||= []).push(path);
             if (window.refuseFolder) return {code:1,msg:'目录已移动'};
@@ -134,11 +222,13 @@ const path = require('node:path');
           }
           async pickSharedFile(opts){
             if ('directory' in opts) throw Error('host decides directory');
+            if (window.pickResult) return window.pickResult;
             for (const p of window.pick) await window.authorize(p,true,'shared');
             return {code:0,data:window.pick};
           }
           async pickUserFile(opts){
             if (window.legacy) throw Error('pickUserFile requires appApi >= v1.0');
+            if (window.pickResult) return window.pickResult;
             if (!window.pick) throw {msg:'Cancelled'};
             window.options = opts;
             for (const p of window.pick) {
@@ -170,44 +260,275 @@ const path = require('node:path');
     configGate = new Promise(resolve => { releaseConfig = resolve; });
     await page.goto('http://yuzip.test/index.html?startup&mobileHost=1');
     await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
-    assert(await page.isHidden('#tab-extract'));
+    await initial(['dark','flat','flat','flat']);
+    assert(await page.locator('#panel-extract[inert]').count());
+    await page.click('#tab-settings');
+    await page.click('.appearance .fold');
+    assert.match(await page.innerText('#appearance-note'),/当前浏览器.*其他浏览器或设备/);
+    await page.click('#pref-navStyle button[data-value="glass"]');
     releaseConfig();
     configGate = null;
-    await initial(['dark','flat','glass','glass']);
+    await page.waitForSelector('#config-status',{state:'hidden'});
+    // 打开前端即预热密码库与授权列表，首次进入设置页前按钮、计数和列表高度已就绪。
+    await page.waitForSelector('#grant-add:enabled');
+    assert.equal(await page.textContent('#grant-count'),'1 个已授权目录');
+    await page.waitForFunction(() => document.getElementById('vault-count').textContent === '1 / 200');
+    assert.equal(await page.locator('#vault-list .vault-row').count(),1);
+    assert.equal(await page.getAttribute('html','data-nav-style'),'glass');
+    assert.equal(await page.getAttribute('html','data-ui-style'),'glass');
+    assert(await page.isVisible('#pref-uiStyle'));
+    await page.click('#pref-navStyle button[data-value="flat"]');
+    await page.click('.appearance .fold');
     await page.setViewportSize({width:1280,height:800});
     await page.goto('http://yuzip.test/index.html?startup&slowHost');
     await page.waitForFunction(() => window.reads?.length && document.documentElement.dataset.uiStyle === 'glass');
-    assert(await page.isHidden('#tab-extract'));
+    await initial(['dark','flat','glass','flat']);
     await page.evaluate(() => {
       window.change('dark');
       window.reads.forEach(resolve => resolve({theme:'light'}));
     });
-    await initial(['dark','flat','glass','flat']);
+    assert.equal(await page.getAttribute('html','data-theme'),'dark');
     await page.evaluate(() => localStorage.setItem('com.yu.yuzip.theme','dark'));
     settings.navStyle = 'glass';
     settings.uiStyle = 'flat';
     await page.goto('http://yuzip.test/index.html?startup&slowHost');
-    await initial(['dark','glass','flat','glass']);
+    await initial(['dark','flat','glass','flat']);
     assert.equal(await page.evaluate(() => window.themeReads || 0),0);
     await page.evaluate(() => localStorage.removeItem('com.yu.yuzip.theme'));
-    // 嵌入窗口的桥接超时也要显示界面；等到返回时仍以飞牛为准。
+    // 模块下载期间采样真正的 iframe 画布。透明 CSS 在内外 color-scheme 不同时仍可能被补成黑白底。
+    const startupPixel = async () => {
+      const shot = (await page.screenshot({clip:{x:7,y:7,width:3,height:3}})).toString('base64');
+      return page.evaluate(async encoded => {
+        const img = new Image();
+        img.src = 'data:image/png;base64,' + encoded;
+        await img.decode();
+        const ctx = document.createElement('canvas').getContext('2d');
+        ctx.drawImage(img,0,0);
+        const [r,g,b] = ctx.getImageData(1,1,1,1).data;
+        return [r,g,b];
+      }, shot);
+    };
+    await page.setViewportSize({width:390,height:844});
+    let releaseModule;
+    moduleGate = new Promise(resolve => { releaseModule = resolve; });
+    await page.emulateMedia({colorScheme:'dark'});
+    // 先等宿主页加载完再启动 iframe，避免 WebKit 截图等待被暂停的子页面加载。
+    await page.goto('http://yuzip.test/host.html');
+    await page.locator('iframe').evaluate(el => { el.src = el.dataset.src; });
+    await page.waitForFunction(() => {
+      const doc = document.querySelector('iframe')?.contentDocument;
+      return doc?.documentElement?.dataset.starting === 'frame' && !!doc.querySelector('link[rel=stylesheet]')?.sheet;
+    });
+    const [r,g,b] = await startupPixel();
+    assert(r > 230 && g < 30 && b < 100, '启动画布遮挡了飞牛背景');
+    releaseModule();
+    moduleGate = null;
+    await page.frame({name:'app'}).waitForFunction(() => !!window.firstFrame);
+    // 宿主与固定主题相反。分别暂停样式、主模块，核对实际画布而非只看 data-theme。
+    for (const [theme, style, rgb, scriptFirst] of [
+      ['light','flat',[244,246,250]], ['dark','flat',[11,18,32]],
+      ['light','glass',[230,240,255]], ['dark','glass',[11,20,40]],
+      ['dark','flat',[11,18,32],true]
+    ]) {
+      let releaseStyle;
+      styleGate = new Promise(resolve => { releaseStyle = resolve; });
+      moduleGate = new Promise(resolve => { releaseModule = resolve; });
+      try {
+        const darkHost = theme === 'light';
+        await page.emulateMedia({colorScheme:darkHost ? 'dark' : 'light'});
+        await page.goto('http://yuzip.test/host.html?' + (darkHost ? 'dark&darkScheme' : 'light'));
+        await page.evaluate(([theme,style]) => {
+          localStorage.setItem('com.yu.yuzip.theme',theme);
+          localStorage.setItem('com.yu.yuzip.uiStyle',style);
+          const frame = document.querySelector('iframe');
+          frame.src = frame.dataset.src;
+        },[theme,style]);
+        await page.waitForFunction(() => !!document.querySelector('iframe').contentDocument?.querySelector('link[rel=stylesheet]'));
+        if (scriptFirst) {
+          const downloaded = page.waitForResponse(response => response.url().includes('/app.js?held='));
+          releaseModule();
+          await (await downloaded).finished();
+        }
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        assert.deepEqual(await startupPixel(),rgb,theme + '/' + style + ' 样式下载时露出了飞牛背景');
+        assert.equal(await page.frame({name:'app'}).getAttribute('html','data-starting'),'frame');
+        releaseStyle();
+        await page.waitForFunction(() => !!document.querySelector('iframe').contentDocument?.querySelector('link[rel=stylesheet]')?.sheet);
+        const styled = await startupPixel();
+        assert.equal(styled[1] < 128,theme === 'dark','主脚本下载期间应保持固定主题');
+        releaseModule();
+        const app = page.frame({name:'app'});
+        await app.waitForFunction(() => !!window.firstFrame);
+        assert.equal(await app.evaluate(() => window.firstFrame[0]),theme);
+        assert.equal(await app.evaluate(() => window.themeReads || 0),0);
+        assert.deepEqual(await startupPixel(),styled,'显示正文时底色发生变化');
+      } finally {
+        releaseStyle();
+        releaseModule();
+        styleGate = moduleGate = null;
+      }
+    }
+    await page.evaluate(() => {
+      localStorage.removeItem('com.yu.yuzip.theme');
+      localStorage.setItem('com.yu.yuzip.uiStyle','glass');
+    });
+    console.log('PASS fixed themes over opposite host backgrounds while CSS and JS are loading');
+    for (const theme of ['light','light','dark','dark']) {
+      // 设备、iframe 配色声明故意与底色相反。飞牛未响应时就应显示正确的第一帧。
+      await page.emulateMedia({colorScheme:theme === 'dark' ? 'light' : 'dark'});
+      const previous = await page.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme'));
+      await page.goto('http://yuzip.test/host.html?' + (theme === 'dark' ? 'dark' : 'light&darkScheme'));
+      const app = page.frame({name:'app'});
+      await app.waitForFunction(() => window.reads?.length);
+      assert(await app.isVisible('#theme-toggle'), '等待飞牛主题时应能操作界面');
+      await app.waitForFunction(() => !!window.firstFrame);
+      assert.deepEqual(await app.evaluate(() => window.firstFrame),[theme,'flat','glass','glass']);
+      assert.equal(await app.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme')),previous);
+      await app.evaluate(theme => window.reads.forEach(resolve => resolve({theme})),theme);
+      assert.equal(await app.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme')),theme);
+    }
+    for (const [query,expected] of [['dark&overlay&darkScheme','light'],['clear','light'],['clear&darkScheme','dark']]) {
+      await page.goto('http://yuzip.test/host.html?' + query);
+      const app = page.frame({name:'app'});
+      await app.waitForFunction(() => !!window.firstFrame);
+      assert.equal(await app.evaluate(() => window.firstFrame[0]),expected,query);
+    }
+    console.log('PASS nonblocking first frame, outer backgrounds, translucent layers, scheme fallback and repeated opens');
+    // 飞牛桌面的底板和内容区是兄弟节点。根节点的 class、其他窗口、设备和缓存都可能不匹配。
+    let desktop;
+    await page.route('http://yuzip.test/fnos.html', r => r.fulfill({contentType:'text/html',body:desktop}));
+    for (const [width, mode, plate, expected] of [
+      [1280,'dark','#fff','dark'], [390,'light','#0c0c0d','light'],
+      // 浅色桌面移除 theme-mode。底板样式未生效或节点尚未挂载时，旧的深色缓存也不能盖过它。
+      [1280,'','transparent','light'], [390,'',null,'light'], [1280,'dark','transparent','dark'],
+      [1280,'','#0c0c0d','dark'], [390,'auto','#fff','light'],
+      [390,'','color(srgb 0 0 0)','dark'], [1280,'','oklch(1 0 0)','light']
+    ]) {
+      const other = expected === 'dark' ? 'light' : 'dark';
+      const wrong = other === 'dark' ? '#000' : '#fff';
+      await page.setViewportSize({width,height:800});
+      await page.emulateMedia({colorScheme:other});
+      await page.evaluate(value => localStorage.setItem('com.yu.yuzip.hostTheme',value),other);
+      desktop = `<!doctype html><html class="${other}"><style>
+        body{margin:0;background:${wrong}}
+        .trim-ui__app-layout--window{position:relative;isolation:isolate}
+        .trim-ui__app-layout--background{position:absolute;inset:0;z-index:-1}
+        iframe{display:block;width:100vw;height:100vh;border:0}
+        </style><body ${mode ? 'theme-mode="'+mode+'"' : ''}>
+        <div class="trim-ui__app-layout--window">
+          <div class="trim-ui__app-layout--background" style="background:${wrong}"></div>
+        </div>
+        <div class="trim-ui__app-layout--window">
+          ${plate === null ? '' : `<div class="trim-ui__app-layout--background" style="background:${plate}"></div>`}
+          <div class="trim-ui__app-layout--body-active"><div>
+            <iframe name="app" src="index.html?startup&slowHost${width < 640 ? '&mobileHost=1' : ''}"></iframe>
+          </div></div>
+        </div>`;
+      let releaseFn;
+      moduleGate = new Promise(resolve => { releaseFn = resolve; });
+      await page.goto('http://yuzip.test/fnos.html',{waitUntil:'commit'});
+      await page.waitForFunction(() => document.querySelector('iframe')?.contentDocument?.documentElement?.dataset.starting === 'frame');
+      const app = page.frame({name:'app'});
+      // 模块与外部样式未就绪时，透明 iframe 保持 normal，不跟随系统深色补黑底或跟随系统浅色补白底。
+      await app.waitForFunction(() => !!document.querySelector('link[rel=stylesheet]')?.sheet);
+      assert.equal(await app.evaluate(() => getComputedStyle(document.documentElement).colorScheme),'normal',
+        [width,mode,plate,'启动画布'].join(' '));
+      releaseFn();
+      moduleGate = null;
+      await app.waitForFunction(() => !!window.firstFrame && window.reads?.length);
+      assert.equal(await app.evaluate(() => window.firstFrame[0]),expected,[width,mode,plate].join(' '));
+      assert.equal(await app.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme')),other);
+      await app.evaluate(theme => window.reads.forEach(resolve => resolve({theme})),other);
+      await app.waitForFunction(theme => document.documentElement.dataset.theme === theme,other);
+    }
+    console.log('PASS fnOS body theme, window-specific sibling backdrop, modern CSS colors and SDK correction');
+    await page.setViewportSize({width:390,height:844});
+    // 普通手机嵌入页没有桌面窗口。桌面有未知主题值时也不能把它当成移除了属性。
+    await page.evaluate(() => localStorage.setItem('com.yu.yuzip.hostTheme','dark'));
+    for (const [body, wrapper] of [['',''], ['theme-mode="auto"','trim-ui__app-layout--window']]) {
+      desktop = `<!doctype html><body ${body}><div class="${wrapper}">
+        <iframe name="app" src="index.html?startup&mobileHost=1&slowHost"></iframe></div></body>`;
+      await page.goto('http://yuzip.test/fnos.html');
+      const app = page.frame({name:'app'});
+      await app.waitForFunction(() => !!window.firstFrame && window.reads?.length);
+      assert.equal(await app.evaluate(() => window.firstFrame[0]),'dark','应保留已确认的深色主题');
+    }
+    console.log('PASS fnOS light fallback with missing styles, mobile cache and unknown theme values');
+    // 独立 WebView 没有 frameElement。分别暂停脚本和 SDK，检查加载中、第一帧和最终确认的主题。
+    for (const cached of ['dark','light']) {
+      const actual = cached === 'dark' ? 'light' : 'dark';
+      await page.emulateMedia({colorScheme:actual});
+      await page.evaluate(value => localStorage.setItem('com.yu.yuzip.hostTheme',value),cached);
+      moduleGate = new Promise(resolve => { releaseModule = resolve; });
+      await page.goto('http://yuzip.test/index.html?startup&mobileHost=1&slowHost',{waitUntil:'commit'});
+      await page.waitForFunction(() => document.querySelector('link[rel=stylesheet]')?.sheet &&
+        document.documentElement.dataset.starting === 'window');
+      assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme),cached);
+      releaseModule();
+      moduleGate = null;
+      await initial([cached,'flat','glass','glass']);
+      await page.evaluate(theme => window.reads.forEach(resolve => resolve({theme})),actual);
+      await page.waitForFunction(theme => document.documentElement.dataset.theme === theme,actual);
+      assert.equal(await page.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme')),actual);
+    }
+    await page.route('http://other.test/mobile.html', r => r.fulfill({contentType:'text/html',
+      body:'<body theme-mode="dark"><iframe name="app" src="http://yuzip.test/index.html?startup&mobileHost=1&slowHost"></iframe>'}));
+    await page.goto('http://other.test/mobile.html');
+    const isolated = page.frame({name:'app'});
+    await isolated.waitForFunction(() => !!window.firstFrame && window.reads?.length);
+    assert(await isolated.evaluate(() => window.parent !== window &&
+      !document.documentElement.style.getPropertyValue('--frame-scheme')));
+    await isolated.evaluate(() => window.reads.forEach(resolve => resolve({theme:'dark'})));
+    await isolated.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
+    console.log('PASS standalone mobile startup, slow SDK and cross-origin iframe');
+    await page.goto('http://yuzip.test/index.html?startup&standalone&noHost');
+    await page.waitForFunction(() => !!window.firstFrame);
+    assert.equal(await page.evaluate(() => !!window.subscribed),false,'独立网页不能订阅宿主事件');
+    // 外层为红色，只用于首帧；飞牛返回浅色时以飞牛为准。
     await page.goto('http://yuzip.test/host.html');
     const frame = page.frame({name:'app'});
     await frame.waitForFunction(() => window.reads?.length);
-    assert.equal(await frame.getAttribute('html','data-starting'),'frame');
-    assert(await frame.isHidden('#theme-toggle'));
     await frame.waitForFunction(() => !!window.firstFrame);
-    assert.deepEqual(await frame.evaluate(() => window.firstFrame),['dark','glass','flat','flat']);
+    assert.deepEqual(await frame.evaluate(() => window.firstFrame),['dark','flat','glass','glass']);
     await frame.evaluate(() => window.reads.forEach(resolve => resolve({theme:'light'})));
     await frame.waitForFunction(() => document.documentElement.dataset.theme === 'light');
+    // 真正采样 iframe 右侧像素，透明预留区会漏出宿主页的红色背景。
+    await page.setViewportSize({width:960,height:900});
+    await frame.click('#tab-tasks');
+    for (const ui of ['flat','glass']) {
+      await frame.evaluate(style => { document.documentElement.dataset.uiStyle = style; }, ui);
+      const shot = (await page.screenshot({clip:{x:957,y:400,width:3,height:64}})).toString('base64');
+      const leaks = await page.evaluate(async encoded => {
+        const img = new Image();
+        img.src = 'data:image/png;base64,' + encoded;
+        await img.decode();
+        const ctx = document.createElement('canvas').getContext('2d');
+        ctx.drawImage(img,0,0);
+        const data = ctx.getImageData(0,0,3,64).data;
+        return data.some((v,i) => i%4 === 0 && v > 230 && data[i+1] < 30 && data[i+2] < 100);
+      },shot);
+      assert.equal(leaks,false,'预留区域露出宿主背景 ' + ui);
+    }
     failConfig = true;
+    const readsBefore = [configReads,rootReads];
     await page.goto('http://yuzip.test/index.html?startup&noHost');
-    await initial(['light','flat','flat','flat']);
+    await initial(['light','flat','glass','flat']);
+    await page.waitForSelector('#config-retry:visible');
+    assert(await page.locator('#panel-extract[inert]').count());
     failConfig = false;
+    settings.navStyle = 'glass';
+    settings.uiStyle = 'flat';
+    settings.foldedSettings = 24;
+    await page.click('#config-retry');
+    await page.waitForSelector('#panel-extract:not([inert])');
+    assert.deepEqual([configReads,rootReads],[readsBefore[0]+2,readsBefore[1]]);
+    assert.equal(await page.getAttribute('html','data-ui-style'),'glass');
+    assert.equal(await page.getAttribute('html','data-nav-style'),'flat');
+    await page.evaluate(() => localStorage.clear());
     delete settings.navStyle;
     delete settings.uiStyle;
     await page.setViewportSize({width:390,height:844});
-    console.log('PASS first visible frame with slow config, stale host reply, fixed mode and failed APIs');
+    console.log('PASS static first frame, slow/failed config, retry, migration, browser styles, theme and iframe gutter');
     await page.goto('http://yuzip.test/index.html',{waitUntil:'networkidle'});
     const mode = () => page.locator('html').getAttribute('data-theme');
     assert.equal(await mode(),'dark');
@@ -236,17 +557,27 @@ const path = require('node:path');
     // 保留 Chromium 的传统滚动条，比较短任务页和长设置页的布局。
     for (const width of [1366,960,641,390]) {
       await page.setViewportSize({width,height:800});
+      // WebKit 改窗口后可能在两个动画帧之后仍沿用旧的 vw。等扁平导航适配新视口，
+      // 然后在同一次 evaluate 内连续切页，仍逐项精确比较每次切页后的几何位置。
+      await page.waitForFunction(w => innerWidth === w &&
+        Math.abs(document.querySelector('.tabs').getBoundingClientRect().width -
+          (w > 640 ? Math.min(360, w / 2) : w)) < 1, width);
       const positions = await page.evaluate(() => ['tasks','settings','tasks'].map(tab => {
         document.getElementById('tab-' + tab).click();
         const geometry = ['.tabs','main','#theme-toggle'].flatMap(selector => {
           const rect = document.querySelector(selector).getBoundingClientRect();
           return [rect.left, rect.width];
         });
-        return {overflow:document.documentElement.scrollHeight > innerHeight,geometry};
+        return {overflow:document.body.scrollHeight > document.body.clientHeight,geometry};
       }));
       assert.deepEqual(positions.map(p => p.overflow),[false,true,false], '须覆盖长短两种页面');
       for (const p of positions.slice(1)) assert.deepEqual(p.geometry,positions[0].geometry,'切页布局偏移 ' + width);
     }
+    await page.click('#tab-settings');
+    await page.evaluate(() => { document.body.scrollTop = 420; });
+    assert(await page.evaluate(() => document.body.scrollTop > 0));
+    await page.evaluate(() => document.getElementById('tab-extract').click());
+    await page.waitForFunction(() => document.body.scrollTop === 0);
     console.log('PASS stable navigation and content across short and scrolling tabs');
     await page.click('#tab-settings');
     assert.equal(await page.locator('#panel-settings .fold').count(),6);
@@ -260,10 +591,27 @@ const path = require('node:path');
       return [nav.content !== 'none', card.backgroundImage !== 'none'];
     });
     assert.deepEqual(await appearance(), [false,false]);
+    // 外观风格用分段按钮直接切换，不再使用原生下拉。
+    assert.equal(await page.locator('.appearance select').count(),0);
+    assert.equal(await page.getAttribute('#pref-navStyle button[data-value="flat"]','aria-pressed'),'true');
+    assert.equal(await page.getAttribute('#pref-uiStyle button[data-value="flat"]','aria-pressed'),'true');
+    // 自动尝试密码提示不再写死密码库按 UTF-8 尝试。
+    assert.doesNotMatch(await page.innerText('#panel-settings'),/密码库里的密码按 UTF-8 尝试/);
+    assert.match(await page.innerText('#panel-settings'),/密码库里的密码按各自保存的编码尝试/);
+    // 浅色扁平风格主按钮悬浮保持蓝底白字，不能变白。
+    await page.hover('#btn-vault-add');
+    const primaryHover = await page.locator('#btn-vault-add').evaluate(el => {
+      const cs = getComputedStyle(el);
+      const m = cs.backgroundColor.match(/\d+/g).map(Number);
+      return {bg:cs.backgroundColor,color:cs.color,lum:0.299*m[0]+0.587*m[1]+0.114*m[2]};
+    });
+    assert(primaryHover.lum < 180,'主按钮悬浮不应变白：' + JSON.stringify(primaryHover));
+    assert.equal(primaryHover.color,'rgb(255, 255, 255)');
+    await page.mouse.move(1,1);
     for (const [nav,ui] of [['glass','flat'],['glass','glass'],['flat','glass'],['flat','flat']]) {
-      await page.selectOption('#pref-navStyle',nav);
-      await page.selectOption('#pref-uiStyle',ui);
-      await page.waitForFunction(() => document.querySelector('#appearance-state').textContent === '已保存');
+      await page.click(`#pref-navStyle button[data-value="${nav}"]`);
+      await page.click(`#pref-uiStyle button[data-value="${ui}"]`);
+      await page.waitForFunction(() => document.querySelector('#appearance-state').textContent.includes('已保存在此浏览器'));
       for (const theme of ['light','dark']) {
         await page.mouse.move(1,1);
         await page.evaluate(theme => window.change(theme),theme);
@@ -271,6 +619,18 @@ const path = require('node:path');
           await page.setViewportSize({width,height:800});
           await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
           assert.deepEqual(await appearance(),[nav === 'glass',ui === 'glass']);
+          const topbarFrame = await page.evaluate(() => {
+            const tb = document.querySelector('.topbar');
+            const pseudo = getComputedStyle(tb, '::before');
+            const cs = getComputedStyle(tb);
+            return {content: pseudo.content, image: pseudo.backgroundImage,
+              bg: cs.backgroundColor, filter: cs.backdropFilter || cs.webkitBackdropFilter};
+          });
+          if (nav === 'flat' && ui === 'glass') {
+            assert.equal(topbarFrame.content,'none','玻璃整体+扁平导航不应有顶栏伪元素背景框');
+            assert.equal(topbarFrame.bg,'rgba(0, 0, 0, 0)','玻璃整体+扁平导航顶栏应透明');
+            assert(!topbarFrame.filter || topbarFrame.filter === 'none','顶栏不应有模糊滤镜');
+          }
           const button = await page.evaluate(() => {
             const style = getComputedStyle(document.querySelector('#theme-toggle'));
             return [style.borderRadius,style.color,style.backgroundColor,style.backgroundImage,
@@ -289,29 +649,35 @@ const path = require('node:path');
           const geom = await page.evaluate(() => {
             const bar = document.querySelector('.tabs').getBoundingClientRect();
             const toggle = document.querySelector('#theme-toggle').getBoundingClientRect();
-            return [document.documentElement.scrollWidth <= document.body.clientWidth,
+            return [document.body.scrollWidth <= document.body.clientWidth && document.documentElement.scrollWidth <= innerWidth,
               innerWidth <= 640 ? bar.top > toggle.bottom : bar.right <= toggle.left,
-              innerWidth > 640 || bar.width === document.body.clientWidth];
+              innerWidth > 640 || bar.width === innerWidth];
           });
           assert.deepEqual(geom,[true,true,width > 640 || nav === 'flat'],[width,theme,nav,ui].join(' '));
         }
       }
     }
-    await page.selectOption('#pref-navStyle','glass');
-    await page.waitForFunction(() => document.querySelector('#appearance-state').textContent === '已保存');
+    await page.click('#pref-navStyle button[data-value="glass"]');
+    await page.waitForFunction(() => document.querySelector('#appearance-state').textContent.includes('已保存在此浏览器'));
     await page.reload({waitUntil:'networkidle'});
     assert.deepEqual(await appearance(),[true,false]);
     await page.click('#tab-settings');
-    rejectStyle = true;
-    await page.selectOption('#pref-uiStyle','glass');
+    await page.evaluate(() => {
+      window.saveItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function(key,value) {
+        if (key === 'com.yu.yuzip.uiStyle') throw Error('storage unavailable');
+        return window.saveItem.call(this,key,value);
+      };
+    });
+    await page.click('#pref-uiStyle button[data-value="glass"]');
     await page.waitForFunction(() => document.querySelector('#appearance-state').textContent.includes('失败'));
-    assert.deepEqual(await appearance(),[true,false]);
-    rejectStyle = false;
+    assert.deepEqual(await appearance(),[true,true]);
+    await page.evaluate(() => { Storage.prototype.setItem = window.saveItem; });
     await page.click('.appearance .fold');
     assert(await page.isVisible('#retry-uiStyle'));
     await page.click('#retry-uiStyle');
     await page.click('.appearance .fold');
-    await page.waitForFunction(() => document.querySelector('#appearance-state').textContent === '已保存');
+    await page.waitForFunction(() => document.querySelector('#appearance-state').textContent.includes('已保存在此浏览器'));
     await page.selectOption('#pref-defaultFormat','zip');
     await page.waitForFunction(() => document.querySelector('#defaults-state').textContent.includes('已保存'));
     await page.locator('#panel-settings .fold').evaluateAll(buttons => buttons.forEach(b=>b.click()));
@@ -321,7 +687,7 @@ const path = require('node:path');
     for (const width of [320,360,390,430,640,641,768,1024,1366]) {
       await page.setViewportSize({width,height:800});
       const geometry = await page.evaluate(() => ({
-        overflow:document.documentElement.scrollWidth-document.body.clientWidth,
+        overflow:document.body.scrollWidth-document.body.clientWidth,
         rows:new Set([...document.querySelectorAll('.tab')].map(t=>t.offsetTop)).size,
         hints:[...document.querySelectorAll('#panel-settings .card-head small')].filter(el=>el.offsetHeight).length
       }));
@@ -381,6 +747,7 @@ const path = require('node:path');
     assert.deepEqual(submitted.selection,{id:'page-ref',ids:[200,3100],exclude:true});
     await page.click('#tab-tasks');
     await page.click('#restore-list button');
+    await checkConfirmation('核对恢复清单','恢复旧文件');
     assert.equal(recovered,false);
     await page.click('#size-confirm-ok');
     await page.waitForSelector('#alert-modal:not([hidden])');
@@ -392,11 +759,15 @@ const path = require('node:path');
     await page.addInitScript(() => {
       Object.defineProperty(navigator,'userAgent',{value:'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148'});
     });
+    // 明确从浅色切换到深色，独立于前面的首屏用例最终使用的设备外观。
+    await page.emulateMedia({colorScheme:'light'});
     await page.goto('http://yuzip.test/index.html?mobileHost=1',{waitUntil:'networkidle'});
     assert.equal(await mode(),'dark');
-    await page.evaluate(() => { window.mode='light'; });
+    assert.equal(await page.evaluate(() => !!window.subscribed),false,'App 内嵌页不能订阅宿主事件');
+    const beforeSwitch = await page.evaluate(() => { window.mode='light'; return window.themeReads; });
     await page.emulateMedia({colorScheme:'dark'});
-    await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
+    await page.waitForFunction(before => window.themeReads > before &&
+      document.documentElement.dataset.theme === 'light',beforeSwitch);
     await page.emulateMedia({colorScheme:'light'});
     await page.emulateMedia({colorScheme:'dark'});
     await page.waitForTimeout(450);
@@ -428,6 +799,14 @@ const path = require('node:path');
     assert.deepEqual(asked,[]);
     assert.match(await page.textContent('#extract-chips'),/b.7z/);
     await pick('#btn-pick',[]);
+    // 真实 fnOS 选择器取消返回通用失败对象：静默取消，不弹报错，也不写入任何路径。
+    const chipsBeforeCancel = await page.textContent('#extract-chips');
+    await page.evaluate(() => { window.pickResult = {code:1,msg:'Operation failed',data:[]};
+      const t = document.getElementById('toast'); t.hidden = true; t.textContent = ''; });
+    await pick('#btn-pick',[]);
+    assert(await page.isHidden('#toast'),'取消选择器不应弹出报错');
+    assert.equal(await page.textContent('#extract-chips'),chipsBeforeCancel);
+    await page.evaluate(() => { window.pickResult = null; });
     await pick('#btn-pick',['/vol1/u/拒绝/no.zip']);
     await pick('#btn-pick',['/vol1/u/未确认/no.zip']);
     assert.deepEqual(asked,['/vol1/u/未确认']);
@@ -480,26 +859,80 @@ const path = require('node:path');
         !!(nodes[i-1].compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING));
     }));
     await page.click('.authorizations.folded .fold');
+    await page.waitForSelector('#grant-add:enabled');
+    // 切回设置时故意卡住列表。已确认的操作仍应可用，迟到的旧快照不能覆盖新增授权。
+    await page.click('#tab-tasks');
+    const beforeRefresh = grantLists;
+    let release;
+    const delayed = new Promise(resolve => { release = resolve; });
+    await page.route('**/api/authorizations', async route => {
+      await delayed;
+      await route.fulfill({json:{ok:true,available:false,items:[]}});
+    }, {times:1});
+    const refreshRequest = page.waitForRequest('**/api/authorizations');
+    await page.click('#tab-settings');
+    const old = await refreshRequest;
+    assert.equal(old.postDataJSON().action,'list');
+    assert(await page.isEnabled('#grant-add'),'切回设置不应临时禁用添加个人目录');
+    assert(await page.isEnabled('#grant-path'));
+    assert(await page.locator('#grant-list button').first().isEnabled());
+    await page.click('#tab-create');
+    await page.click('#tab-settings');
     const longPath = '/vol1/u/<a>'+'长目录'.repeat(40);
     await pick('#grant-add',[longPath]);
+    assert.equal(grantLists,beforeRefresh+1,'连续切回只复用在途请求，添加后必须重新核对');
+    const done = page.waitForResponse(response => response.request() === old);
+    release();
+    await (await done).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert(await page.isEnabled('#grant-add'));
     assert((await page.textContent('#grant-list')).includes(longPath));
     assert.equal(await page.locator('#grant-list a').count(),0);
     assert.equal(await page.locator('#grant-list button').count(),grants.size);
     assert(await page.isHidden('#grant-shared'));
+    // 最新列表明确不可用时必须收回操作能力，手动刷新后可恢复。
+    await page.route('**/api/authorizations', route =>
+      route.fulfill({json:{ok:true,available:false,items:[]}}), {times:1});
+    await page.click('#tab-extract');
+    await page.click('#tab-settings');
+    await page.waitForSelector('#grant-add:disabled');
+    assert(await page.isDisabled('#grant-path'));
+    console.log('PASS tab refresh preserves grants, coalesces reads, rejects stale snapshots and applies permission changes');
     admin = true;
     await page.click('#grant-refresh');
     await page.waitForSelector('#grant-shared:visible');
+    // 设置页个人/共享授权取消同样静默恢复；带具体原因的失败仍要提示。
+    await page.evaluate(() => { window.pickResult = {code:1,msg:'Operation failed',data:[]};
+      const t = document.getElementById('toast'); t.hidden = true; t.textContent = ''; });
+    const grantCount = grants.size;
+    await page.click('#grant-add');
+    await page.waitForSelector('#grant-add:enabled');
+    assert(await page.isHidden('#toast'),'取消个人授权选择不应弹出报错');
+    assert.equal(await page.textContent('#grant-status'),'');
+    assert.equal(grants.size,grantCount);
+    await page.click('#grant-shared');
+    await page.waitForSelector('#grant-shared:enabled');
+    assert(await page.isHidden('#toast'),'取消共享授权选择不应弹出报错');
+    assert.equal(grants.size,grantCount);
+    await page.evaluate(() => { window.pickResult = {code:1,msg:'目录不存在',data:[]}; });
+    await page.click('#grant-add');
+    await page.waitForSelector('#grant-add:enabled');
+    await page.waitForSelector('#toast:visible');
+    assert.equal(await page.textContent('#toast'),'目录不存在');
+    await page.evaluate(() => { window.pickResult = null; });
     await pick('#grant-shared',['/vol1/公共']);
     assert(shared.has('/vol1/公共'));
     await page.fill('#grant-path','/vol1/手动共享');
     await page.click('#grant-shared');
     await page.getByRole('button',{name:'撤销共享授权 /vol1/手动共享',exact:true}).click();
+    await checkConfirmation('撤销共享授权','撤销授权');
     await page.click('#size-confirm-ok');
     await page.waitForSelector('#grant-refresh:enabled');
     assert(!shared.has('/vol1/手动共享') && shared.has('/vol1/公共'));
-    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-document.body.clientWidth),0);
+    assert.equal(await page.evaluate(()=>document.body.scrollWidth-document.body.clientWidth),0);
     const revoke = page.getByRole('button',{name:'撤销授权 /vol1/u/abc',exact:true});
     await revoke.click();
+    await checkConfirmation('撤销个人授权','撤销授权');
     await page.click('#size-confirm-cancel');
     assert(grants.has('/vol1/u/abc'));
     await revoke.click();
@@ -593,6 +1026,37 @@ const path = require('node:path');
     }
     console.log('PASS desktop and mobile file manager, extract folder, archive parent and host refusal');
 
+    // 首次进入设置页不再因密码库/授权晚到而整体下移；批量解压时嵌套选项紧跟外层开关并同列排列。
+    await page.setViewportSize({width:1366,height:820});
+    await page.goto('http://yuzip.test/index.html',{waitUntil:'networkidle'});
+    await page.waitForFunction(() => document.getElementById('vault-count').textContent === '1 / 200' &&
+      !document.getElementById('grant-add').disabled);
+    await page.click('#tab-settings');
+    const top1 = await page.evaluate(() => document.querySelector('#panel-settings .authorizations').getBoundingClientRect().top);
+    await page.waitForTimeout(150);
+    const top2 = await page.evaluate(() => document.querySelector('#panel-settings .authorizations').getBoundingClientRect().top);
+    assert.equal(top1,top2,'首次进入设置页授权卡片不应跳变');
+    await page.click('#tab-extract');
+    await page.fill('#open-path','/vol1/u/批量/一.zip\n/vol1/u/批量/二.zip');
+    await page.waitForSelector('#list-card.batch-mode');
+    await page.check('#once-recursive');
+    await page.click('#once-nested summary');
+    const batchLayout = await page.evaluate(() => {
+      const rect = id => document.getElementById(id).getBoundingClientRect();
+      const recursive = document.getElementById('once-recursive').closest('label').getBoundingClientRect();
+      const nested = rect('once-nested'), keep = document.getElementById('once-keep').closest('label').getBoundingClientRect();
+      const policy = rect('policy');
+      return {recursive:[recursive.left,recursive.top,recursive.right,recursive.bottom],
+        nested:[nested.left,nested.top,nested.right,nested.bottom],
+        keep:[keep.left,keep.top,keep.right,keep.bottom], policyLeft:policy.left};
+    });
+    assert(Math.abs(batchLayout.nested[0] - batchLayout.recursive[0]) < 2,'嵌套设置应与解压内层压缩包同列');
+    assert(batchLayout.nested[1] >= batchLayout.recursive[3] - 1,'嵌套设置应紧跟在解压内层压缩包下方');
+    assert(Math.abs(batchLayout.keep[0] - batchLayout.recursive[0]) < 2,'保留原包开关应与嵌套设置同列');
+    assert(batchLayout.keep[1] >= batchLayout.nested[3] - 1,'保留原包开关应在嵌套设置之后');
+    assert(batchLayout.policyLeft < batchLayout.recursive[0],'普通字段与嵌套开关应分列');
+    console.log('PASS first settings open stays stable and batch nested options stay grouped');
+
     // 首刷无 jobParams 也要提示待处理任务，等待批次收尾的外包不能提前记为完成。
     const pending = {id:'outer',kind:'extract',title:'外包',done:true,ok:true,clearable:false,state:'settling'};
     const waiting = {kind:'extract',done:true,ok:false,state:'waiting'};
@@ -606,7 +1070,21 @@ const path = require('node:path');
     await page.waitForFunction(()=>document.querySelector('[data-id=outer] .task-status')?.textContent==='完成');
     assert.match(await page.textContent('#toast'),/任务完成.*外包/);
     taskRows = [{...waiting,id:'size',needConfirm:true,error:'体积超限'}];
+    recovered = false;
+    failConfirmOnce = true;
     await page.reload({waitUntil:'networkidle'});
+    await checkConfirmation('体积超限提醒','继续解压',true);
+    // 在超限窗口尚未关闭时排入普通确认，消息、按钮和说明都要随队列切换。
+    await page.locator('#restore-list button').evaluate(btn => btn.click());
+    await checkConfirmation('体积超限提醒','继续解压',true);
+    await Promise.all([page.waitForResponse('**/api/resolve-confirm'),page.click('#size-confirm-ok')]);
+    await checkConfirmation('核对恢复清单','恢复旧文件');
+    await page.click('#size-confirm-cancel');
+    assert.equal(recovered,false);
+    await page.click('#tab-tasks');
+    await page.click('[data-id=size] .task-confirm');
+    await checkConfirmation('体积超限提醒','继续解压',true);
+    console.log('PASS size warning isolated from recovery and permission confirmations, queue and retry');
     await page.click('#size-confirm-ok');
     await page.waitForSelector('#pwd-modal:visible');
     await page.click('#pwd-cancel');
@@ -619,6 +1097,174 @@ const path = require('node:path');
     await page.selectOption('#archive-fmt','7z');
     assert.match(await page.textContent('#pack-summary'),/加密并隐藏文件名/);
     console.log('PASS first-sync prompts, batch settlement, password after confirmation and encrypted summary');
+
+    // 密码库条目编码、密码弹窗显示模式中文输入与改编码联动。
+    vaultDb.push(
+      {id:'gbk',label:'GBK常用',password:'库密码',encoding:'gbk'},
+      {id:'cn-gbk',label:'中文GBK',password:'中文密码',encoding:'gbk'},
+    );
+    vaultCalls.length = 0;
+    await page.click('#tab-extract');
+    await page.goto('http://yuzip.test/index.html',{waitUntil:'networkidle'});
+    await page.waitForFunction(n => document.getElementById('vault-count').textContent === n + ' / 200',vaultDb.length);
+    if (await page.isVisible('#pwd-modal')) await page.click('#pwd-cancel');
+    await page.click('#tab-settings');
+    const vaultCard = page.locator('#panel-settings .card').filter({has:page.locator('#vault-list')});
+    if (await vaultCard.evaluate(el => el.classList.contains('folded'))) await vaultCard.locator('.fold').click();
+    const vaultRows = await page.locator('#vault-list .vault-row').allInnerTexts();
+    assert(vaultRows.some(t => t.includes('GBK常用') && t.includes('GBK')),'非 UTF-8 条目应显示编码标识');
+    await page.fill('#vault-pass','新增中文');
+    await page.selectOption('#vault-encoding','big5');
+    await page.fill('#vault-label','新增条');
+    await page.click('#btn-vault-add');
+    await page.waitForFunction(() => [...document.querySelectorAll('#vault-list .vault-row')].some(r => r.textContent.includes('新增条')));
+    assert.deepEqual(vaultCalls.find(c => c.action === 'save' && c.label === '新增条'),
+      {action:'save',password:'新增中文',label:'新增条',encoding:'big5'});
+    await page.locator('#vault-list .vault-row').filter({hasText:'新增条'}).locator('button[title="修改"]').click();
+    await page.waitForSelector('#vault-edit-modal:visible');
+    assert.equal(await page.inputValue('#vault-edit-encoding'),'big5');
+    await page.selectOption('#vault-edit-encoding','gb18030');
+    await page.click('#vault-edit-save');
+    await page.waitForFunction(() => document.getElementById('vault-edit-modal').hidden);
+    assert(vaultCalls.some(c => c.action === 'update' && c.label === '新增条' && c.encoding === 'gb18030'));
+
+    await page.click('#tab-extract');
+    await page.click('#btn-set-password');
+    await page.waitForSelector('#pwd-modal:visible');
+    await page.selectOption('#pwd-saved','gbk');
+    await page.waitForFunction(() => document.getElementById('pwd-encoding').value === 'gbk');
+    assert.equal(await page.inputValue('#pwd-input'),'');
+    await page.selectOption('#pwd-encoding','');
+    await page.waitForFunction(() => document.getElementById('pwd-saved').value === 'ref');
+    assert.equal(await page.inputValue('#pwd-input'),'');
+    await page.selectOption('#pwd-encoding','cp932');
+    await page.waitForFunction(() => document.getElementById('pwd-saved').value === '' &&
+      document.getElementById('pwd-input').value === '库密码');
+    assert.equal(await page.inputValue('#pwd-encoding'),'cp932');
+    assert(await page.isVisible('#pwd-save-wrap'));
+    await page.click('#pwd-show');
+    assert.equal(await page.getAttribute('#pwd-input','type'),'text');
+    await page.fill('#pwd-input','手动中文');
+    await page.evaluate(() => {
+      const el = document.getElementById('pwd-input');
+      el.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));
+      el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,isComposing:true}));
+    });
+    assert(await page.isVisible('#pwd-modal'),'输入法组词期间回车不应提交密码');
+    await page.evaluate(() => document.getElementById('pwd-input').dispatchEvent(new CompositionEvent('compositionend',{bubbles:true})));
+    await page.selectOption('#pwd-encoding','gbk');
+    await page.check('#pwd-save');
+    await page.click('#pwd-ok');
+    await page.waitForSelector('#pwd-modal',{state:'hidden'});
+    for (let i = 0; i < 80 && !vaultCalls.some(c => c.action === 'save' && c.password === '手动中文'); i++) {
+      await page.waitForTimeout(25);
+    }
+    const manualSave = vaultCalls.find(c => c.action === 'save' && c.password === '手动中文');
+    assert(manualSave && manualSave.encoding === 'gbk','手动密码写入密码库应携带弹窗编码');
+    console.log('PASS vault encoding, password modal encoding sync and visible Chinese input');
+
+    // 密码库默认时间命名、弹窗备注、自有确认框、统一显示按钮与回车不闪回。
+    const timePattern = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
+    const pwdInputs = ['#pwd-input','#vault-pass','#vault-edit-pass','#backup-pass'];
+    for (const id of pwdInputs) {
+      assert.equal(await page.getAttribute(id,'autocomplete'),'off',id + ' 不应触发浏览器保存/生成密码建议');
+      const btn = id.replace('-input','-show').replace('-pass','-pass-show');
+      assert(await page.locator(btn + ' svg').count(),id + ' 应始终带显示密码图标');
+    }
+    await page.click('#tab-settings');
+    const vaultCard2 = page.locator('#panel-settings .card').filter({has:page.locator('#vault-list')});
+    if (await vaultCard2.evaluate(el => el.classList.contains('folded'))) await vaultCard2.locator('.fold').click();
+    vaultCalls.length = 0;
+    const rowsBefore = await page.locator('#vault-list .vault-row').count();
+    // 密码库设置框带 X 清除按钮，与显示密码按钮同高。
+    assert(await page.isHidden('#vault-pass-clear'));
+    await page.fill('#vault-pass','待清除');
+    assert(await page.isVisible('#vault-pass-clear'));
+    const passShowBox = await page.locator('#vault-pass-show').boundingBox();
+    const passClearBox = await page.locator('#vault-pass-clear').boundingBox();
+    assert.equal(passClearBox.width,passShowBox.width,'密码库 X 与显示密码按钮宽度一致');
+    assert.equal(passClearBox.height,passShowBox.height,'密码库 X 与显示密码按钮高度一致');
+    assert.equal(passClearBox.y,passShowBox.y,'密码库 X 与显示密码按钮顶部对齐');
+    assert(passShowBox.x > passClearBox.x,'显示密码按钮应固定在右侧，X 在左侧');
+    await page.click('#vault-pass-clear');
+    assert.equal(await page.inputValue('#vault-pass'),'');
+    assert(await page.isHidden('#vault-pass-clear'));
+    await page.fill('#vault-pass','无备注密码');
+    await page.fill('#vault-label','');
+    await page.click('#btn-vault-add');
+    await page.waitForFunction(n => document.querySelectorAll('#vault-list .vault-row').length === n + 1, rowsBefore);
+    const noLabelSave = vaultCalls.find(c => c.action === 'save' && c.password === '无备注密码');
+    assert(noLabelSave && timePattern.test(noLabelSave.label),'密码库留空备注应按时间命名：' + JSON.stringify(noLabelSave));
+    const newRow = page.locator('#vault-list .vault-row').filter({hasText:noLabelSave.label}).last();
+    await newRow.locator('button[title="删除"]').click();
+    await page.waitForSelector('#size-confirm-modal:visible');
+    assert.equal(await page.textContent('#size-confirm-title'),'删除密码');
+    assert.equal(await page.textContent('#size-confirm-ok'),'删除');
+    await page.click('#size-confirm-cancel');
+    await page.waitForSelector('#size-confirm-modal',{state:'hidden'});
+    assert(!vaultCalls.some(c => c.action === 'delete'),'取消删除不应调用接口');
+    await newRow.locator('button[title="删除"]').click();
+    await page.waitForSelector('#size-confirm-modal:visible');
+    await page.click('#size-confirm-ok');
+    await page.waitForFunction(n => document.querySelectorAll('#vault-list .vault-row').length === n, rowsBefore);
+    assert(vaultCalls.some(c => c.action === 'delete'),'确认删除应调用接口');
+
+    await page.click('#tab-extract');
+    await page.click('#btn-set-password');
+    await page.waitForSelector('#pwd-modal:visible');
+    assert(await page.isHidden('#pwd-save-label-wrap'),'未勾选写入密码库时不显示备注框');
+    await page.check('#pwd-save');
+    assert(await page.isVisible('#pwd-save-label-wrap'),'勾选写入密码库时应提供备注框');
+    await page.fill('#pwd-input','备注密码');
+    await page.fill('#pwd-save-label','弹窗备注');
+    assert(await page.isVisible('#pwd-clear'));
+    const pwdClearBox = await page.locator('#pwd-clear').boundingBox();
+    const pwdShowBox = await page.locator('#pwd-show').boundingBox();
+    assert.equal(pwdClearBox.height,pwdShowBox.height,'密码弹窗 X 与明文按钮高度一致');
+    assert.equal(pwdClearBox.width,pwdShowBox.width,'密码弹窗 X 与明文按钮宽度一致');
+    assert(pwdShowBox.x > pwdClearBox.x,'密码弹窗明文按钮应在最右，X 在左');
+    const showBox = await page.locator('#pwd-show').boundingBox();
+    const showStyleBefore = await page.locator('#pwd-show').evaluate(el => getComputedStyle(el).backgroundColor);
+    await page.click('#pwd-show');
+    const showBox2 = await page.locator('#pwd-show').boundingBox();
+    assert.deepEqual(showBox2,showBox,'显示密码按钮切换时不应位移');
+    assert.equal(await page.getAttribute('#pwd-input','type'),'text');
+    assert.equal(await page.getAttribute('#pwd-show','aria-pressed'),'true');
+    assert.notEqual(await page.locator('#pwd-show').evaluate(el => getComputedStyle(el).backgroundColor),showStyleBefore,
+      '明文模式应有明显高亮区分');
+    assert(await page.locator('#pwd-show .eye-off').isVisible(),'明文模式应切换为划线图标');
+    vaultCalls.length = 0;
+    await page.click('#pwd-ok');
+    await page.waitForSelector('#pwd-modal',{state:'hidden'});
+    for (let i = 0; i < 80 && !vaultCalls.some(c => c.action === 'save' && c.password === '备注密码'); i++) {
+      await page.waitForTimeout(25);
+    }
+    const remarkSave = vaultCalls.find(c => c.action === 'save' && c.password === '备注密码');
+    assert(remarkSave && remarkSave.label === '弹窗备注','弹窗备注应随密码写入密码库');
+
+    // 密码框回车：关闭弹窗后不得被同一次回车再次激活触发按钮而闪回。
+    await page.click('#btn-set-password');
+    await page.waitForSelector('#pwd-modal:visible');
+    await page.fill('#pwd-input','回车密码');
+    await page.focus('#pwd-input');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('#pwd-modal',{state:'hidden'});
+    await page.waitForTimeout(180);
+    assert(await page.isHidden('#pwd-modal'),'回车确认后弹窗不应重新弹出');
+
+    // 备份口令弹窗同样带显示按钮且不走原生表单提交。
+    await page.evaluate(() => Object.defineProperty(window.crypto,'subtle',{value:{},configurable:true}));
+    await page.click('#tab-settings');
+    await page.click('#vault-export');
+    await page.waitForSelector('#backup-modal:visible');
+    assert(await page.locator('#backup-pass-show svg').isVisible());
+    await page.fill('#backup-pass','1234567890');
+    await page.click('#backup-pass-show');
+    assert.equal(await page.getAttribute('#backup-pass','type'),'text');
+    await page.click('#backup-cancel');
+    await page.waitForSelector('#backup-modal',{state:'hidden'});
+    console.log('PASS vault time labels, remark input, own confirm, toggle icons and Enter stability');
+
     assert.deepEqual(errors,[]);
     console.log('PASS four appearance combinations, reload, failed save, fnOS theme, cancel, vault, settings, 9 widths, keep original, 30k tree, paged search, selection, overwrite preview, recovery and mobile theme without event bus');
   } finally {

@@ -62,6 +62,19 @@ def _find_prefix_offset(path, signatures, limit):
     return -1
 
 
+def _zip_prefix_ok(f, size, prefix, cd_off, cd_size):
+    """确认 prefix 处是 ZIP 起始签名，且相对目录偏移落在文件内并指向目录项。"""
+    if not 0 <= prefix < size or prefix + cd_off + cd_size > size:
+        return False
+    f.seek(prefix)
+    if f.read(4) not in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
+        return False
+    if cd_size:
+        f.seek(prefix + cd_off)
+        return f.read(4) == b"PK\x01\x02"
+    return True
+
+
 def _zip_prefix_offset_uncached(path):
     """真正执行 ZIP 前缀探测（无缓存版本）。"""
     try:
@@ -71,19 +84,38 @@ def _zip_prefix_offset_uncached(path):
             if size < 22:
                 return -1
             # 第一优先：从 EOCD 反推 ZIP 起点，能精确定位长前缀或自解压包。
-            tail = min(size, 65557)
+            # 窗口除 EOCD 与最长注释外，还要容纳其前的 ZIP64 结束记录和 locator。
+            tail = min(size, 65557 + 1024)
             f.seek(size - tail)
             data = f.read()
             idx = data.rfind(b"PK\x05\x06")
             if idx >= 0 and idx + 22 <= len(data):
                 eocd_abs = size - tail + idx
                 cd_size, cd_off = struct.unpack_from("<II", data, idx + 12)
-                if cd_size != 0xFFFFFFFF and cd_off != 0xFFFFFFFF:  # ZIP64 另走回退
-                    prefix = eocd_abs - cd_size - cd_off
-                    if 0 <= prefix < size:
-                        f.seek(prefix)
-                        if f.read(4) in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
-                            return prefix
+                candidates = []
+                # ZIP64：EOCD 前紧邻 locator 时，用 ZIP64 结束记录里的 64 位值
+                # 反推起点；目录偏移可能是 0xFFFFFFFF 哨兵，也可能计数溢出而
+                # 目录字段仍是 32 位值，所以不能只看哨兵，也不能按 EOCD 算。
+                loc = idx - 20
+                if loc >= 0 and data[loc:loc + 4] == b"PK\x06\x07":
+                    z = data.rfind(b"PK\x06\x06", 0, loc)
+                    while z >= 0:
+                        z_len = struct.unpack_from("<Q", data, z + 4)[0]
+                        if z_len >= 44 and z + 12 + z_len == loc:
+                            break
+                        z = data.rfind(b"PK\x06\x06", 0, z)
+                    if z >= 0:
+                        z_abs = size - tail + z
+                        z_cd_size, z_cd_off = struct.unpack_from("<QQ", data, z + 40)
+                        z_off = struct.unpack_from("<Q", data, loc + 8)[0]
+                        # 目录通常紧邻 ZIP64 结束记录；locator 的相对偏移可独立反推。
+                        candidates += [(z_abs - z_cd_size - z_cd_off, z_cd_off, z_cd_size),
+                                       (z_abs - z_off, z_cd_off, z_cd_size)]
+                if cd_size != 0xFFFFFFFF and cd_off != 0xFFFFFFFF:
+                    candidates.append((eocd_abs - cd_size - cd_off, cd_off, cd_size))
+                for prefix, c_off, c_size in candidates:
+                    if _zip_prefix_ok(f, size, prefix, c_off, c_size):
+                        return prefix
             # 回退：ISO BMFF 伪装头把 ZIP 藏在 ftyp/free box 后、
             # EOCD 反推失败时从头部有界扫描 PK 本地头；先确认尾部确有 EOCD。
             f.seek(0)
@@ -415,6 +447,12 @@ def _rar_prefix_offset_uncached(path):
     except OSError:
         return -1
 
+# 7-Zip 的 ZIP 处理器只接受不超过 8 MiB 的归档起始偏移（实测 8 MiB 可读、+1 字节失败）。
+# 更大的媒体前缀改用通配扫描模式（-t*:s{上限}b），上限留出一段余量覆盖已定位的起点。
+ZIP_NATIVE_PREFIX_LIMIT = 8 * 1024 * 1024
+ZIP_PREFIX_SCAN_MARGIN = 1024 * 1024
+
+
 def sfx_archive_path(path, job):
     """统一处理 7z/ZIP/RAR 自解压包：返回 7-Zip 可识别的归档路径和类型，不复制整包。"""
     fmt = _yz_format.detect_format(path)
@@ -422,7 +460,15 @@ def sfx_archive_path(path, job):
         # 显式选择内层 7z，避免 PE 资源被列作成员。扫描上限与探测保持一致。
         return path, "7z:s%d" % _yz_format.SEVENZ_PREFIX_LIMIT
     if fmt == "zip":
-        if zip_prefix_offset(path) > 0:
+        offset = zip_prefix_offset(path)
+        if offset > ZIP_NATIVE_PREFIX_LIMIT:
+            # -tzip 直接打开会报 Is not archive；媒体前缀超过 8 MiB 时用通配模式扫描。
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                size = offset + ZIP_PREFIX_SCAN_MARGIN
+            return path, "*:s%db" % min(size, offset + ZIP_PREFIX_SCAN_MARGIN)
+        if offset > 0:
             return path, "zip"
         return path, ""
     if fmt in ("rar", "rar5"):
