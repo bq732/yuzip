@@ -103,7 +103,7 @@ jobs:
       - name: 回归测试
         env:
           YUZIP_DEV_NO_ACL: '1'
-          EXPECTED_REGRESS: '227'
+          EXPECTED_REGRESS: '228'
           SKIP_MAX: '5'
           YUZIP_TMP: /tmp/yuzip-ci
         run: |

@@ -400,13 +400,18 @@ def _zip_chunk_size(file_size, workers):
         return ZIP_LARGE_CHUNK
     return ZIP_SEQ_CHUNK
 
+def _auto_threads():
+    """自动线程数：给系统和主线程留一个核，最多 4 线程；至少 1。"""
+    return max(1, min(_yz_core.cpu_count() - 1, 4))
+
+
 def _zip_worker_count(threads, entries):
-    """ZIP 成员并发数：显式线程数受上限约束，自动取 CPU 与 4 的较小值。"""
+    """ZIP 成员并发数：显式线程数受上限约束，自动按 _auto_threads 计算。"""
     if entries <= 1:
         return 1
     if threads and threads > 0:
         return max(1, min(threads, ZIP_WORKER_MAX, entries))
-    return max(1, min(_yz_core.cpu_count(), 4, entries))
+    return max(1, min(_auto_threads(), entries))
 
 def _zip_target_plan(zi, name, dest, overwrite, job):
     """主线程顺序确定成员目标路径，避免并发覆盖判定竞争。"""
@@ -823,7 +828,7 @@ def _aes_worker_count(threads, data_len):
     """AES 存储成员按数据块并发解密的工作线程数；小文件保持单线程。"""
     if data_len < AES_STORED_MIN_PARALLEL:
         return 1
-    n = threads if threads and threads > 0 else min(_yz_core.cpu_count(), 4)
+    n = threads if threads and threads > 0 else _auto_threads()
     return max(1, min(int(n), ZIP_WORKER_MAX, max(1, data_len // (1024 * 1024))))
 
 
@@ -1165,7 +1170,7 @@ def extract_tar_stream(job, path, dest, members, overwrite, threads, password, c
         # 第二段从 stdin 读 tar 流直解到 dest：-snl -snh 让链接成员原样记录而不解成真实文件以防逃逸；
         # -bsp1 输出百分比；缓冲区必须二进制——text 逐行读会把 \x08 刷新积压到退出。
         args = ["x", "-si", "-ttar", "-y", "-snl", "-snh", "-bsp1", "-o%s" % dest,
-                "-mmt=%d" % threads if threads else "-mmt=on"]
+                "-mmt=%d" % (threads or _auto_threads())]
         if auto_rename:
             args.append("-aou")   # 同名文件另存成「名字_1」，原文件不动
         elif not overwrite:
@@ -2403,7 +2408,7 @@ def _extract_7z_branch(job, ctx):
     pwd_arg = ctx["pwd_arg"]
     merged_for_progress = ctx["merged_for_progress"]
     auto_rename = False
-    args = ["x", "-snl", "-snh", "-bsp1", "-mmt=%d" % threads if threads else "-mmt=on", "-o%s" % dest]
+    args = ["x", "-snl", "-snh", "-bsp1", "-mmt=%d" % (threads or _auto_threads()), "-o%s" % dest]
     pwd_stdin = _yz_settings.sevenz_password_stdin(password, pwd_encoding) if password else None
     if password and pwd_stdin is None:
         raise _yz_http_helpers.PasswordRequired("此格式无法通过标准输入使用含换行的密码，请更换密码")
