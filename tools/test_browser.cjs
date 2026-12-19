@@ -28,6 +28,7 @@ const path = require('node:path');
     let autoPoll = false, pollCount = 0;
     const pollTimes = [];
     let probeHold = null, probeHit = null;
+    let failResume = false;
     const historyAdded = [];
     let loginURL = '/signin?scope=trim.user.all';
     let downloadLists = 0;
@@ -135,12 +136,12 @@ const path = require('node:path');
             if (arg.provider === 'baidu') {
               obj.probeCount = 7;
               obj.probeSummary = '完成列表返回 7 条，去重后确认完成 5 条。已跳过 重复任务 2 条';
-              obj.probeReport = '完成列表 · 共 7 条（status=5 已完成 5 条，failCode=0 5 条）\n' +
+              obj.probeReport = '完成列表：共 7 条（已完成 5 条、其他状态 2 条）\n' +
                 '文件核对：可读取压缩包 3 个；无读取权限 2 个；文件已不存在 1 个；无法处理 1 个';
             } else {
               obj.probeCount = 2;
               obj.probeSummary = '任务列表 2 条，确认完成 1 条，历史已登记 0 条，未确认 1 条';
-              obj.probeReport = '任务列表共 2 条（state=complete 1 条、state=error 1 条）\n' +
+              obj.probeReport = '任务列表：共 2 条（已完成 1 条、出错 1 条）\n' +
                 '文件核对：可读取压缩包 1 个；无读取权限 0 个；文件已不存在 0 个；无法处理 0 个';
             }
           }
@@ -152,6 +153,9 @@ const path = require('node:path');
               candidates:[{id:'0',provider:'飞牛下载中心',path:'/vol1/收件/待补查.zip',size:2048},
                 {id:'1',provider:'飞牛下载中心',path:'/vol1/收件/待补查2.zip',size:4096}]
             }}});
+          }
+          if (arg.action === 'resume' && failResume) {
+            return r.fulfill({status:400,json:{ok:false,error:'启用监控失败：监控目录权限已失效'}});
           }
           if (arg.action === 'history_add') {
             historyAdded.push(arg);
@@ -712,7 +716,7 @@ const path = require('node:path');
       await page.waitForFunction(w => innerWidth === w &&
         Math.abs(document.querySelector('.tabs').getBoundingClientRect().width -
           (w > 640 ? Math.min(360, w / 2) : w)) < 1, width);
-      const positions = await page.evaluate(() => ['tasks','settings','tasks'].map(tab => {
+      const positions = await page.evaluate(() => ['extract','settings','extract'].map(tab => {
         document.getElementById('tab-' + tab).click();
         const geometry = ['.tabs','main','#theme-toggle'].flatMap(selector => {
           const rect = document.querySelector(selector).getBoundingClientRect();
@@ -1150,6 +1154,10 @@ const path = require('node:path');
     console.log('PASS archive password summary for 7z and zip without ReferenceError');
     console.log('PASS direct file and folder grants, manual input, old host, shared administration, revoke, per-task options and delete preflight');
     await page.click('#tab-tasks');
+    const downloadIntro = await page.locator('#download-body > p.hint').first().textContent();
+    assert.match(downloadIntro, /多个监控同时命中同一压缩包时，按列表从上到下的顺序由排在前面的监控优先处理/);
+    assert.match(downloadIntro, /检测按钮用于检测与对应下载器的连接状态/);
+    assert.doesNotMatch(downloadIntro, /约每.*秒|全量读取完成记录/);
     assert.equal(await page.locator('#download-refresh').count(),0);
     assert.equal(await page.isVisible('#download-body'),true);
     assert.equal(await page.textContent('#download-toggle'),'收起');
@@ -1180,10 +1188,12 @@ const path = require('node:path');
     await checkConfirmation('断开下载联动','断开');
     await page.click('#size-confirm-cancel');
     await page.click('#download-test-baidu');
-    await page.waitForFunction(() => document.querySelector('#download-notice').textContent.includes('返回 7 条'));
-    assert.match(await page.textContent('#download-notice'), /确认完成 5 条.*重复任务 2 条.*不会触发解压/);
-    assert.doesNotMatch(await page.textContent('#download-notice'), /尚未核对路径和文件/);
-    assert.match(await page.textContent('#download-report'), /完成列表 · 共 7 条[\s\S]*无读取权限 2 个；文件已不存在 1 个/);
+    await page.waitForFunction(() => document.querySelector('#download-notice').textContent.includes('百度网盘连接正常'));
+    assert.match(await page.textContent('#download-notice'), /百度网盘连接正常；检测不会触发解压/);
+    assert.doesNotMatch(await page.textContent('#download-notice'), /返回 7 条|确认完成|重复任务|尚未核对路径和文件/);
+    const baiduProbeReport = await page.textContent('#download-report');
+    assert.match(baiduProbeReport, /完成列表：共 7 条（已完成 5 条、其他状态 2 条）[\s\S]*无读取权限 2 个；文件已不存在 1 个/);
+    assert.doesNotMatch(baiduProbeReport, /name 为|targetPath|savePath|size 为|status=|failCode|处理条件/);
     assert.equal(await page.locator('#download-alert').count(),0);
     assert.equal(await page.locator('#download-diagnostics').count(),0);
     assert.equal(await page.locator('#download-diagnose-baidu').count(),0);
@@ -1203,8 +1213,8 @@ const path = require('node:path');
         listTop:Math.round(list.getBoundingClientRect().top)};
     });
     const probeBefore = await snapshotProbe();
-    assert.match(probeBefore.notice, /返回 7 条/);
-    assert.match(probeBefore.report, /完成列表 · 共 7 条/);
+    assert.match(probeBefore.notice, /百度网盘连接正常/);
+    assert.match(probeBefore.report, /完成列表：共 7 条/);
     assert(probeBefore.noticeHeight > 0 && probeBefore.reportHeight > 0);
     await page.waitForTimeout(120);
     assert.deepEqual(await snapshotProbe(), probeBefore, '检测请求期间不应清空提示/报告或移动列表');
@@ -1212,8 +1222,11 @@ const path = require('node:path');
     probeHold = null;
     probeHit = null;
     await clickingFnos;
-    await page.waitForFunction(() => document.querySelector('#download-notice').textContent.includes('任务列表 2 条'));
-    assert.match(await page.textContent('#download-report'), /state=error 1 条[\s\S]*可读取压缩包 1 个/);
+    await page.waitForFunction(() => document.querySelector('#download-notice').textContent.includes('飞牛下载中心连接正常'));
+    assert.match(await page.textContent('#download-notice'), /飞牛下载中心连接正常；检测不会触发解压/);
+    const fnosProbeReport = await page.textContent('#download-report');
+    assert.match(fnosProbeReport, /任务列表：共 2 条（已完成 1 条、出错 1 条）[\s\S]*可读取压缩包 1 个/);
+    assert.doesNotMatch(fnosProbeReport, /name 为|save_dir|completion_time|size 为|state=|error_code|处理条件/);
     assert.equal(await page.isVisible('#download-interval-row'),true);
     await page.fill('#download-interval','9');
     await page.dispatchEvent('#download-interval','change');
@@ -1362,6 +1375,40 @@ const path = require('node:path');
     assert.equal(monitors.length,2);
     await page.locator('#download-list article').first().getByText('暂停').click();
     await page.waitForSelector('#download-list button:text("启用")');
+    // 启用失败只在浮层提示，不清空原有提示或移动列表。
+    failResume = true;
+    await page.evaluate(() => {
+      window.__resumeSnapshot = () => {
+        const notice = document.getElementById('download-notice');
+        const list = document.getElementById('download-list');
+        return {notice:notice.textContent, noticeHeight:Math.round(notice.getBoundingClientRect().height),
+          listTop:Math.round(list.getBoundingClientRect().top)};
+      };
+      window.__resumeInitial = window.__resumeSnapshot();
+      window.__resumeEvents = [];
+      window.__resumeMo = new MutationObserver(() => {
+        const snap = window.__resumeSnapshot();
+        const last = window.__resumeEvents[window.__resumeEvents.length - 1];
+        if (!last || JSON.stringify(last) !== JSON.stringify(snap)) window.__resumeEvents.push(snap);
+      });
+      window.__resumeMo.observe(document.getElementById('download-panel'),
+        {subtree:true,childList:true,characterData:true,attributes:true});
+    });
+    await page.locator('#download-list article').first().getByText('启用').click();
+    await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('启用监控失败'));
+    await page.waitForTimeout(120);
+    const resumeFailure = await page.evaluate(() => {
+      window.__resumeMo.disconnect();
+      return {initial:window.__resumeInitial, events:window.__resumeEvents,
+        toast:document.getElementById('toast').textContent};
+    });
+    assert.equal(resumeFailure.initial.notice, '');
+    assert.match(resumeFailure.toast, /启用监控失败：监控目录权限已失效/);
+    assert(resumeFailure.events.every(e => JSON.stringify(e) === JSON.stringify(resumeFailure.initial)),
+      '启用失败不应清空提示或移动列表');
+    assert.match(await page.locator('#download-list article').first().innerText(), /已暂停/);
+    assert.equal(await page.locator('#download-panel[aria-busy]').count(), 0);
+    failResume = false;
     await page.locator('#download-list article').first().getByText('移除').click();
     await checkConfirmation('移除监控','移除');
     await page.click('#size-confirm-ok');

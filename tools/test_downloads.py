@@ -192,13 +192,14 @@ class DownloadTest(unittest.TestCase):
             with patch.object(api, "fncli", return_value={"list": [row]}) as calls:
                 result = self.action("probe", provider="baidu")
             self.assertEqual(calls.call_count, 1)
-            self.assertIn("savePath 可与 name 核对完整文件路径", result["probeReport"])
-            self.assertIn("处理条件：满足", result["probeReport"])
-            self.assertIn("可读取压缩包 1 个；无读取权限 0 个；文件已不存在 0 个；无法处理 0 个",
-                          result["probeReport"])
+            report = result["probeReport"]
+            self.assertIn("完成列表：共 1 条（已完成 1 条）", report)
+            self.assertIn("可读取压缩包 1 个；无读取权限 0 个；文件已不存在 0 个；无法处理 0 个", report)
             self.assertNotIn("尚未核对路径和文件", result["probeSummary"])
-            self.assertNotIn("private-", result["probeReport"] + result["probeSummary"])
-            self.assertNotIn(str(self.source), result["probeReport"] + result["probeSummary"])
+            for debug_word in ("name", "targetPath", "savePath", "size", "status=", "failCode", "处理条件"):
+                self.assertNotIn(debug_word, report)
+            self.assertNotIn("private-", report + result["probeSummary"])
+            self.assertNotIn(str(self.source), report + result["probeSummary"])
             submit.assert_not_called()
             verify.assert_not_called()
         self.assertEqual(before, Path(dl._download_store(self.uid)).read_bytes())
@@ -256,6 +257,10 @@ class DownloadTest(unittest.TestCase):
         self.assertIn("确认完成 2 条", result["probeSummary"])
         for reason in ("重复任务", "非完成状态", "任务报告错误", "缺少状态", "缺少有效任务 ID"):
             self.assertIn(reason, result["probeSummary"])
+        report = result["probeReport"]
+        self.assertIn("完成列表：共 7 条（已完成 5 条、其中异常 1 条、其他状态 2 条）", report)
+        for debug_word in ("name", "targetPath", "savePath", "size", "status=", "failCode", "处理条件"):
+            self.assertNotIn(debug_word, report)
         self.assertNotIn("secret.zip", str(result))
         self.assertNotIn("cloud-identifier", str(result))
         with patch.object(api, "fncli", side_effect=[{"list":[]}]) as calls:
@@ -1098,12 +1103,11 @@ class DownloadTest(unittest.TestCase):
                 patch.object(acl, "acl_denied", return_value=False):
             result = self.action("probe", provider="fnos")
         report = result["probeReport"]
-        self.assertIn("state=complete", report)
-        self.assertIn("state=error", report)
-        self.assertIn("优先可处理压缩包", report)
-        self.assertIn("处理条件：满足", report)
+        self.assertIn("任务列表：共 2 条（已完成 1 条、出错 1 条）", report)
         self.assertIn("可读取压缩包 1 个", report)
-        self.assertNotIn("非完成或未知", report)
+        for debug_word in ("state=", "error_code", "completion_time", "save_dir", "name", "size",
+                           "优先可处理压缩包", "处理条件"):
+            self.assertNotIn(debug_word, report)
         self.assertNotIn("good.zip", report)
 
     def test_probe_audits_missing_and_permission(self):
@@ -1121,6 +1125,8 @@ class DownloadTest(unittest.TestCase):
             result = self.action("probe", provider="baidu")
         self.assertIn("可读取压缩包 1 个；无读取权限 1 个；文件已不存在 1 个；无法处理 0 个",
                       result["probeReport"])
+        self.assertIn("完成列表：共 3 条（已完成 3 条）", result["probeReport"])
+        self.assertNotIn("targetPath", result["probeReport"])
 
     def test_check_interval_shared_setting(self):
         self.assertEqual(self.action("list")["checkInterval"], 3)

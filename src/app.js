@@ -2823,7 +2823,8 @@ async function refreshDownloads(request = {action:'list'}, rule) {
   panel.setAttribute('aria-busy','true');
   const notice = $('download-notice');
   const action = request.action;
-  if (action !== 'probe' && action !== 'interval') {
+  const quietAction = ['resume','check','pause','remove','move'].includes(action);
+  if (action !== 'probe' && action !== 'interval' && !quietAction) {
     notice.textContent = '';
     notice.classList.remove('download-error');
   }
@@ -2845,7 +2846,10 @@ async function refreshDownloads(request = {action:'list'}, rule) {
       await checkDownloadDirs({...rule,deleteOriginal:rule.deleteOriginal});
     }
     const result = await api('/api/downloads', 'POST', request, 60000);
-    notice.textContent = '';
+    if (action !== 'probe' && action !== 'interval') {
+      notice.textContent = '';
+      notice.classList.remove('download-error');
+    }
     if (action === 'history') {
       openHistoryModal(request.id, result.history);
       return;
@@ -2873,9 +2877,7 @@ async function refreshDownloads(request = {action:'list'}, rule) {
     renderDownloads(result);
     if (action === 'probe') {
       notice.classList.remove('download-error');
-      notice.textContent = (result.probeSummary ||
-        downloadNames[request.provider] + '连接正常，读取到 ' + result.probeCount + ' 条已完成记录') +
-        '。检测不会触发解压。';
+      notice.textContent = downloadNames[request.provider] + '连接正常；检测不会触发解压。';
       $('download-report').textContent = result.probeReport || '';
     }
     if (action === 'interval') {
@@ -2889,6 +2891,8 @@ async function refreshDownloads(request = {action:'list'}, rule) {
       notice.textContent = '';
       notice.classList.remove('download-error');
       $('download-form-error').textContent = e.message;
+    } else if (quietAction) {
+      toast(e.message);
     } else {
       notice.textContent = e.message;
       notice.classList.add('download-error');

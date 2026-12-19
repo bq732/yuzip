@@ -545,106 +545,51 @@ def _audit_line(uid, provider, result):
         readable, denied, missing, invalid)
 
 
-def _safe_state(value):
-    text = str(value)
-    return text if re.fullmatch(r"[A-Za-z_]{1,24}", text) else "未知"
+_FNOS_STATE_LABELS = {
+    "complete": "已完成",
+    "seeding": "做种中", "uploading": "做种中", "stalledUP": "做种等待中",
+    "pausedUP": "做种已暂停", "queuedUP": "排队做种", "forcedUP": "强制做种中",
+    "downloading": "下载中", "stalledDL": "下载等待中", "pausedDL": "下载已暂停",
+    "queuedDL": "排队下载", "forcedDL": "强制下载中",
+    "checkingUP": "校验中", "checkingDL": "校验中", "checkingResumeData": "校验中",
+    "moving": "移动中", "allocating": "分配空间", "missingFiles": "文件缺失",
+    "error": "出错",
+}
+_FNOS_STATE_ORDER = (
+    "已完成", "做种中", "做种等待中", "做种已暂停", "排队做种", "强制做种中",
+    "下载中", "下载等待中", "下载已暂停", "排队下载", "强制下载中", "校验中",
+    "移动中", "分配空间", "文件缺失", "出错", "其他状态",
+)
 
 
-def _fnos_row_problem(row):
-    problems = []
-    if str(row.get("state")) not in _FNOS_COMPLETE_STATES:
-        problems.append("state 非完成终态")
-    if _download_number(row.get("completion_time")) <= 0:
-        problems.append("completion_time 非正整数")
-    if str(row.get("error_code") or 0) != "0" or row.get("error_message"):
-        problems.append("任务报告错误")
-    try:
-        _fnos_file(row)
-    except ValueError as exc:
-        problems.append(str(exc))
-    return problems
+def _fnos_state_label(value):
+    return _FNOS_STATE_LABELS.get(str(value), "其他状态")
 
 
 def _baidu_report(rows):
-    """按百度列表真实格式报告样本可用性，不把 name/savePath/currentSize 等正常形态当作异常。"""
+    """只展示用户可读的完成列表状态数量。"""
     if not rows:
-        return ["完成列表 · 0 条"]
+        return ["完成列表：0 条"]
+    total = len(rows)
     done = sum(str(r.get("status")) == "5" for r in rows)
-    ok = sum(str(r.get("status")) == "5" and str(r.get("failCode") or 0) == "0" for r in rows)
-    lines = ["完成列表 · 共 %d 条（status=5 已完成 %d 条，failCode=0 %d 条）" % (len(rows), done, ok)]
-    file = next((r for r in rows if _archive_name(r.get("name"))), rows[0])
-    name = file.get("name")
-    parts = ["name 为文件名"
-             if isinstance(name, str) and name and "/" not in name and "\\" not in name
-             else "name 无法确认"]
-    target, save = file.get("targetPath"), file.get("savePath")
-    if isinstance(target, str) and target.strip():
-        try:
-            _baidu_path(target, name)
-            parts.append("targetPath 为保存目录，与 name 拼出唯一文件路径")
-        except ValueError:
-            parts.append("targetPath 不是规范 NAS 目录")
-    elif isinstance(save, str) and save.strip():
-        try:
-            _baidu_path(save, name)
-            parts.append("savePath 可与 name 核对完整文件路径")
-        except ValueError:
-            parts.append("savePath 不是规范 NAS 路径")
-    else:
-        parts.append("缺少保存路径字段")
-    parts.append("size 为正整数" if _download_number(file.get("size")) > 0 else "size 缺失或无效")
-    lines.append("样本记录（优先压缩包）：" + "，".join(parts))
-    problems = []
-    if str(file.get("status")) != "5":
-        problems.append("status 非 5")
-    if str(file.get("failCode") or 0) != "0":
-        problems.append("failCode 非 0")
-    try:
-        if _baidu_file(file) is None:
-            problems.append("文件名不是独立压缩包")
-    except ValueError as exc:
-        problems.append(str(exc))
-    lines.append("处理条件：" + ("满足，可进入监控匹配" if not problems else "不满足（%s）" % "；".join(problems)))
-    return lines
+    abnormal = sum(str(r.get("status")) == "5" and str(r.get("failCode") or 0) != "0" for r in rows)
+    other = total - done
+    parts = ["已完成 %d 条" % done]
+    if abnormal:
+        parts.append("其中异常 %d 条" % abnormal)
+    if other:
+        parts.append("其他状态 %d 条" % other)
+    return ["完成列表：共 %d 条（%s）" % (total, "、".join(parts))]
 
 
 def _fnos_report(rows):
-    """按下载中心列表真实字段报告状态分布和样本处理条件。"""
+    """只展示用户可读的任务状态数量。"""
     if not rows:
-        return ["任务列表共 0 条"]
+        return ["任务列表：共 0 条"]
     counts = {}
     for row in rows:
-        state = _safe_state(row.get("state"))
-        counts[state] = counts.get(state, 0) + 1
-    lines = ["任务列表共 %d 条（%s）" % (
-        len(rows), "、".join("state=%s %d 条" % item for item in sorted(counts.items())))]
-    archive_rows = [r for r in rows if _archive_name(r.get("name"))]
-    sample = next((r for r in archive_rows if not _fnos_row_problem(r)), None)
-    if sample is None:
-        sample = archive_rows[0] if archive_rows else rows[0]
-    state = _safe_state(sample.get("state"))
-    error_code = str(sample.get("error_code") or 0)
-    save_dir = sample.get("save_dir")
-    name = sample.get("name")
-    detail = [
-        "state=%s%s" % (state, "（BT 做种）" if state in _FNOS_SEEDING_STATES else ""),
-        "error_code=" + (error_code if error_code.isdigit() and len(error_code) < 12 else "无法确认"),
-        "completion_time " + ("为正整数" if _download_number(sample.get("completion_time")) > 0 else "未记录"),
-        "save_dir " + ("规范 NAS 目录" if isinstance(save_dir, str)
-                       and _nas_path(save_dir.strip().rstrip("/")) else "缺失或不规范"),
-        "name " + ("规范文件名" if isinstance(name, str) and name and "/" not in name and "\\" not in name
-                   else ("完整 NAS 路径" if _nas_path(name) else "无法确认")),
-        "size " + ("为正整数" if _download_number(sample.get("size")) > 0 else "缺失或无效"),
-    ]
-    lines.append("样本记录（优先可处理压缩包）：" + "，".join(detail))
-    if state not in _FNOS_COMPLETE_STATES:
-        lines.append("处理条件：不满足（state 非完成终态，不会触发任务）")
-        return lines
-    problems = _fnos_row_problem(sample)
-    if problems:
-        lines.append("处理条件：未满足（%s）" % "；".join(problems))
-    elif state in _FNOS_SEEDING_STATES:
-        lines.append("处理条件：满足；BT 做种任务按监控的「BT 做种任务」策略处理")
-    else:
-        lines.append("处理条件：满足，可进入监控匹配")
-    return lines
+        label = _fnos_state_label(row.get("state"))
+        counts[label] = counts.get(label, 0) + 1
+    order = {label: index for index, label in enumerate(_FNOS_STATE_ORDER)}
+    items = sorted(counts.items(), key=lambda item: (order.get(item[0], len(order)), item[0]))
+    return ["任务列表：共 %d 条（%s）" % (len(rows), "、".join("%s %d 条" % item for item in items))]
