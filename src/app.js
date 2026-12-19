@@ -4287,9 +4287,9 @@ $('btn-archive').onclick = async () => {
 $('btn-clear-tasks').onclick = async () => {
   try {
     const {ids} = await api('/api/jobs/clear', 'POST', {preview:true});
-    if (!ids?.length) { toast('没有可清除的成功记录'); return; }
-    if (!(await confirmDialog('清除 ' + ids.length + ' 条成功记录？待处理任务和磁盘文件将保留。',
-      { title: '清除成功记录', action: '清除' }))) return;
+    if (!ids?.length) { toast('没有可清除的已结束任务'); return; }
+    if (!(await confirmDialog('清除 ' + ids.length + ' 条已结束任务记录？待处理任务和磁盘文件将保留。',
+      { title: '清除已结束任务', action: '清除' }))) return;
     const r = await api('/api/jobs/clear','POST',{ids});
     refreshTasks(); toast('已清除 ' + r.ids.length + ' 条记录');
   }
