@@ -171,7 +171,6 @@ def verified_volume_span(paths):
 
 def verified_archive_span(paths, prefix=0):
     """校验 ZIP 或 7z 的头尾边界，支持单文件和已排序的分卷，以及已知前缀后的隐写归档。"""
-    import zlib
     try:
         with contextlib.closing(SplitReader(paths)) as stream:
             if not all(stream.sizes) or prefix < 0 or prefix >= stream.total:
@@ -182,7 +181,7 @@ def verified_archive_span(paths, prefix=0):
                 return _zip_uses_entire_stream(stream, prefix)
             if len(head) == 32 and head.startswith(b"7z\xbc\xaf\x27\x1c"):
                 crc, offset, size = struct.unpack_from("<IQQ", head, 8)
-                return (zlib.crc32(head[12:]) == crc and size > 0
+                return (_yz_extract._native_crc32(head[12:]) == crc and size > 0
                         and prefix + 32 + offset + size == stream.total)
     except (OSError, ValueError, struct.error):
         return False

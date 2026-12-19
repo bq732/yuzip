@@ -1,0 +1,27 @@
+[package]
+name = "yuzip-aes"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "YuZip native ZIP extraction/compression kernel"
+
+[lib]
+name = "yuzip_aes"
+crate-type = ["cdylib"]
+
+[dependencies]
+aes = "0.8"
+bzip2-rs = "0.1.2"
+crc32fast = "1"
+deflate64 = "0.1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+getrandom = "0.4"
+hmac = "0.12"
+lzma-rs = "0.3"
+sha1 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

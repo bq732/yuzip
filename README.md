@@ -12,7 +12,7 @@
 
 ## 安装
 
-在 fnOS 应用中心手动安装与处理器匹配的 FPK。当前版本为 `1.1.9`。安装包内置 Python 3.12 和 7-Zip，无需单独安装 Python。
+在 fnOS 应用中心手动安装与处理器匹配的 FPK。当前版本为 `1.1.9`。安装包内置 Python 3.12、7-Zip 和 ZIP 原生内核（解压/压缩），无需单独安装 Python。
 
 | 设备 | 安装包 |
 |---|---|
@@ -89,7 +89,8 @@
 
 - **加密**支持 7z 和 ZIP。7z 设置密码后会同时加密文件名，ZIP 使用 WinZip AES-256，可指定密码编码。加密 ZIP 不支持分卷。ZIP 支持 ZIP64（超过 4 GB 或 65535 项时自动启用）。
 - **分卷**可选 10 MB 至 4 GB 的预设，也可自定义大小。是否可用取决于格式和加密选项。
-- **线程数**可选自动或 1、2、3、4、8、16；自动模式取「CPU 核数减 1、上限 4、至少 1」（给系统与解压主线程留出余量），并统一作用于 7-Zip 的 `-mmt`、多成员 ZIP 并发和 AES 存储成员分块并行解密；手动选择时严格按所选线程数执行。7-Zip 支持任意线程数（含 3 线程）。
+- **线程数**可选自动或 1、2、3、4、8、16；自动模式取「CPU 核数减 1、上限 4、至少 1」（给系统与解压主线程留出余量），并统一作用于 7-Zip 的 `-mmt`、多成员 ZIP 并发和 AES 成员并行解密；手动选择时严格按所选线程数执行。7-Zip 支持任意线程数（含 3 线程）。
+- **内核分工**：除 WinZip AES ZIP 外，所有归档（含普通 ZIP、旧式代码页 ZIP、分卷 ZIP、ZIP 的 bzip2/LZMA/deflate64 等罕见压缩方式、ZipCrypto 加密 ZIP、7z/RAR/tar 等）都优先交给 7-Zip 解压，解出的原始字节名再按所选代码页修复；内置 Rust 内核只承接 7-Zip 无法可靠处理的 WinZip AES ZIP（任意密码编码、AES-128/192/256、分卷 `.001/.002…` 跨卷直读、混合普通成员、stored/deflate/deflate64/bzip2/LZMA 成员、小成员内存缓冲后一次落盘）以及 ZIP 写入（deflate 压缩、CRC32、WinZip AES-256、ZIP64 和旧式编码原始字节名）、密码库 AES-CTR 与压缩流头部探测。Python 不再包含解压、压缩或密码派生算法，仅负责 ZIP 中央目录与文件名解码、任务调度、暂存提交、权限与限制守卫。
 - **同名处理**默认自动重命名，也可改为覆盖。压缩先写入临时文件，全部成功后再替换目标文件。
 - **tar.zst** 优先使用系统 `libzstd`，缺少该库时尝试调用 `zstd` 命令。
 
@@ -235,7 +236,7 @@
 
 ## 构建
 
-在仓库根目录运行构建脚本。需要 Bash、curl、tar、gzip、xz、Python 3 和飞牛 [fnpack](https://developer.fnnas.com/docs/cli/fnpack)。脚本优先使用系统路径中的 `fnpack` 和 `python3`，找不到 `fnpack` 时再检查 `workdir/fnpack`。如果工具位于其他位置，可设置 `FNPACK` 和 `YUZIP_PY` 指向可执行文件。
+在仓库根目录运行构建脚本。需要 Bash、curl、tar、gzip、xz、Python 3、Rust（`cargo`）和飞牛 [fnpack](https://developer.fnnas.com/docs/cli/fnpack)。构建脚本会在本机 Linux 架构上编译 `rust/yuzip-aes` 的 ZIP 解压原生库；若 `workdir/deps/yuzip-aes/lib/x64/libyuzip_aes.so` 或 `.../arm64/libyuzip_aes.so` 已存在则直接复用，便于 Windows 交叉或离线打包。脚本优先使用系统路径中的 `fnpack` 和 `python3`，找不到 `fnpack` 时再检查 `workdir/fnpack`。如果工具位于其他位置，可设置 `FNPACK` 和 `YUZIP_PY` 指向可执行文件。
 
 ```bash
 # 默认同时构建 x86 和 ARM64
@@ -306,7 +307,7 @@ python3 tools/tests-uninstall.py
 
 设置 `YUZIP_WEBKIT=1` 可用 Playwright WebKit 运行相同流程，包括没有主题事件总线时的移动端模拟。Linux x86 构建后可运行 `python3 tools/smoke_fpk.py dist/com.yu.yuzip-1.1.9-x86.fpk` 验证未签名包的启动与接口。`python3 tools/bench-extract.py --runs 5` 报告耗时中位数、P95、Python 和子进程 CPU、峰值 RSS 及块 I/O。峰值是各自进程的高水位，不能相加当作同时占用量。
 
-主回归套件覆盖 226 项，缺少 zstd 支持时会跳过相关用例。另有 90 项功能测试、18 项前端测试和 7 项卸载测试，覆盖目录授权与撤销、跨账号隔离、自解压包验密、按账号保存设置、选择性解压、批次复用、分卷配对、内层重试、累计展开上限、多层隐写包清理及卸载后保留或删除数据。完整检查流程见 [CI 配置](.github/workflows/ci.yml)。
+主回归套件覆盖 235 项，缺少 zstd 支持时会跳过相关用例。另有 90 项功能测试、18 项前端测试和 7 项卸载测试，覆盖目录授权与撤销、跨账号隔离、自解压包验密、按账号保存设置、选择性解压、批次复用、分卷配对、内层重试、累计展开上限、多层隐写包清理及卸载后保留或删除数据。完整检查流程见 [CI 配置](.github/workflows/ci.yml)。
 
 ## 项目结构
 
@@ -330,7 +331,8 @@ src/                 应用源码
   icons/             自备静态图标（ICON.PNG 64px、ICON_256.PNG 256px），替换后重新构建即生效
 template/cmd/        fnpack 项目骨架的各生命周期脚本（含卸载保留/删除数据）
 template/wizard/     卸载向导（选择保留/删除配置与数据）
-build.sh             下载依赖 → 裁剪 Python → 生成 stage → 打包
+rust/yuzip-aes/      ZIP 数据原生内核（Rust cdylib，安装为 app/bin/libyuzip_aes.so）
+build.sh             下载依赖 → 构建原生内核 → 裁剪 Python → 生成 stage → 打包
 tools/               测试脚本（功能回归、契约、分卷、卸载、拆包完整性）、基准脚本（bench-extract.py）与裁剪/生成工具
 docs/screenshots/    README 界面截图（不参与打包）
 ```
@@ -347,6 +349,7 @@ app/server.py         HTTP 后端兼容入口（纯标准库，转发到 app/yuz
 app/yuzip_server/     HTTP 后端模块包（随 server.py 一并安装）
 app/www/              前端页面（app.js 已由源码分片生成）与 vendor/trimjs.js
 app/bin/7zzs          静态 7-Zip（默认 26.06）
+app/bin/libyuzip_aes.so  ZIP 数据原生内核（Rust，按架构构建）
 app/runtime/          内置 Python 3.12（对应架构）
 wizard/uninstall      卸载数据处理选择
 ```
@@ -363,4 +366,4 @@ wizard/uninstall      卸载数据处理选择
 本项目源码（`src/`、`build.sh`、`tools/`、`tools/tests-regress.py` 等测试脚本）以 MIT 发布，见 [LICENSE](LICENSE)。
 包内捆绑的 [fnos-cli](https://github.com/fnnas-labs/fnos-cli-skill) 使用 MIT 许可证，随包提供许可证与第三方声明。
 
-包内捆绑的 7-Zip 二进制遵循其自身许可证（LGPL + unRAR restriction），不适用 MIT。
+包内捆绑的 7-Zip 二进制遵循其自身许可证（LGPL + unRAR restriction），不适用 MIT。`rust/yuzip-aes` 原生内核使用 RustCrypto、flate2、bzip2-rs、lzma-rs、deflate64 等 MIT/Apache-2.0 开源 crate，源码位于仓库 `rust/yuzip-aes/`。

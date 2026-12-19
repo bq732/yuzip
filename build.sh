@@ -157,6 +157,28 @@ fetch_python() {
   echo "$trimmed"
 }
 
+prepare_aes_lib() {
+  local arch=$1 cpu=x64 dir dest built
+  [ "$arch" = arm ] && cpu=arm64
+  dir="$DEPS/yuzip-aes/lib/$cpu"
+  dest="$dir/libyuzip_aes.so"
+  if [ ! -s "$dest" ]; then
+    mkdir -p "$dir"
+    built="$ROOT/rust/yuzip-aes/target/release/libyuzip_aes.so"
+    if [ -s "$built" ]; then
+      cp "$built" "$dest"
+    elif command -v cargo >/dev/null 2>&1; then
+      log "building yuzip-aes native kernel ($cpu)"
+      (cd "$ROOT/rust/yuzip-aes" && cargo build --release --locked) >&2 || die "yuzip-aes build failed"
+      [ -s "$built" ] || die "yuzip-aes build output missing: $built"
+      cp "$built" "$dest"
+    else
+      die "missing yuzip-aes native library: $dest (build rust/yuzip-aes before packaging)"
+    fi
+  fi
+  if [ "$arch" = arm ]; then AES_LIB_ARM64=$dest; else AES_LIB_X64=$dest; fi
+}
+
 SEVENZ_X64="" PY_X64="" SEVENZ_ARM64="" PY_ARM64=""
 case " $ARCHS " in *" x86 "*) SEVENZ_X64=$(fetch_sevenz x64); PY_X64=$(fetch_python x86_64) ;; esac
 case " $ARCHS " in *" arm "*) SEVENZ_ARM64=$(fetch_sevenz arm64); PY_ARM64=$(fetch_python aarch64) ;; esac
@@ -173,6 +195,10 @@ if [ "${1:-}" = "--deps-only" ]; then
   [ -z "$PY_ARM64" ] || echo "python arm: $PY_ARM64"
   exit 0
 fi
+
+AES_LIB_X64="" AES_LIB_ARM64=""
+case " $ARCHS " in *" x86 "*) prepare_aes_lib x86 ;; esac
+case " $ARCHS " in *" arm "*) prepare_aes_lib arm ;; esac
 
 # 打包前校验 app.js 与分片一致，防直接改生成物导致漂移（同 CI）。
 log "checking app.js is in sync with app_modules/"
@@ -211,6 +237,9 @@ make_stage() {
   install -m 644 "$cli/THIRD_PARTY_NOTICES.txt" "$st/app/bin/fnos-cli-NOTICES.txt"
   install -m 755 "$sevenz/7zzs"             "$st/app/bin/7zzs"
   install -m 644 "$sevenz/License.txt"      "$st/app/bin/7z-License.txt"
+  local aeslib=$AES_LIB_X64
+  [ "$platform" = arm ] && aeslib=$AES_LIB_ARM64
+  install -m 644 "$aeslib"                  "$st/app/bin/libyuzip_aes.so"
 
   # fnpack 只打包已知目录，安装后平铺到 $TRIM_APPDEST/runtime/。
   mkdir -p "$st/app/runtime"

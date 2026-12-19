@@ -319,7 +319,7 @@ def _do_archive_impl(job, params):
     # Linux CLI 总以 UTF-8 存归档名且无 -mcu 开关。
     vol_args = ["-v%s" % volume] if volume and volume not in ("0", "0b", "0k", "0m", "0g") else []
 
-    # 旧式代码页文件名：CLI 无可靠开关，ZIP 改用 zipfile 写原始字节。
+    # 旧式代码页文件名：CLI 无可靠开关，ZIP 改用自研 Rust 写入器写原始字节。
     wanted_cp = (params.get("archiveCodepage") or params.get("codepage") or "").strip().lower()
     if not _yz_codec.is_legacy_encoding(wanted_cp):
         wanted_cp = ""

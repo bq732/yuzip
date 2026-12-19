@@ -78,13 +78,13 @@ check("split zip reads volumes directly", _test_split_zip_direct)
 
 
 def _test_split_zip_codepage():
-    """GBK 名称的 ZIP 分卷走 SplitReader，同样不合并。"""
+    """GBK 名称的 ZIP 分卷交给 7-Zip 解压并修复名称，同样不合并。"""
     n = _split_into_volumes(ROOT + '/gbk.zip', ROOT + '/dg.zip', 4096)
     assert n > 1, n
     dest = fresh_dir(ROOT + '/out_dg')
     result = _no_merge_probe(lambda: server.do_extract(
         job(), {"path": ROOT + '/dg.zip.001', "dest": dest, "filenameEncoding": "gbk"}))
-    assert result.get('method') == 'zipfile-codepage', result
+    assert result.get('method') == '7zzs', result
     assert os.path.exists(os.path.join(dest, 'src', '中文 名称.txt')), os.listdir(dest)
     return '%d 卷直读' % n
 check("split zip codepage path without merge", _test_split_zip_codepage)
