@@ -538,7 +538,7 @@ async function refreshTasks() {
     const pl = $('parallel-limit');
     if (pl) {
       pl.disabled = cfg?.canSetParallel === false;
-      pl.title = pl.disabled ? '只有获授权的管理员可以修改全局并发' : '';
+      pl.title = pl.disabled ? '只有飞牛管理员可以修改全局并发' : '';
     }
     if (pl && r.max && Number(pl.value) !== r.max) {
       // 仅下拉存在该选项时赋值，否则空串被后端当成 0

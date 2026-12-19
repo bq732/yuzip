@@ -33,10 +33,15 @@ _REQUEST_SLOTS = threading.BoundedSemaphore(64)
 _prechecks = {}
 _precheck_lock = threading.Lock()
 
-def _can_set_parallel(uid):
-    # 网关提供的 UID 为准，不采信客户端提交的管理员标记。
+def _request_is_admin(handler):
+    """飞牛管理员身份以网关注入的 X-Trim-Isadmin 头为准（服务端只监听 0600 unix socket，客户端无法伪造）。"""
+    return handler.headers.get("X-Trim-Isadmin", "").lower() == "true"
+
+
+def _can_set_parallel(uid, admin=False):
+    # 网关提供的 UID 与管理员头为准，不采信客户端提交的管理员标记。
     admins = os.environ.get("YUZIP_PARALLEL_ADMINS", "")
-    return (_yz_acl._dev_no_acl() or str(uid) == "0" or
+    return (_yz_acl._dev_no_acl() or bool(admin) or str(uid) == "0" or
             str(uid) in re.split(r"[,\s]+", admins.strip()))
 
 
@@ -84,7 +89,7 @@ def _content_tag(data):
     return '"' + hashlib.sha256(data).hexdigest() + '"'
 
 
-def _page_config(uid):
+def _page_config(uid, admin=False):
     """首屏只需要本地设置和功能列表。目录 ACL 留给内置文件浏览器。"""
     home = ""
     for guess in sorted(glob.glob("/vol*/%d" % int(uid))):
@@ -98,7 +103,7 @@ def _page_config(uid):
         "formats": formats,
         "archiveCapabilities": {f: _yz_archive.archive_format_capabilities(f) for f in formats},
         "extractOnly": ["rar", "rar5", "arj", "lzh", "iso", "cab", "wim"],
-        "home": home, "canSetParallel": _can_set_parallel(uid),
+        "home": home, "canSetParallel": _can_set_parallel(uid, admin=admin),
         "canRequestAccess": bool(os.environ.get("TRIM_API_TOKEN")),
         "settings": _yz_settings.get_settings(uid),
     }
@@ -399,8 +404,8 @@ def _post_jobs_clear(handler, data, uid):
 def _post_parallel(handler, data, uid):
     action = data.get("action") or "get"
     if action == "set":
-        if not _can_set_parallel(uid):
-            _yz_http_helpers.error(handler, 403, "只有获授权的管理员可以修改全局并发")
+        if not _can_set_parallel(uid, admin=_request_is_admin(handler)):
+            _yz_http_helpers.error(handler, 403, "只有飞牛管理员或获授权账号可以修改全局并发")
             return
         try:
             n = _yz_core.set_parallel(data.get("max"))
@@ -925,11 +930,9 @@ def _post_list_page(handler, data, uid):
 @_value_error_as_400
 def _post_authorizations(handler, data, uid):
     action = data.get("action", "list")
-    # X-Trim-Isadmin 由飞牛网关在转发时统一注入：服务端只监听 0600 的
-    # unix socket（默认仅属主网关可连），客户端无法直连伪造此头。
-    # 与 _can_set_parallel 不同，这里不能用 uid==0 替代——飞牛管理员不一定是 uid 0，
-    # 否则会破坏「管理员添加/撤销共享目录」这一合法功能。
-    admin = handler.headers.get("X-Trim-Isadmin", "").lower() == "true"
+    # 飞牛管理员身份统一由网关注入的 X-Trim-Isadmin 头确认：服务端只监听 0600 的
+    # unix socket（默认仅属主网关可连），客户端无法直连伪造此头；飞牛管理员不一定是 uid 0。
+    admin = _request_is_admin(handler)
     if action != "list" and handler.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
         raise ValueError("请使用 JSON 请求")
     if action in ("verify", "check-files", "check-delete"):
@@ -1035,7 +1038,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/browse-roots":
                 data = {"ok": True, "browseRoots": _yz_pathutil.authorized_roots(uid)}
             else:
-                data = _page_config(uid)
+                data = _page_config(uid, admin=_request_is_admin(self))
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 if query.get("startup") == ["1"]:
                     data["deferBrowseRoots"] = True

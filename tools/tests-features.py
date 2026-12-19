@@ -2239,6 +2239,24 @@ def _cancel_budget():
     with patch.dict(os.environ,{"YUZIP_PARALLEL_ADMINS":"8023"}), patch.object(server,"_dev_no_acl",return_value=False):
         _new_api("parallel",dict(action="set",max=10,uid=8023),8022,403)
         assert http_server._can_set_parallel("8023")
+        # 飞牛管理员由网关注入的 X-Trim-Isadmin 头确认，不依赖 uid 0 或环境变量名单。
+        old_max = server.job_queue_info()["max"]
+        with patch.object(server, "PARALLEL_FILE", ROOT + "/var/parallel.json"):
+            h = _FakeHandler("/api/parallel", {"action": "set", "max": 7}, "8022")
+            server.Handler.do_POST(h)
+            assert h.code == 403, h.response_json()
+            h = _FakeHandler("/api/parallel", {"action": "set", "max": 7}, "8022")
+            h.headers["X-Trim-Isadmin"] = "true"
+            server.Handler.do_POST(h)
+            assert h.code == 200 and h.response_json()["max"] == 7, h.response_json()
+            g = _FakeHandler("/api/config", uid="8022")
+            server.Handler.do_GET(g)
+            assert g.response_json()["canSetParallel"] is False, g.response_json().get("canSetParallel")
+            g = _FakeHandler("/api/config", uid="8022")
+            g.headers["X-Trim-Isadmin"] = "true"
+            server.Handler.do_GET(g)
+            assert g.response_json()["canSetParallel"] is True, g.response_json().get("canSetParallel")
+            server.set_parallel(old_max)
     _new_api("settings",dict(foldedSettings=7))
     assert server.get_settings(8022)["foldedSettings"] == 7 and server.get_settings(8023)["foldedSettings"] == 24
 check("precheck cancellation, concurrency permission and fold isolation",_cancel_budget)
