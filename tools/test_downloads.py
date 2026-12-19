@@ -35,6 +35,7 @@ class DownloadTest(unittest.TestCase):
         self.cloud = []
         self.task_files = {}
         self.baidu_details = {}
+        self.baidu_running = {}
         self.cli = patch.object(api, "fncli", side_effect=self.request)
         self.cli.start()
         self.addCleanup(self.cli.stop)
@@ -56,13 +57,17 @@ class DownloadTest(unittest.TestCase):
         if args == ("baidu-netdisk", "status"):
             raise AssertionError("检测/检查不应调用百度账号状态接口")
         if args[:3] == ("baidu-netdisk", "task", "info"):
-            if args[4:6] != ("--state", "completed"):
-                raise AssertionError("百度任务明细未指定 completed 组: %r" % (args,))
             key = str(args[3])
+            page = int(args[args.index("--page") + 1])
+            state = args[args.index("--state") + 1]
+            if state == "running":
+                rows = self.baidu_running.get(key, [])
+                return {"list": rows if page == 1 else [], "total": len(rows)}
+            if state != "completed":
+                raise AssertionError("百度任务明细状态无效: %r" % (args,))
             entry = self.baidu_details.get(key)
             if entry is None:
                 raise AssertionError("未预期的百度任务明细调用: %r" % (args,))
-            page = int(args[args.index("--page") + 1])
             if isinstance(entry, dict):
                 total = entry.get("total", sum(len(v) for k, v in entry.items() if isinstance(k, int)))
                 return {"list": entry.get(page, []), "total": total}
@@ -315,6 +320,35 @@ class DownloadTest(unittest.TestCase):
             self.action("check", id=rid)
             submitted = sorted(call.args[2]["path"] for call in submit.call_args_list)
             self.assertEqual(submitted, sorted(str(p) for p in files))
+
+    def test_baidu_folder_submits_completed_children_incrementally(self):
+        rid = self.add("baidu", True, self.output)
+        folder = self.source / "增量资料"
+        folder.mkdir()
+        a = self.archive(folder, "a.zip")
+        b = self.archive(folder, "b.zip")
+        self.cloud.append(dict(id="folder-4", isDir=True, status=5, name=folder.name,
+                               targetPath=str(self.source), size=2, currentSize=0))
+        da = dict(id=1, isDir=False, status="5", name=a.name, savePath=str(a), size=a.stat().st_size)
+        db = dict(id=2, isDir=False, status="5", name=b.name, savePath=str(b), size=b.stat().st_size)
+        self.baidu_details["folder-4"] = [da]
+        self.baidu_running["folder-4"] = [dict(id=2, isDir=True, name=folder.name,
+                                               savePath=str(folder), status=3)]
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            self.assertEqual([call.args[2]["path"] for call in submit.call_args_list], [str(a)])
+            self.action("check", id=rid)
+            self.assertEqual(submit.call_count, 1)
+            self.baidu_details["folder-4"] = [da, db]
+            self.action("check", id=rid)
+            self.assertEqual(sorted(call.args[2]["path"] for call in submit.call_args_list),
+                             sorted([str(a), str(b)]))
+            submit.reset_mock()
+            self.baidu_running.pop("folder-4")
+            self.action("check", id=rid)
+            submit.assert_not_called()
+            self.action("check", id=rid)
+            submit.assert_not_called()
 
     def test_fnos_bt_folder_uses_per_file_details(self):
         rid = self.add("fnos", True, self.output)

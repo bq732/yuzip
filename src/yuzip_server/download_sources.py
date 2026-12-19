@@ -623,6 +623,21 @@ def _baidu_files(uid, row):
         yield item
 
 
+def baidu_folder_active(uid, row):
+    """文件夹任务是否仍在百度未完成组中（完成组会提前列出已完成的子文件）。"""
+    if row.get("isDir") not in (True, 1):
+        return False
+    tid = row.get("id")
+    if not _valid_id(tid):
+        raise ValueError("百度网盘任务缺少有效任务 ID")
+    data = fncli(uid, "baidu-netdisk", "task", "info", str(tid),
+                 "--state", "running", "--page", "1", "--page-size", "200")
+    _baidu_error(data)
+    payload = data.get("data", data) if isinstance(data, dict) else data
+    _baidu_error(payload)
+    return bool(_task_list(data, ("list",)))
+
+
 def _fnos_task_path(row, name):
     if not isinstance(name, str) or not name or "\0" in name or "\\" in name or name in (".", ".."):
         raise ValueError("下载中心未提供有效的文件名")
