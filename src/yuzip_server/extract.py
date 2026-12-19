@@ -384,7 +384,7 @@ def _raise_no_zip_member_match():
     raise RuntimeError(
         "没有匹配到选中的文件（文件名编码可能不对）。请在「文件名编码」里选择正确的编码后重新打开，再勾选解压。")
 
-ZIP_WORKER_MAX = 8
+ZIP_WORKER_MAX = 16
 ZIP_WORKER_CHUNK = 256 * 1024
 ZIP_SMALL_CHUNK = 256 * 1024
 ZIP_SEQ_CHUNK = 1024 * 1024
@@ -485,7 +485,7 @@ def extract_zip_with_codec(job, path, dest, codec, members=None, overwrite=True,
         infos = zf.infolist()
         _need, wanted = _zip_plan_from_infos(infos, dest, members, codec, job, size_confirmed)
         total = len(infos) or 1
-        workers = _zip_worker_count(threads, len(infos))
+        workers = _zip_worker_count(threads, sum(1 for zi in infos if not zi.is_dir()))
         stop = threading.Event()
         guard_lock = threading.Lock()
         local = threading.local()
@@ -816,8 +816,74 @@ def verify_aes_zip_password(job, path, password, encoding):
         return None
     return None
 
+AES_STORED_MIN_PARALLEL = 4 * 1024 * 1024
+
+
+def _aes_worker_count(threads, data_len):
+    """AES 存储成员按数据块并发解密的工作线程数；小文件保持单线程。"""
+    if data_len < AES_STORED_MIN_PARALLEL:
+        return 1
+    n = threads if threads and threads > 0 else min(_yz_core.cpu_count(), 4)
+    return max(1, min(int(n), ZIP_WORKER_MAX, max(1, data_len // (1024 * 1024))))
+
+
+def _aes_decrypt_stored_parallel(src_w, dst, data_len, key, mac, chunk, workers,
+                                 stop, guard_lock, limit_state, name):
+    """WinZip AES 存储成员分块并行 AES-CTR 解密：主线程顺序读密文/HMAC/写入，工作线程并行解密。"""
+    chunk_size = max(16, (int(chunk) // 16) * 16)
+    hm = hmac.new(mac, digestmod=hashlib.sha1)
+    crc_calc = 0
+    written = 0
+    pending = collections.deque()
+
+    def decrypt_chunk(data, offset):
+        ctr = _AES_CTR(key)
+        ctr.block = offset // 16
+        return ctr.decrypt(data)
+
+    def finish_one():
+        nonlocal crc_calc, written
+        fut, nbytes = pending.popleft()
+        plain = fut.result()
+        if len(plain) != nbytes:
+            raise RuntimeError("成员 %s 的 AES 解密长度不一致" % name)
+        if plain:
+            with guard_lock:
+                _extract_guard(limit_state, len(plain), nbytes)
+            dst.write(plain)
+            crc_calc = zlib.crc32(plain, crc_calc)
+            written += len(plain)
+
+    pool = ThreadPoolExecutor(max_workers=workers)
+    offset = 0
+    remaining = data_len
+    try:
+        while remaining > 0:
+            if stop.is_set():
+                raise RuntimeError("任务已取消")
+            n = min(chunk_size, remaining)
+            data = src_w.read(n)
+            if len(data) != n:
+                raise RuntimeError("成员 %s 数据不完整" % name)
+            hm.update(data)
+            pending.append((pool.submit(decrypt_chunk, data, offset), n))
+            offset += n
+            remaining -= n
+            if len(pending) >= workers * 2:
+                finish_one()
+        while pending:
+            finish_one()
+    except Exception:
+        for fut, _n in pending:
+            fut.cancel()
+        raise
+    finally:
+        pool.shutdown(wait=True)
+    return crc_calc, written, hm
+
+
 def _aes_decrypt_member(src_w, zi, name, target, aes, data_offset, pwbytes, encoding, chunk,
-                        stop, guard_lock, limit_state, job, verify_only=False):
+                        stop, guard_lock, limit_state, job, verify_only=False, threads=0):
     """解一个 WinZip AES 成员：派生密钥 → CTR 解密 + HMAC/CRC 校验 → 写目标；小成员走内存，大成员走临时文件。"""
     vendor, strength, actual_method = aes
     # WinZip AES：strength 1/2/3 = AES-128/192/256。
@@ -840,11 +906,10 @@ def _aes_decrypt_member(src_w, zi, name, target, aes, data_offset, pwbytes, enco
     if not hmac.compare_digest(verifier_calc, verifier):
         raise _yz_http_helpers.PasswordRequired(
             "密码错误（按 %s 编码派生），请确认密码和编码" % encoding)
-    ctr = _AES_CTR(key)
     hm = hmac.new(mac, digestmod=hashlib.sha1)
     dec = zlib.decompressobj(-15) if actual_method == 8 else None
     crc_calc, written = 0, 0
-    remaining = data_len
+    aes_workers = _aes_worker_count(threads, data_len) if actual_method == 0 else 1
     # ≤4 MiB 成员内存解完校验后一次写入；大成员走临时文件再原子替换。
     in_memory = zi.file_size <= _yz_core.AES_MEMORY_LIMIT
     buf = bytearray() if in_memory else None
@@ -862,44 +927,51 @@ def _aes_decrypt_member(src_w, zi, name, target, aes, data_offset, pwbytes, enco
     try:
         dst = open(os.devnull, "wb") if verify_only else (_io.BytesIO() if in_memory else os.fdopen(fd, "wb"))
         with dst:
-            while remaining > 0:
-                if stop.is_set():
-                    raise RuntimeError("任务已取消")
-                n = min(chunk, remaining)
-                if readinto is not None:
-                    got = src_w.readinto(read_view[:n])
-                else:
-                    data = src_w.read(n)
-                    got = len(data)
-                    read_buf[:got] = data
-                if got != n:
-                    raise RuntimeError("成员 %s 数据不完整" % name)
-                block = read_view[:n]
-                # WinZip AES 规定 HMAC 覆盖密文。
-                hm.update(block)
-                ctr.decrypt(block, plain_buf)
-                plain_ct = plain_view[:n]
-                out = dec.decompress(plain_ct) if dec is not None else plain_ct
-                if out:
+            if actual_method == 0 and aes_workers > 1 and not in_memory and not verify_only:
+                crc_calc, written, hm = _aes_decrypt_stored_parallel(
+                    src_w, dst, data_len, key, mac, chunk, aes_workers,
+                    stop, guard_lock, limit_state, name)
+            else:
+                ctr = _AES_CTR(key)
+                remaining = data_len
+                while remaining > 0:
+                    if stop.is_set():
+                        raise RuntimeError("任务已取消")
+                    n = min(chunk, remaining)
+                    if readinto is not None:
+                        got = src_w.readinto(read_view[:n])
+                    else:
+                        data = src_w.read(n)
+                        got = len(data)
+                        read_buf[:got] = data
+                    if got != n:
+                        raise RuntimeError("成员 %s 数据不完整" % name)
+                    block = read_view[:n]
+                    # WinZip AES 规定 HMAC 覆盖密文。
+                    hm.update(block)
+                    ctr.decrypt(block, plain_buf)
+                    plain_ct = plain_view[:n]
+                    out = dec.decompress(plain_ct) if dec is not None else plain_ct
+                    if out:
+                        with guard_lock:
+                            _extract_guard(limit_state, len(out), n)
+                        if in_memory and written + len(out) > _yz_core.AES_MEMORY_LIMIT:
+                            raise ExtractLimitExceeded(
+                                "成员 %s 解压后超过内存阈值，已中止" % name)
+                        dst.write(out)
+                        crc_calc = zlib.crc32(out, crc_calc)
+                        written += len(out)
+                    remaining -= n
+                tail = dec.flush() if dec is not None else b""
+                if tail:
                     with guard_lock:
-                        _extract_guard(limit_state, len(out), n)
-                    if in_memory and written + len(out) > _yz_core.AES_MEMORY_LIMIT:
-                        raise ExtractLimitExceeded(
-                            "成员 %s 解压后超过内存阈值，已中止" % name)
-                    dst.write(out)
-                    crc_calc = zlib.crc32(out, crc_calc)
-                    written += len(out)
-                remaining -= n
-            tail = dec.flush() if dec is not None else b""
-            if tail:
-                with guard_lock:
-                    _extract_guard(limit_state, len(tail), 0)
-                dst.write(tail)
-                crc_calc = zlib.crc32(tail, crc_calc)
-                written += len(tail)
+                        _extract_guard(limit_state, len(tail), 0)
+                    dst.write(tail)
+                    crc_calc = zlib.crc32(tail, crc_calc)
+                    written += len(tail)
             auth = src_w.read(10)
             if len(auth) != 10 or not hmac.compare_digest(hm.digest()[:10], auth):
-                raise RuntimeError("成员 %s 的 HMAC 校验失败（数据可能损坏）" % name)
+                raise _yz_http_helpers.PasswordRequired("密码错误或压缩包已损坏，请检查密码后重试")
             # AE-2 规范说头部 CRC 为 0，但 WinZip/部分国产工具会写真实 CRC，
             # 头部 CRC 非 0 才比对，完整性仍以 HMAC 为准。
             if vendor >= 2:
@@ -941,7 +1013,7 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
     with _yz_splitstream.zip_open_stream(path) as (zf, f):
         infos = zf.infolist()
         _need, wanted = _zip_plan_from_infos(infos, dest, members, name_codec, job, size_confirmed, verify_only)
-        workers = _zip_worker_count(threads, len(infos))
+        workers = _zip_worker_count(threads, sum(1 for zi in infos if not zi.is_dir()))
         total = len(infos) or 1
         local = threading.local()
         local.ctx = (zf, f)
@@ -972,7 +1044,7 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
                     guard_lock=guard_lock, stop=stop)
                 return
             _aes_decrypt_member(src_w, zi, name, target, aes, data_offset, pwbytes, encoding, chunk,
-                                stop, guard_lock, limit_state, job, verify_only)
+                                stop, guard_lock, limit_state, job, verify_only, threads=threads)
 
         def prepare(idx, zi):
             nonlocal skipped
@@ -2444,11 +2516,9 @@ def _extract_7z_branch(job, ctx):
 def _do_extract_impl(job, params):
     ctx = _extract_context(job, params)
     zpath, codec, password = ctx["zpath"], ctx["codec"], ctx["password"]
-    # 非 UTF-8 密码编码的 AES ZIP：自行派生密钥（须在代码页探测前）。
-    # 传统 ZipCrypto ZIP 仍走 7z 主路径。
-    if (password and (ctx["pwd_stdin"] is None or
-                      (ctx["pwd_encoding"] and _yz_codec.is_legacy_encoding(ctx["pwd_encoding"])))
-            and _yz_format.is_zip(zpath) and _zip_has_aes_entries(zpath)):
+    # WinZip AES ZIP 统一走自实现（自行派生密钥，支持存储成员分块并行解密与多成员并行；
+    # 7z 的 -p 固定按 UTF-8 解释密码且 AES 单成员解密不并行）。传统 ZipCrypto 仍走 7z 主路径。
+    if _yz_format.is_zip(zpath) and _zip_has_aes_entries(zpath):
         return _extract_aes_branch(job, ctx)
     # 旧式代码页修复路径：仅限 ZIP，且无密码（zipfile 无法解密）。
     auto_cp = False
