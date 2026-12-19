@@ -100,30 +100,64 @@ def _nested_archive_candidates(new_files, settings, job, *, stats=None, depth=1,
     return out
 
 
+def _nested_split_parts(arc, allowed):
+    """数字分卷嵌套包：整组都在本次产物中、身份未变且 ZIP/7z 边界完整才可清理。"""
+    try:
+        parts = _yz_splitstream.split_volume_parts(arc)
+    except (OSError, ValueError):
+        return None
+    if not parts or len(parts) < 2 or os.path.realpath(parts[0]) != os.path.realpath(arc):
+        return None
+    if not all(_yz_commit._still_owned(p, allowed) for p in parts):
+        return None
+    try:
+        with open(parts[0], "rb") as fh:
+            head = fh.read(8)
+    except OSError:
+        return None
+    # ZIP/7z 必须证明整组恰好构成一个归档；多余尾卷或拼接包保留整组。
+    if head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", b"7z\xbc\xaf\x27\x1c")):
+        if not _yz_splitstream.verified_volume_span(parts):
+            return None
+    return parts
+
+
 def _cleanup_nested_archive(arc, allowed_new_files):
     """只有整组清理完成才返回成功。任一分卷清理失败时保留其余文件与上层包。"""
     allowed = allowed_new_files or ()
-    targets = [arc]
     low = arc.lower()
     if low.endswith(".001"):
-        base = arc[:-4]
-        for p in allowed:
-            tail = p[len(base) + 1:] if p.startswith(base + ".") else ""
-            if p != arc and tail.isdigit() and len(tail) == 3:
-                targets.append(p)
+        targets = _nested_split_parts(arc, allowed)
+        if not targets:
+            return False
     elif low.endswith(".zip"):
+        targets = [arc]
         base = arc[:-4]
+        numbered = []
         for p in allowed:
-            if re.match(r"^" + re.escape(base) + r"\.z\d\d$", p, re.I):
-                targets.append(p)
+            m = re.match(r"^" + re.escape(base) + r"\.z(\d\d)$", p, re.I)
+            if m:
+                numbered.append((int(m.group(1)), p))
+        if numbered:
+            numbered.sort()
+            if [n for n, _ in numbered] != list(range(1, len(numbered) + 1)):
+                return False
+            targets.extend(p for _, p in numbered)
     elif re.search(r"\.part1\.rar$", low):
         base = arc[:-len(".part1.rar")]
+        numbered = []
         for p in allowed:
-            if p != arc and re.match(
-                    r"^" + re.escape(base) + r"\.part\d+\.rar$", p, re.I):
-                targets.append(p)
+            m = re.match(r"^" + re.escape(base) + r"\.part(\d+)\.rar$", p, re.I)
+            if m:
+                numbered.append((int(m.group(1)), p))
+        numbered.sort()
+        if not numbered or [n for n, _ in numbered] != list(range(1, len(numbered) + 1)):
+            return False
+        targets = [p for _, p in numbered]
+    else:
+        targets = [arc]
     if not all(_yz_commit._still_owned(p, allowed) for p in targets):
-        return 0
+        return False
     # 入口卷最后删。删除不是原子操作，部分失败时如实报告。
     for p in reversed(targets):
         try:
