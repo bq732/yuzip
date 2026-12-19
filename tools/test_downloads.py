@@ -1791,5 +1791,60 @@ class DownloadTest(unittest.TestCase):
             self.assertEqual(submit.call_args.args[2]["path"], str(p1))
 
 
+    def _split_parts(self, folder, n=4):
+        zpath = self.archive(folder, "pack.zip")
+        data = zpath.read_bytes()
+        zpath.unlink()
+        step = max(1, len(data) // n)
+        parts = []
+        for i in range(n):
+            part = folder / ("pack.zip.%03d" % (i + 1))
+            chunk = data[i * step:(i + 1) * step] if i < n - 1 else data[i * step:]
+            part.write_bytes(chunk)
+            parts.append(part)
+        return parts
+
+    def test_baidu_independent_volume_tasks_submit_once_when_complete(self):
+        rid = self.add("baidu", True, self.output)
+        folder = self.source / "独立分卷"
+        folder.mkdir()
+        parts = self._split_parts(folder)
+        def add_task(part):
+            self.cloud.append(dict(id=part.name, status=5, isDir=False, name=part.name,
+                                   targetPath=str(folder), size=part.stat().st_size))
+        for part in parts[:3]:
+            add_task(part)
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            submit.assert_not_called()
+            add_task(parts[3])
+            rule = self.action("check", id=rid)["rules"][0]
+            self.assertFalse(rule.get("error"), rule)
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(parts[0]))
+            self.assertEqual(submit.call_args.args[2]["_downloadSize"], parts[0].stat().st_size)
+            self.action("check", id=rid)
+            self.assertEqual(submit.call_count, 1)
+
+    def test_fnos_independent_volume_tasks_submit_once_when_complete(self):
+        rid = self.add("fnos", True, self.output)
+        folder = self.source / "飞牛独立分卷"
+        folder.mkdir()
+        parts = self._split_parts(folder)
+        for part in parts[:3]:
+            self.report(part)
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            submit.assert_not_called()
+            self.report(parts[3])
+            rule = self.action("check", id=rid)["rules"][0]
+            self.assertFalse(rule.get("error"), rule)
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(parts[0]))
+            self.assertEqual(submit.call_args.args[2]["_downloadSize"], parts[0].stat().st_size)
+            self.action("check", id=rid)
+            self.assertEqual(submit.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

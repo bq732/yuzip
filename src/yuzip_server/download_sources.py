@@ -6,7 +6,7 @@ import re
 import subprocess
 from urllib.parse import parse_qsl, quote, urlsplit
 
-from . import config, format as formats, nested, settings
+from . import config, format as formats, nested, settings, splitstream
 
 PROVIDERS = {"fnos": "飞牛下载中心", "baidu": "百度网盘"}
 DOWNLOAD_SCOPES = ("trim.download.all", "trim.baidu_netdisk.all")
@@ -515,6 +515,94 @@ def _volume_candidates(entries):
             continue
         out.append((first_path, first_size))
     return out
+
+
+def _single_volume_entry(uid, provider, row):
+    if provider == "baidu":
+        if row.get("isDir") in (True, 1) or _baidu_skip(uid, row):
+            return None
+        target = _baidu_row_path(row)
+        if not target:
+            return None
+        path, name, formal = target
+        if formal:
+            return None
+        size = _download_number(row.get("size"))
+        if size <= 0:
+            return None
+    elif provider == "fnos":
+        if (str(row.get("state")) not in _FNOS_COMPLETE_STATES
+                or _download_number(row.get("completion_time")) <= 0
+                or str(row.get("error_code") or 0) != "0" or row.get("error_message")):
+            return None
+        name = row.get("name")
+        if not isinstance(name, str) or not name:
+            return None
+        try:
+            if str(row.get("type") or "") == "qbt":
+                path = _fnos_bt_path(row, name)
+                if not os.path.isfile(path):
+                    return None
+            else:
+                path = _fnos_task_path(row, name)
+        except (ValueError, OSError):
+            return None
+        size = _download_number(row.get("size"))
+        if size <= 0:
+            size = _download_number(row.get("total_size"))
+        if size <= 0:
+            return None
+    else:
+        return None
+    match = _VOLUME_PART_RE.match(os.path.basename(name))
+    if not match:
+        return None
+    try:
+        if os.path.isdir(path) and not os.path.islink(path):
+            return None
+    except OSError:
+        pass
+    return path, size, match.group(1), int(match.group(2))
+
+
+def single_volume_groups(uid, provider, rows):
+    groups = {}
+    for key, row in rows.items():
+        entry = _single_volume_entry(uid, provider, row)
+        if not entry:
+            continue
+        path, size, base, number = entry
+        groups.setdefault((os.path.dirname(path), base), []).append((number, key, path, size))
+    ready = {}
+    waiting = set()
+    for parts in groups.values():
+        parts.sort()
+        numbers = [part[0] for part in parts]
+        first = next((part for part in parts if part[0] == 1), None)
+        if len(parts) < 2 or numbers != list(range(1, len(parts) + 1)):
+            if first:
+                waiting.add(first[1])
+            continue
+        first = parts[0]
+        try:
+            local_parts = splitstream.split_volume_parts(first[2])
+        except (ValueError, OSError):
+            local_parts = None
+        if not local_parts or local_parts != [part[2] for part in parts]:
+            if first:
+                waiting.add(first[1])
+            continue
+        try:
+            fmt = formats.detect_format(first[2])
+        except OSError:
+            fmt = ""
+        if not fmt or fmt == "iso":
+            continue
+        if fmt in ("zip", "7z") and not splitstream.verified_volume_span(local_parts):
+            waiting.add(first[1])
+            continue
+        ready[first[1]] = (first[2], first[3])
+    return ready, waiting
 
 
 def _baidu_row_path(row):
