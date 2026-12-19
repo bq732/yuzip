@@ -33,6 +33,8 @@ class DownloadTest(unittest.TestCase):
         self.output.mkdir()
         self.rows = []
         self.cloud = []
+        self.task_files = {}
+        self.baidu_details = {}
         self.cli = patch.object(api, "fncli", side_effect=self.request)
         self.cli.start()
         self.addCleanup(self.cli.stop)
@@ -44,12 +46,27 @@ class DownloadTest(unittest.TestCase):
             return {"uid": int(uid), "token_persisted": True, "refresh_token_persisted": True}
         if args == ("download", "ls"):
             return {"tasks": self.rows}
-        if args[:2] in (("download", "info"), ("download", "files")):
-            raise AssertionError("不应调用下载中心详情/文件接口: %r" % (args,))
+        if args[:2] == ("download", "info"):
+            raise AssertionError("不应调用下载中心 info 接口: %r" % (args,))
+        if args[:2] == ("download", "files"):
+            key = str(args[2])
+            if key not in self.task_files:
+                raise AssertionError("未预期的下载中心文件明细调用: %r" % (args,))
+            return self.task_files[key]
         if args == ("baidu-netdisk", "status"):
             raise AssertionError("检测/检查不应调用百度账号状态接口")
         if args[:3] == ("baidu-netdisk", "task", "info"):
-            raise AssertionError("不应调用百度任务明细接口")
+            if args[4:6] != ("--state", "completed"):
+                raise AssertionError("百度任务明细未指定 completed 组: %r" % (args,))
+            key = str(args[3])
+            entry = self.baidu_details.get(key)
+            if entry is None:
+                raise AssertionError("未预期的百度任务明细调用: %r" % (args,))
+            page = int(args[args.index("--page") + 1])
+            if isinstance(entry, dict):
+                total = entry.get("total", sum(len(v) for k, v in entry.items() if isinstance(k, int)))
+                return {"list": entry.get(page, []), "total": total}
+            return {"list": entry if page == 1 else [], "total": len(entry)}
         if args[0] == "baidu-netdisk":
             self.assertEqual(args[1:7], ("task", "list", "--transfer", "download", "--state", "completed"))
             return {"list": self.cloud}
@@ -226,7 +243,7 @@ class DownloadTest(unittest.TestCase):
             self.assertTrue(params["autoRename"] and params["options"]["keepOriginal"])
             self.assertFalse(params["overwrite"])
 
-    def test_baidu_downloaded_folder_scans_archives(self):
+    def test_baidu_downloaded_folder_uses_per_file_details(self):
         rid = self.add("baidu", True, self.output)
         folder = self.source / "资料文件夹"
         sub = folder / "子目录"
@@ -235,10 +252,20 @@ class DownloadTest(unittest.TestCase):
         b = self.archive(sub, "b.zip")
         hidden = folder / "改名.bin"
         hidden.write_bytes(a.read_bytes())
-        (folder / "说明.txt").write_text("非压缩包")
-        (folder / ".隐藏.zip").write_bytes(a.read_bytes())
-        self.cloud.append(dict(id="folder-1", status=5, name=folder.name,
+        note = folder / "说明.txt"
+        note.write_text("非压缩包")
+        dot = folder / ".隐藏.zip"
+        dot.write_bytes(a.read_bytes())
+        unlisted = self.archive(folder, "未登记.zip")
+        self.cloud.append(dict(id="folder-1", isDir=True, status=5, name=folder.name,
                                targetPath=str(self.source), size=99999, currentSize=99999))
+        self.baidu_details["folder-1"] = [
+            dict(id=1, isDir=False, status="5", name=a.name, savePath=str(a), size=a.stat().st_size),
+            dict(id=2, isDir=False, status="5", name=b.name, savePath=str(b), size=b.stat().st_size),
+            dict(id=3, isDir=False, status="5", name=hidden.name, savePath=str(hidden), size=hidden.stat().st_size),
+            dict(id=4, isDir=False, status="5", name=note.name, savePath=str(note), size=note.stat().st_size),
+            dict(id=5, isDir=False, status="5", name=dot.name, savePath=str(dot), size=dot.stat().st_size),
+        ]
         with patch.object(jobs, "submit_job") as submit:
             rule = self.action("check", id=rid)["rules"][0]
             self.assertFalse(rule.get("error"), rule)
@@ -248,21 +275,69 @@ class DownloadTest(unittest.TestCase):
                 params = call.args[2]
                 self.assertEqual(params["dest"], str(self.output))
                 self.assertEqual(params["_downloadSize"], Path(params["path"]).stat().st_size)
+            self.assertTrue(unlisted.exists())
             self.action("check", id=rid)
             self.assertEqual(submit.call_count, 3)
 
-    def test_fnos_bt_downloaded_folder_scans_archives(self):
+    def test_baidu_folder_incomplete_child_waits(self):
+        rid = self.add("baidu", True, self.output)
+        folder = self.source / "未完成资料"
+        folder.mkdir()
+        a = self.archive(folder, "a.zip")
+        b = self.archive(folder, "b.zip")
+        self.cloud.append(dict(id="folder-2", isDir=True, status=5, name=folder.name,
+                               targetPath=str(self.source), size=2, currentSize=2))
+        self.baidu_details["folder-2"] = [
+            dict(id=1, isDir=False, status="5", name=a.name, savePath=str(a), size=a.stat().st_size),
+            dict(id=2, isDir=False, status="3", name=b.name, savePath=str(b), size=b.stat().st_size),
+        ]
+        with patch.object(jobs, "submit_job") as submit:
+            rule = self.action("check", id=rid)["rules"][0]
+            submit.assert_not_called()
+            self.assertIn("未完成", (rule.get("last") or "") + (rule.get("error") or ""))
+
+    def test_baidu_folder_details_paginate(self):
+        rid = self.add("baidu", True, self.output)
+        folder = self.source / "多文件资料"
+        folder.mkdir()
+        files = [self.archive(folder, "part%d.zip" % i) for i in range(3)]
+        row = dict(id="folder-3", isDir=True, status=5, name=folder.name,
+                   targetPath=str(self.source), size=3, currentSize=3)
+        self.cloud.append(row)
+        self.baidu_details["folder-3"] = {
+            1: [dict(id=i + 1, isDir=False, status="5", name=p.name, savePath=str(p), size=p.stat().st_size)
+                for i, p in enumerate(files[:2])],
+            2: [dict(id=3, isDir=False, status="5", name=files[2].name, savePath=str(files[2]),
+                     size=files[2].stat().st_size)],
+            "total": 3,
+        }
+        with patch.object(jobs, "submit_job") as submit:
+            self.action("check", id=rid)
+            submitted = sorted(call.args[2]["path"] for call in submit.call_args_list)
+            self.assertEqual(submitted, sorted(str(p) for p in files))
+
+    def test_fnos_bt_folder_uses_per_file_details(self):
         rid = self.add("fnos", True, self.output)
         folder = self.source / "BT资料"
         sub = folder / "子目录"
         sub.mkdir(parents=True)
         a = self.archive(folder, "a.zip")
         b = self.archive(sub, "b.zip")
-        (folder / "video.mp4").write_bytes(b"not an archive")
-        self.rows.append(dict(id=len(self.rows) + 1, save_dir=str(self.source).rstrip("/") + "/",
-                              name=folder.name, size=99999, total_size=99999,
-                              state="complete", error_code=0, error_message="",
-                              addition_time=1710000000, completion_time=1710100000))
+        video = folder / "video.mp4"
+        video.write_bytes(b"not an archive")
+        skipped = self.archive(folder, "跳过.zip")
+        self.archive(folder, "未登记.zip")
+        row = dict(id=len(self.rows) + 1, type="qbt", save_dir=str(self.source).rstrip("/") + "/",
+                   name=folder.name, size=99999, total_size=99999,
+                   state="complete", error_code=0, error_message="",
+                   addition_time=1710000000, completion_time=1710100000)
+        self.rows.append(row)
+        self.task_files[str(row["id"])] = [
+            dict(name="/a.zip", size=a.stat().st_size, progress=1, priority=1),
+            dict(name="/子目录/b.zip", size=b.stat().st_size, progress=1, priority=1),
+            dict(name="/video.mp4", size=video.stat().st_size, progress=1, priority=1),
+            dict(name="/跳过.zip", size=skipped.stat().st_size, progress=0, priority=0),
+        ]
         with patch.object(jobs, "submit_job") as submit:
             rule = self.action("check", id=rid)["rules"][0]
             self.assertFalse(rule.get("error"), rule)
@@ -274,6 +349,39 @@ class DownloadTest(unittest.TestCase):
                 self.assertEqual(params["_downloadSize"], Path(params["path"]).stat().st_size)
             self.action("check", id=rid)
             self.assertEqual(submit.call_count, 2)
+
+    def test_fnos_bt_single_file_uses_per_file_details(self):
+        rid = self.add("fnos", True, self.output)
+        path = self.archive(self.source, "single.zip")
+        row = self.report(path, type="qbt", state="seeding", total_size=path.stat().st_size)
+        self.task_files[str(row["id"])] = [
+            dict(name="single.zip", size=path.stat().st_size, progress=1, priority=1),
+        ]
+        with patch.object(jobs, "submit_job") as submit:
+            rule = self.action("check", id=rid)["rules"][0]
+            self.assertFalse(rule.get("error"), rule)
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(path))
+
+    def test_fnos_bt_folder_incomplete_file_waits(self):
+        rid = self.add("fnos", True, self.output)
+        folder = self.source / "BT未完成"
+        folder.mkdir()
+        a = self.archive(folder, "a.zip")
+        b = self.archive(folder, "b.zip")
+        row = dict(id=len(self.rows) + 1, type="qbt", save_dir=str(self.source).rstrip("/") + "/",
+                   name=folder.name, size=99999, total_size=99999,
+                   state="complete", error_code=0, error_message="",
+                   addition_time=1710000000, completion_time=1710100000)
+        self.rows.append(row)
+        self.task_files[str(row["id"])] = [
+            dict(name="/a.zip", size=a.stat().st_size, progress=1, priority=1),
+            dict(name="/b.zip", size=b.stat().st_size, progress=0.5, priority=1),
+        ]
+        with patch.object(jobs, "submit_job") as submit:
+            rule = self.action("check", id=rid)["rules"][0]
+            submit.assert_not_called()
+            self.assertIn("未完成", (rule.get("last") or "") + (rule.get("error") or ""))
 
     def test_baidu_cloud_account_does_not_replace_gateway_user(self):
         rid = self.add("baidu")

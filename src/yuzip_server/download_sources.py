@@ -471,7 +471,12 @@ def _baidu_path(value, name):
     return candidate
 
 
-_FOLDER_SCAN_LIMIT = 50000
+_DETAIL_PAGE_SIZE = 200
+_DETAIL_LIMIT = 50000
+
+
+def _hidden_relative(name):
+    return any(part.startswith(".") for part in name.strip("/").split("/") if part)
 
 
 def _baidu_row_path(row):
@@ -513,57 +518,95 @@ def _baidu_file(row):
     return path, size
 
 
-def _folder_archive_files(folder):
-    """下载记录明确指向本地文件夹时，列出其中可识别的压缩包文件。
-    不跟随符号链接，跳过隐藏项和分卷/容器文档，限量避免异常目录拖慢检查。"""
-    found = []
-    stack = [(folder, 0)]
-    seen = 0
-    while stack:
-        current, depth = stack.pop()
-        try:
-            entries = sorted(os.scandir(current), key=lambda entry: entry.name)
-        except OSError:
-            if current == folder:
-                raise ValueError("下载文件夹无法读取，请检查权限") from None
+def _baidu_detail_rows(uid, row):
+    """读取百度文件夹任务 completed 组的逐文件结果（分页）。"""
+    tid = row.get("id")
+    if not _valid_id(tid):
+        raise ValueError("百度网盘任务缺少有效任务 ID")
+    collected = []
+    total = -1
+    previous = None
+    max_pages = _DETAIL_LIMIT // _DETAIL_PAGE_SIZE + 2
+    for page in range(1, max_pages):
+        data = fncli(uid, "baidu-netdisk", "task", "info", str(tid),
+                     "--state", "completed", "--page", str(page),
+                     "--page-size", str(_DETAIL_PAGE_SIZE))
+        _baidu_error(data)
+        payload = data.get("data", data) if isinstance(data, dict) else data
+        _baidu_error(payload)
+        rows = _task_list(data, ("list",))
+        if not rows:
+            break
+        if previous == rows:
+            raise ValueError("百度网盘重复返回同一页任务明细，未更新监控记录")
+        previous = rows
+        collected.extend(rows)
+        if len(collected) > _DETAIL_LIMIT:
+            raise ValueError("百度网盘任务文件过多，请缩小监控范围或手动处理")
+        page_total = _download_number(data.get("total")) if isinstance(data, dict) else -1
+        if page_total > 0:
+            total = max(total, page_total)
+        if total > 0 and len(collected) >= total:
+            break
+        if total < 0 and len(rows) < _DETAIL_PAGE_SIZE:
+            break
+    if total > 0 and len(collected) < total:
+        raise ValueError("百度网盘任务明细不完整，未更新监控记录")
+    return collected
+
+
+def _baidu_folder_files(uid, row):
+    """文件夹完成记录只提交任务明细中逐个状态完成的压缩包，不扫描本地目录。"""
+    target = _baidu_row_path(row)
+    if not target:
+        return
+    folder, _name, _formal = target
+    prefix = folder.rstrip("/") + "/"
+    rows = _baidu_detail_rows(uid, row)
+    pending = False
+    out = []
+    for detail in rows:
+        if not isinstance(detail, dict):
+            raise ValueError("百度网盘任务明细格式无法识别")
+        if detail.get("isDir") in (True, 1):
             continue
-        dirs = []
-        for entry in entries:
-            seen += 1
-            if seen > _FOLDER_SCAN_LIMIT:
-                raise ValueError("下载文件夹内容过多，请缩小监控范围或手动解压")
-            if entry.name.startswith("."):
-                continue
-            try:
-                if entry.is_symlink():
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    if depth < 32:
-                        dirs.append((entry.path, depth + 1))
-                    continue
-                if not entry.is_file(follow_symlinks=False):
-                    continue
-                formal = _archive_name(entry.name)
-                if not formal:
-                    if not _content_candidate_name(entry.name):
-                        continue
-                    if not _content_archive(entry.path, entry.name):
-                        continue
-                size = entry.stat(follow_symlinks=False).st_size
-                if size <= 0:
-                    continue
-                found.append((entry.path, size))
-            except OSError:
-                continue
-        stack.extend(reversed(dirs))
-    found.sort()
-    return found
+        fail = detail.get("failCode")
+        if str(detail.get("status")) != "5" or (fail is not None and str(fail) != "0"):
+            pending = True
+            continue
+        name = detail.get("name")
+        if not isinstance(name, str) or not name or "\0" in name or "\\" in name or "/" in name or name in (".", ".."):
+            raise ValueError("百度网盘任务明细未提供有效的文件名")
+        if name.startswith("."):
+            continue
+        formal = _archive_name(name)
+        if not formal and not _content_candidate_name(name):
+            continue
+        path = detail.get("savePath")
+        if not isinstance(path, str) or not _nas_path(path):
+            if formal:
+                raise ValueError("百度网盘任务明细未提供规范的文件路径")
+            continue
+        if not path.startswith(prefix) or os.path.basename(path) != name:
+            if formal:
+                raise ValueError("百度网盘任务明细路径与目标文件夹不一致")
+            continue
+        size = _download_number(detail.get("size"))
+        if size <= 0:
+            if formal:
+                raise ValueError("百度网盘未提供有效的文件大小")
+            continue
+        if not formal and not _content_archive(path, name):
+            continue
+        out.append((path, size))
+    if pending:
+        raise ValueError("百度网盘文件夹任务仍有文件未完成，稍后重试")
+    yield from out
 
 
 def _baidu_files(uid, row):
-    # 完成列表行已给出 name、targetPath/savePath；直接核对唯一文件，
-    # 若它是下载完成的文件夹，则扫描其中可识别的压缩包逐个提交。
-    # 真机 task info 的 list 恒为空，不再额外请求任务明细。
+    # 完成列表行给出 name、targetPath/savePath；单文件直接核对唯一文件，
+    # 文件夹记录使用 task info 的逐文件结果，不扫描目录。
     target = _baidu_row_path(row)
     if not target:
         return
@@ -572,9 +615,8 @@ def _baidu_files(uid, row):
         is_dir = os.path.isdir(path) and not os.path.islink(path)
     except OSError:
         is_dir = False
-    if is_dir:
-        for item in _folder_archive_files(path):
-            yield item
+    if row.get("isDir") in (True, 1) or is_dir:
+        yield from _baidu_folder_files(uid, row)
         return
     item = _baidu_file(row)
     if item:
@@ -631,18 +673,92 @@ def _fnos_file(row):
     return path, size
 
 
-def _fnos_files(row):
-    """下载中心任务（含 BT 多文件/文件夹）指向本地文件夹时，扫描其中可识别的压缩包；普通文件仍按原方式核对。"""
+def _fnos_bt_path(row, name):
+    """按 qBittorrent 文件明细名称拼出保存路径：多文件位于任务名目录下，单文件直接位于保存目录。"""
+    if not isinstance(name, str) or not name or "\0" in name or "\\" in name:
+        raise ValueError("下载中心未提供有效的文件名")
+    rel = name[1:] if name.startswith("/") else name
+    parts = rel.split("/")
+    if not rel or any(part in ("", ".", "..") for part in parts):
+        raise ValueError("下载中心文件名包含无效路径段")
+    base = row.get("save_dir")
+    if not isinstance(base, str) or not base.strip():
+        raise ValueError("下载中心未提供保存目录")
+    base = base.strip().rstrip("/")
+    if not _nas_path(base):
+        raise ValueError("下载中心保存目录不是完整 NAS 路径")
+    task_name = row.get("name")
+    if (not isinstance(task_name, str) or not task_name or "\0" in task_name
+            or "\\" in task_name or "/" in task_name or task_name in (".", "..")):
+        raise ValueError("下载中心未提供有效的任务名称")
+    root = base + "/" + task_name
+    try:
+        root_is_dir = os.path.isdir(root) and not os.path.islink(root)
+    except OSError:
+        root_is_dir = False
+    if len(parts) == 1 and parts[0] == task_name and not root_is_dir:
+        path = base + "/" + parts[0]
+    else:
+        path = root + "/" + "/".join(parts)
+    if not _nas_path(path):
+        raise ValueError("下载中心保存路径无效")
+    return path
+
+
+def _fnos_bt_files(uid, row):
+    """BT 任务使用 download files 的逐文件结果，仅提交 progress 已完成的压缩包。"""
+    details = fncli(uid, "download", "files", str(row.get("id")))
+    if isinstance(details, dict):
+        details = _fnos_payload(details)
+    if not isinstance(details, list):
+        raise ValueError("下载中心未返回任务文件明细")
+    pending = False
+    out = []
+    for item in details:
+        if not isinstance(item, dict):
+            raise ValueError("下载中心任务文件明细格式无法识别")
+        priority = _download_number(item.get("priority"))
+        if priority == 0:
+            continue
+        progress = item.get("progress")
+        if isinstance(progress, bool) or not isinstance(progress, (int, float)):
+            raise ValueError("下载中心任务文件明细缺少有效进度")
+        if progress < 1:
+            pending = True
+            continue
+        name = item.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError("下载中心未提供有效的文件名")
+        if _hidden_relative(name):
+            continue
+        formal = _archive_name(name)
+        if not formal and not _content_candidate_name(name):
+            continue
+        size = _download_number(item.get("size"))
+        if size <= 0:
+            if formal:
+                raise ValueError("下载中心未提供有效的文件大小")
+            continue
+        path = _fnos_bt_path(row, name)
+        if not formal and not _content_archive(path, name):
+            continue
+        out.append((path, size))
+    if pending:
+        raise ValueError("下载中心任务文件尚未完成，稍后重试")
+    yield from out
+
+
+def _fnos_files(uid, row):
+    """下载中心任务只使用自身给出的文件结果：BT 任务读逐文件进度，普通任务核对唯一文件，不扫描目录。"""
+    if str(row.get("type") or "") == "qbt":
+        yield from _fnos_bt_files(uid, row)
+        return
     name = row.get("name")
-    formal = _archive_name(name)
     path = None
-    if formal or (isinstance(name, str) and name and "\0" not in name and "\\" not in name
-                  and name not in (".", "..")):
+    if isinstance(name, str) and name and "\0" not in name and "\\" not in name and name not in (".", ".."):
         try:
             path = _fnos_task_path(row, name)
         except ValueError:
-            if formal:
-                raise
             path = None
     if path:
         try:
@@ -650,16 +766,14 @@ def _fnos_files(row):
         except OSError:
             is_dir = False
         if is_dir:
-            for item in _folder_archive_files(path):
-                yield item
-            return
+            raise ValueError("该下载任务未提供逐文件状态，已保留等待或请手动处理")
     item = _fnos_file(row)
     if item:
         yield item
 
 
 def completed_files(uid, provider, row):
-    """只使用下载器明确给出的完成记录。无完整路径时禁止猜测路径；明确指向的下载文件夹扫描其内容。"""
+    """只使用下载器明确给出的完成记录与逐文件结果；无完整路径或逐文件状态时禁止猜测或扫描目录。"""
     if provider == "baidu":
         yield from _baidu_files(uid, row)
         return
@@ -669,7 +783,7 @@ def completed_files(uid, provider, row):
             or _download_number(row.get("completion_time")) <= 0
             or str(row.get("error_code") or 0) != "0" or row.get("error_message")):
         raise ValueError("下载中心任务未确认完成")
-    yield from _fnos_files(row)
+    yield from _fnos_files(uid, row)
 
 
 def _within_roots(path, roots):
