@@ -2463,9 +2463,11 @@ let downloadHistoryRule = '';
 let downloadHistoryBusy = false;
 
 function applyDownloadCollapsed() {
-  $('download-body').hidden = downloadCollapsed;
-  $('download-toggle').textContent = downloadCollapsed ? '展开' : '收起';
-  $('download-toggle').setAttribute('aria-expanded', String(!downloadCollapsed));
+  const body = $('download-body'), toggle = $('download-toggle');
+  if (!body || !toggle) return;
+  body.hidden = downloadCollapsed;
+  toggle.textContent = downloadCollapsed ? '展开' : '收起';
+  if (typeof toggle.setAttribute === 'function') toggle.setAttribute('aria-expanded', String(!downloadCollapsed));
 }
 
 function closeHistoryModal() {
