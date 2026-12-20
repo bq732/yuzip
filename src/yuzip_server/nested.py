@@ -100,30 +100,64 @@ def _nested_archive_candidates(new_files, settings, job, *, stats=None, depth=1,
     return out
 
 
+def _nested_split_parts(arc, allowed):
+    """数字分卷嵌套包：整组都在本次产物中、身份未变且 ZIP/7z 边界完整才可清理。"""
+    try:
+        parts = _yz_splitstream.split_volume_parts(arc)
+    except (OSError, ValueError):
+        return None
+    if not parts or len(parts) < 2 or os.path.realpath(parts[0]) != os.path.realpath(arc):
+        return None
+    if not all(_yz_commit._still_owned(p, allowed) for p in parts):
+        return None
+    try:
+        with open(parts[0], "rb") as fh:
+            head = fh.read(8)
+    except OSError:
+        return None
+    # ZIP/7z 必须证明整组恰好构成一个归档；多余尾卷或拼接包保留整组。
+    if head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", b"7z\xbc\xaf\x27\x1c")):
+        if not _yz_splitstream.verified_volume_span(parts):
+            return None
+    return parts
+
+
 def _cleanup_nested_archive(arc, allowed_new_files):
     """只有整组清理完成才返回成功。任一分卷清理失败时保留其余文件与上层包。"""
     allowed = allowed_new_files or ()
-    targets = [arc]
     low = arc.lower()
     if low.endswith(".001"):
-        base = arc[:-4]
-        for p in allowed:
-            tail = p[len(base) + 1:] if p.startswith(base + ".") else ""
-            if p != arc and tail.isdigit() and len(tail) == 3:
-                targets.append(p)
+        targets = _nested_split_parts(arc, allowed)
+        if not targets:
+            return False
     elif low.endswith(".zip"):
+        targets = [arc]
         base = arc[:-4]
+        numbered = []
         for p in allowed:
-            if re.match(r"^" + re.escape(base) + r"\.z\d\d$", p, re.I):
-                targets.append(p)
+            m = re.match(r"^" + re.escape(base) + r"\.z(\d\d)$", p, re.I)
+            if m:
+                numbered.append((int(m.group(1)), p))
+        if numbered:
+            numbered.sort()
+            if [n for n, _ in numbered] != list(range(1, len(numbered) + 1)):
+                return False
+            targets.extend(p for _, p in numbered)
     elif re.search(r"\.part1\.rar$", low):
         base = arc[:-len(".part1.rar")]
+        numbered = []
         for p in allowed:
-            if p != arc and re.match(
-                    r"^" + re.escape(base) + r"\.part\d+\.rar$", p, re.I):
-                targets.append(p)
+            m = re.match(r"^" + re.escape(base) + r"\.part(\d+)\.rar$", p, re.I)
+            if m:
+                numbered.append((int(m.group(1)), p))
+        numbered.sort()
+        if not numbered or [n for n, _ in numbered] != list(range(1, len(numbered) + 1)):
+            return False
+        targets = [p for _, p in numbered]
+    else:
+        targets = [arc]
     if not all(_yz_commit._still_owned(p, allowed) for p in targets):
-        return 0
+        return False
     # 入口卷最后删。删除不是原子操作，部分失败时如实报告。
     for p in reversed(targets):
         try:
@@ -410,7 +444,39 @@ def _original_identity(path):
     return (real, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def _apply_post_extract_options(job, params, result, new_files, settings, original):
+def _original_volume_identities(path):
+    """数字分卷首卷返回整组 [(路径, 身份)]；非分卷返回 None。
+    分卷但无法确认整组（缺号、非首卷、含链接或 ZIP/7z 边界不符）返回 []，调用方应保留全部原卷。"""
+    try:
+        parts = _yz_splitstream.split_volume_parts(path)
+    except ValueError:
+        return []
+    if not parts or len(parts) < 2:
+        return None
+    if os.path.realpath(parts[0]) != os.path.realpath(path):
+        return []
+    try:
+        with open(parts[0], "rb") as fh:
+            head = fh.read(8)
+    except OSError:
+        return []
+    # ZIP/7z 必须证明整个分卷组恰好构成一个归档，防止把同目录多余尾卷一起删掉；
+    # 其他格式（如 tar.gz.001）按连续编号和身份校验清理。
+    if head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", b"7z\xbc\xaf\x27\x1c")):
+        if not _yz_splitstream.verified_volume_span(parts):
+            return []
+    result = []
+    for part in parts:
+        if os.path.islink(part) or not os.path.isfile(part):
+            return []
+        try:
+            result.append(_original_identity(part))
+        except (OSError, ValueError):
+            return []
+    return result
+
+
+def _apply_post_extract_options(job, params, result, new_files, settings, original, volumes=None):
     """顶层解压成功后的可选处理入口；异常不会误删原始压缩包。"""
     if not isinstance(settings, dict) or not isinstance(result, dict):
         return
@@ -478,33 +544,67 @@ def _apply_post_extract_options(job, params, result, new_files, settings, origin
                 and not stats["failed"] and not stats["skipped"]
                 and not stats["depth_limited"] and not stats.get("capped"))
     deferred = False
-    if complete and settings.get("deleteOriginal") and original:
-        deferred = _yz_batch._defer_original_cleanup(job, original)
+    targets = None
+    if settings.get("deleteOriginal") and original:
+        # volumes: None=单文件；>=2 项=已确认整组分卷；[]=疑似分卷但无法确认（保留全部）。
+        if volumes is None:
+            targets = [original]
+        elif isinstance(volumes, (list, tuple)) and len(volumes) >= 2:
+            targets = list(volumes)
+        else:
+            targets = []
+    if complete and settings.get("deleteOriginal") and original and targets:
+        deferred = _yz_batch._defer_original_cleanup(
+            job, original, targets if len(targets) > 1 else None)
         if deferred:
             result["originalDeferred"] = True
     if settings.get("deleteOriginal"):
         orig = params.get("path") or ""
         try:
-            identity = _original_identity(orig)
-            orig_real = identity[0]
-            if (not complete or (held and not deferred) or identity != original or os.path.islink(orig)
-                    or (not deferred and (not _yz_acl.may_remove_original(orig_real, params.get("uid"))
-                                          or _original_identity(orig) != original))):
+            ok = bool(complete and targets and not (held and not deferred))
+            if ok:
+                for ident in targets:
+                    path = ident[0]
+                    if os.path.islink(path) or not os.path.isfile(path) or _original_identity(path) != ident:
+                        ok = False
+                        break
+                    if not deferred and not _yz_acl.may_remove_original(path, params.get("uid")):
+                        ok = False
+                        break
+            if not ok:
                 complete = False
         except Exception:
-            orig_real = ""
             complete = False
-        if (complete and not deferred and orig_real and os.path.isfile(orig_real)
-                and _yz_batch._begin_cleanup(job)):
+        if complete and not deferred and targets and _yz_batch._begin_cleanup(job):
+            error = ""
+            removed = 0
             try:
-                os.unlink(orig_real)
-                result["originalDeleted"] = True
-                notes.append("已删除原始压缩包")
-                _yz_core._job_log(job, "全部解压成功，已删除原始压缩包：%s" % os.path.basename(orig_real))
+                # 分卷从尾卷删向入口卷，避免中途失败时看起来像完整包。
+                for ident in reversed(targets):
+                    path = ident[0]
+                    if os.path.islink(path) or _original_identity(path) != ident:
+                        error = "分卷已改变" if len(targets) > 1 else "原始压缩包已改变"
+                        break
+                    os.unlink(path)
+                    removed += 1
             except OSError as exc:
+                error = str(exc)
+            if not error and removed == len(targets):
+                result["originalDeleted"] = True
+                if len(targets) > 1:
+                    result["originalVolumesDeleted"] = removed
+                    notes.append("已删除原始压缩包（含 %d 个分卷）" % removed)
+                    _yz_core._job_log(job, "全部解压成功，已删除原始压缩包及分卷：%s（共 %d 个分卷）" % (
+                        os.path.basename(orig), removed))
+                else:
+                    notes.append("已删除原始压缩包")
+                    _yz_core._job_log(job, "全部解压成功，已删除原始压缩包：%s" % os.path.basename(orig))
+            else:
                 result["originalDeleted"] = False
-                result["originalDeleteError"] = str(exc)
-                notes.append("删除原始压缩包失败：%s" % exc)
+                result["originalDeleteError"] = error or "删除原始压缩包失败"
+                if removed:
+                    result["originalVolumesDeleted"] = removed
+                notes.append("删除原始压缩包失败：%s" % (error or "部分分卷未能删除"))
         else:
             result["originalDeleted"] = False
             if not deferred:

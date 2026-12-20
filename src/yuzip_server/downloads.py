@@ -420,6 +420,42 @@ def verify_download(path, dest, uid, expected=None, remove=False):
     if remove and not acl.may_remove_original(path, uid):
         raise DownloadPermissionError("缺少原包写入、删除或所在目录写入权限")
     identity = listing.selection_identity(path)
+    if path.lower().endswith(".001"):
+        try:
+            parts = splitstream.split_volume_parts(path)
+        except (ValueError, OSError):
+            raise ValueError("分卷压缩包不完整，请手动检查") from None
+        if not parts or len(parts) < 2 or os.path.realpath(parts[0]) != os.path.realpath(path):
+            raise ValueError("分卷压缩包不完整，请手动检查")
+        for part in parts:
+            if pathutil.safe_path(part, must_exist=True) != part or os.path.islink(part):
+                raise ValueError("分卷文件指向链接")
+            pst = os.lstat(part)
+            if not stat.S_ISREG(pst.st_mode) or pst.st_nlink != 1:
+                raise ValueError("分卷文件不是独立的普通文件")
+            if not pst.st_size:
+                raise ValueError("分卷文件为空")
+            if acl._within_authorized(part, uid, "write") is False:
+                raise DownloadPermissionError("没有下载分卷读写权限")
+            if (acl.acl_denied(part, uid) or acl.check_acl(part, uid, fresh=True) is False
+                    or not os.access(part, os.R_OK)):
+                raise DownloadPermissionError("没有下载分卷读取权限")
+            if remove and not acl.may_remove_original(part, uid):
+                raise DownloadPermissionError("缺少分卷原包写入、删除或所在目录写入权限")
+        fmt = formats.detect_format(path)
+        if not fmt or fmt == "iso":
+            raise ValueError("未能按内容识别压缩包，请手动检查")
+        if fmt in ("zip", "7z"):
+            head = formats._head_bytes(path, 6)
+            if fmt == "zip":
+                at_start = head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"))
+            else:
+                at_start = head.startswith(formats.SEVENZ_SIGNATURE)
+            if not at_start or not splitstream.verified_volume_span(parts):
+                raise ValueError("分卷归档边界不完整，请手动检查")
+        if identity != listing.selection_identity(path):
+            raise ValueError("下载文件已经变化")
+        return identity
     if acl._needs_siblings(path):
         raise ValueError("请手动处理分卷压缩包")
     fmt = formats.detect_format(path)
@@ -564,6 +600,7 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
     else:
         rows = sources.completed_tasks(uid, provider, stats,
                                        known=() if (full or baseline) else done_keys)
+    single_ready, single_waiting = sources.single_volume_groups(uid, provider, rows)
     dirty = False
     new_keys = []
     for key in rows:
@@ -649,11 +686,14 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
         tries = entry[2] if entry[1] == _TASK_PENDING and len(entry) >= 3 else 0
         items = []
         problem = ""
-        try:
-            for item in sources.completed_files(uid, provider, row):
-                items.append(item)
-        except (ValueError, OSError) as exc:
-            problem = str(exc) if isinstance(exc, ValueError) else "下载明细暂不可用"
+        if key in single_ready:
+            items.append(single_ready[key])
+        else:
+            try:
+                for item in sources.completed_files(uid, provider, row):
+                    items.append(item)
+            except (ValueError, OSError) as exc:
+                problem = str(exc) if isinstance(exc, ValueError) else "下载明细暂不可用"
         task_pending = []
         queue_full = False
         for path, size in items:
@@ -721,6 +761,18 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
                 run["skipped"] += 1
                 run["reasons"].append(problem)
                 task_pending.append((rule["id"], problem))
+        folder_active = False
+        if (not task_pending and not queue_full and provider == "baidu"
+                and row.get("isDir") in (True, 1)):
+            try:
+                folder_active = sources.baidu_folder_active(uid, row)
+            except (ValueError, OSError) as exc:
+                message = str(exc) if isinstance(exc, ValueError) else "下载明细暂不可用"
+                for rule in eligible:
+                    run = runs[rule["id"]]
+                    run["skipped"] += 1
+                    run["reasons"].append(message)
+                    task_pending.append((rule["id"], message))
         if task_pending:
             next_tries = tries + 1
             keep_pending = next_tries < _MAX_PENDING_TRIES
@@ -733,6 +785,12 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
         elif queue_full:
             # 队列暂满不消耗重试次数，保留为待处理，下一轮继续提交。
             if entry[1] == _TASK_PENDING:
+                entry[1] = _TASK_NEW
+                entry[2:] = []
+                dirty = True
+        elif folder_active or key in single_waiting:
+            # 百度文件夹任务或独立下载分卷组未齐全时保留 NEW，待后续文件完成再处理。
+            if entry[1] != _TASK_NEW or len(entry) > 2:
                 entry[1] = _TASK_NEW
                 entry[2:] = []
                 dirty = True
@@ -821,6 +879,12 @@ def _download_check(uid, state, rules, *, providers=None, full=False):
             if rule.get("last") != text:
                 rule["last"] = text
                 dirty = True
+        elif not run["provider_errors"] and (not rule.get("last") or str(rule.get("last")).startswith("本次检查")):
+            # 没有待处理的新完成记录（或都已在之前提交过）时覆盖上一次检查统计，避免界面一直停留在旧结果。
+            text = "本次检查没有新的完成记录"
+            if rule.get("last") != text:
+                rule["last"] = text
+                dirty = True
         errors = list(run["provider_errors"])
         if local_error:
             errors.append(local_error)
@@ -877,13 +941,15 @@ def _history_preview(uid, state, rule):
         roots = acl.directory_roots(uid, fresh=True) if not rule["source"] else None
         seed_skipped = 0
         found = 0
+        volume_ready, _volume_waiting = sources.single_volume_groups(uid, provider, result)
         for key, row in result.items():
             seeding = provider == "fnos" and sources.is_seeding(provider, row)
             if seeding and rule.get("seedPolicy", "keep") == "skip":
                 seed_skipped += 1
                 continue
             try:
-                items = list(sources.completed_files(uid, provider, row))
+                items = ([volume_ready[key]] if key in volume_ready
+                         else list(sources.completed_files(uid, provider, row)))
             except (ValueError, OSError):
                 continue
             for path, size in items:

@@ -6,7 +6,7 @@ import re
 import subprocess
 from urllib.parse import parse_qsl, quote, urlsplit
 
-from . import config, format as formats, nested, settings
+from . import config, format as formats, nested, settings, splitstream
 
 PROVIDERS = {"fnos": "飞牛下载中心", "baidu": "百度网盘"}
 DOWNLOAD_SCOPES = ("trim.download.all", "trim.baidu_netdisk.all")
@@ -471,16 +471,157 @@ def _baidu_path(value, name):
     return candidate
 
 
-def _baidu_file(row):
+_DETAIL_PAGE_SIZE = 200
+_DETAIL_LIMIT = 50000
+
+
+def _hidden_relative(name):
+    return any(part.startswith(".") for part in name.strip("/").split("/") if part)
+
+
+_VOLUME_PART_RE = re.compile(r"^(.+)\.(\d{3})$")
+
+
+def _volume_part(path, name):
+    match = _VOLUME_PART_RE.match(os.path.basename(name))
+    if not match:
+        return None
+    number = int(match.group(2))
+    if number <= 0:
+        return None
+    return (os.path.dirname(path), match.group(1)), number
+
+
+def _volume_candidates(entries):
+    """从同任务的已完成文件明细中组装完整的数字分卷组，只返回首卷 .001。"""
+    groups = {}
+    for path, size, name in entries:
+        part = _volume_part(path, name)
+        if not part:
+            continue
+        key, number = part
+        groups.setdefault(key, {})[number] = (path, size)
+    out = []
+    for parts in groups.values():
+        numbers = sorted(parts)
+        if len(numbers) < 2 or numbers != list(range(1, len(numbers) + 1)):
+            continue
+        first_path, first_size = parts[1]
+        try:
+            fmt = formats.detect_format(first_path)
+        except OSError:
+            continue
+        if not fmt or fmt == "iso":
+            continue
+        out.append((first_path, first_size))
+    return out
+
+
+def _single_volume_entry(uid, provider, row):
     name = row.get("name")
-    formal = _archive_name(name)
     if not isinstance(name, str) or not name:
         return None
+    if provider == "baidu":
+        if "/" in name or "\\" in name:
+            return None
+        match = _VOLUME_PART_RE.match(name)
+        if not match:
+            return None
+        if row.get("isDir") in (True, 1) or _baidu_skip(uid, row):
+            return None
+        try:
+            target = _baidu_row_path(row)
+        except ValueError:
+            return None
+        if not target:
+            return None
+        path, _name, formal = target
+        if formal:
+            return None
+        size = _download_number(row.get("size"))
+        if size <= 0:
+            return None
+    elif provider == "fnos":
+        match = _VOLUME_PART_RE.match(os.path.basename(name))
+        if not match:
+            return None
+        if (str(row.get("state")) not in _FNOS_COMPLETE_STATES
+                or _download_number(row.get("completion_time")) <= 0
+                or str(row.get("error_code") or 0) != "0" or row.get("error_message")):
+            return None
+        try:
+            if str(row.get("type") or "") == "qbt":
+                path = _fnos_bt_path(row, name)
+                if not os.path.isfile(path):
+                    return None
+            else:
+                path = _fnos_task_path(row, name)
+        except (ValueError, OSError):
+            return None
+        size = _download_number(row.get("size"))
+        if size <= 0:
+            size = _download_number(row.get("total_size"))
+        if size <= 0:
+            return None
+    else:
+        return None
+    try:
+        if os.path.isdir(path) and not os.path.islink(path):
+            return None
+    except OSError:
+        pass
+    return path, size, match.group(1), int(match.group(2))
+
+
+def single_volume_groups(uid, provider, rows):
+    groups = {}
+    for key, row in rows.items():
+        entry = _single_volume_entry(uid, provider, row)
+        if not entry:
+            continue
+        path, size, base, number = entry
+        groups.setdefault((os.path.dirname(path), base), []).append((number, key, path, size))
+    ready = {}
+    waiting = set()
+    for parts in groups.values():
+        parts.sort()
+        numbers = [part[0] for part in parts]
+        first = next((part for part in parts if part[0] == 1), None)
+        if len(parts) < 2 or numbers != list(range(1, len(parts) + 1)):
+            if first:
+                waiting.add(first[1])
+            continue
+        first = parts[0]
+        try:
+            local_parts = splitstream.split_volume_parts(first[2])
+        except (ValueError, OSError):
+            local_parts = None
+        if not local_parts or local_parts != [part[2] for part in parts]:
+            if first:
+                waiting.add(first[1])
+            continue
+        try:
+            fmt = formats.detect_format(first[2])
+        except OSError:
+            fmt = ""
+        if not fmt or fmt == "iso":
+            continue
+        if fmt in ("zip", "7z") and not splitstream.verified_volume_span(local_parts):
+            waiting.add(first[1])
+            continue
+        ready[first[1]] = (first[2], first[3])
+    return ready, waiting
+
+
+def _baidu_row_path(row):
+    """从完成列表行拼出唯一本地路径；格式异常的非归档记录静默忽略。"""
+    name = row.get("name")
+    if not isinstance(name, str) or not name:
+        return None
+    formal = _archive_name(name)
     if "/" in name:
         if formal:
             raise ValueError("百度文件名无法与完整 NAS 路径核对")
-        return None
-    if not formal and not _content_candidate_name(name):
         return None
     try:
         paths = {p for p in (_baidu_path(row.get("savePath"), name),
@@ -493,7 +634,16 @@ def _baidu_file(row):
         if formal:
             raise ValueError("百度网盘未提供唯一、与文件名一致的完整 NAS 文件路径")
         return None
-    path = paths.pop()
+    return paths.pop(), name, formal
+
+
+def _baidu_file(row):
+    target = _baidu_row_path(row)
+    if not target:
+        return None
+    path, name, formal = target
+    if not formal and not _content_candidate_name(name):
+        return None
     if not formal and not _content_archive(path, name):
         return None
     size = _download_number(row.get("size"))
@@ -502,12 +652,129 @@ def _baidu_file(row):
     return path, size
 
 
+def _baidu_detail_rows(uid, row):
+    """读取百度文件夹任务 completed 组的逐文件结果（分页）。"""
+    tid = row.get("id")
+    if not _valid_id(tid):
+        raise ValueError("百度网盘任务缺少有效任务 ID")
+    collected = []
+    total = -1
+    previous = None
+    max_pages = _DETAIL_LIMIT // _DETAIL_PAGE_SIZE + 2
+    for page in range(1, max_pages):
+        data = fncli(uid, "baidu-netdisk", "task", "info", str(tid),
+                     "--state", "completed", "--page", str(page),
+                     "--page-size", str(_DETAIL_PAGE_SIZE))
+        _baidu_error(data)
+        payload = data.get("data", data) if isinstance(data, dict) else data
+        _baidu_error(payload)
+        rows = _task_list(data, ("list",))
+        if not rows:
+            break
+        if previous == rows:
+            raise ValueError("百度网盘重复返回同一页任务明细，未更新监控记录")
+        previous = rows
+        collected.extend(rows)
+        if len(collected) > _DETAIL_LIMIT:
+            raise ValueError("百度网盘任务文件过多，请缩小监控范围或手动处理")
+        page_total = _download_number(data.get("total")) if isinstance(data, dict) else -1
+        if page_total > 0:
+            total = max(total, page_total)
+        if total > 0 and len(collected) >= total:
+            break
+        if total < 0 and len(rows) < _DETAIL_PAGE_SIZE:
+            break
+    if total > 0 and len(collected) < total:
+        raise ValueError("百度网盘任务明细不完整，未更新监控记录")
+    return collected
+
+
+def _baidu_folder_files(uid, row):
+    """文件夹完成记录只提交任务明细中逐个状态完成的压缩包，不扫描本地目录。"""
+    target = _baidu_row_path(row)
+    if not target:
+        return
+    folder, _name, _formal = target
+    prefix = folder.rstrip("/") + "/"
+    rows = _baidu_detail_rows(uid, row)
+    pending = False
+    out = []
+    volume_entries = []
+    for detail in rows:
+        if not isinstance(detail, dict):
+            raise ValueError("百度网盘任务明细格式无法识别")
+        if detail.get("isDir") in (True, 1):
+            continue
+        fail = detail.get("failCode")
+        if str(detail.get("status")) != "5" or (fail is not None and str(fail) != "0"):
+            pending = True
+            continue
+        name = detail.get("name")
+        if not isinstance(name, str) or not name or "\0" in name or "\\" in name or "/" in name or name in (".", ".."):
+            raise ValueError("百度网盘任务明细未提供有效的文件名")
+        if name.startswith("."):
+            continue
+        formal = _archive_name(name)
+        volume = _volume_part("", name) is not None
+        if not formal and not volume and not _content_candidate_name(name):
+            continue
+        path = detail.get("savePath")
+        if not isinstance(path, str) or not _nas_path(path):
+            if formal or volume:
+                raise ValueError("百度网盘任务明细未提供规范的文件路径")
+            continue
+        if not path.startswith(prefix) or os.path.basename(path) != name:
+            if formal or volume:
+                raise ValueError("百度网盘任务明细路径与目标文件夹不一致")
+            continue
+        size = _download_number(detail.get("size"))
+        if size <= 0:
+            if formal or volume:
+                raise ValueError("百度网盘未提供有效的文件大小")
+            continue
+        if volume:
+            volume_entries.append((path, size, name))
+            continue
+        if not formal and not _content_archive(path, name):
+            continue
+        out.append((path, size))
+    if pending:
+        raise ValueError("百度网盘文件夹任务仍有文件未完成，稍后重试")
+    if volume_entries and not baidu_folder_active(uid, row):
+        out.extend(_volume_candidates(volume_entries))
+    yield from out
+
+
 def _baidu_files(uid, row):
-    # 完成列表行已给出 name、targetPath/savePath 和 size，直接核对唯一文件。
-    # 真机 task info 的 list 恒为空，不再额外请求任务明细。
+    # 完成列表行给出 name、targetPath/savePath；单文件直接核对唯一文件，
+    # 文件夹记录使用 task info 的逐文件结果，不扫描目录。
+    target = _baidu_row_path(row)
+    if not target:
+        return
+    path, _name, _formal = target
+    try:
+        is_dir = os.path.isdir(path) and not os.path.islink(path)
+    except OSError:
+        is_dir = False
+    if row.get("isDir") in (True, 1) or is_dir:
+        yield from _baidu_folder_files(uid, row)
+        return
     item = _baidu_file(row)
     if item:
         yield item
+
+
+def baidu_folder_active(uid, row):
+    """文件夹任务是否仍在百度未完成组中（完成组会提前列出已完成的子文件）。"""
+    tid = row.get("id")
+    if not _valid_id(tid):
+        raise ValueError("百度网盘任务缺少有效任务 ID")
+    data = fncli(uid, "baidu-netdisk", "task", "info", str(tid),
+                 "--state", "running", "--page", "1", "--page-size", "200")
+    _baidu_error(data)
+    payload = data.get("data", data) if isinstance(data, dict) else data
+    _baidu_error(payload)
+    return bool(_task_list(data, ("list",)))
 
 
 def _fnos_task_path(row, name):
@@ -538,7 +805,7 @@ def _fnos_task_path(row, name):
 
 
 def _fnos_file(row):
-    """按下载中心任务列表给出的保存目录、文件名和大小核对唯一文件，不扫描目录。"""
+    """按下载中心任务列表给出的保存目录、文件名和大小核对唯一文件。"""
     name = row.get("name")
     formal = _archive_name(name)
     if not formal and (not isinstance(name, str) or not name or "\0" in name or "\\" in name
@@ -560,8 +827,114 @@ def _fnos_file(row):
     return path, size
 
 
+def _fnos_bt_path(row, name):
+    """按 qBittorrent 文件明细名称拼出保存路径：多文件位于任务名目录下，单文件直接位于保存目录。"""
+    if not isinstance(name, str) or not name or "\0" in name or "\\" in name:
+        raise ValueError("下载中心未提供有效的文件名")
+    rel = name[1:] if name.startswith("/") else name
+    parts = rel.split("/")
+    if not rel or any(part in ("", ".", "..") for part in parts):
+        raise ValueError("下载中心文件名包含无效路径段")
+    base = row.get("save_dir")
+    if not isinstance(base, str) or not base.strip():
+        raise ValueError("下载中心未提供保存目录")
+    base = base.strip().rstrip("/")
+    if not _nas_path(base):
+        raise ValueError("下载中心保存目录不是完整 NAS 路径")
+    task_name = row.get("name")
+    if (not isinstance(task_name, str) or not task_name or "\0" in task_name
+            or "\\" in task_name or "/" in task_name or task_name in (".", "..")):
+        raise ValueError("下载中心未提供有效的任务名称")
+    root = base + "/" + task_name
+    try:
+        root_is_dir = os.path.isdir(root) and not os.path.islink(root)
+    except OSError:
+        root_is_dir = False
+    if len(parts) == 1 and parts[0] == task_name and not root_is_dir:
+        path = base + "/" + parts[0]
+    else:
+        path = root + "/" + "/".join(parts)
+    if not _nas_path(path):
+        raise ValueError("下载中心保存路径无效")
+    return path
+
+
+def _fnos_bt_files(uid, row):
+    """BT 任务使用 download files 的逐文件结果，仅提交 progress 已完成的压缩包。"""
+    details = fncli(uid, "download", "files", str(row.get("id")))
+    if isinstance(details, dict):
+        details = _fnos_payload(details)
+    if not isinstance(details, list):
+        raise ValueError("下载中心未返回任务文件明细")
+    pending = False
+    out = []
+    volume_entries = []
+    for item in details:
+        if not isinstance(item, dict):
+            raise ValueError("下载中心任务文件明细格式无法识别")
+        priority = _download_number(item.get("priority"))
+        if priority == 0:
+            continue
+        progress = item.get("progress")
+        if isinstance(progress, bool) or not isinstance(progress, (int, float)):
+            raise ValueError("下载中心任务文件明细缺少有效进度")
+        if progress < 1:
+            pending = True
+            continue
+        name = item.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError("下载中心未提供有效的文件名")
+        if _hidden_relative(name):
+            continue
+        formal = _archive_name(name)
+        volume = _volume_part("", name) is not None
+        if not formal and not volume and not _content_candidate_name(name):
+            continue
+        size = _download_number(item.get("size"))
+        if size <= 0:
+            if formal or volume:
+                raise ValueError("下载中心未提供有效的文件大小")
+            continue
+        path = _fnos_bt_path(row, name)
+        if volume:
+            volume_entries.append((path, size, name))
+            continue
+        if not formal and not _content_archive(path, name):
+            continue
+        out.append((path, size))
+    if pending:
+        raise ValueError("下载中心任务文件尚未完成，稍后重试")
+    if volume_entries:
+        out.extend(_volume_candidates(volume_entries))
+    yield from out
+
+
+def _fnos_files(uid, row):
+    """下载中心任务只使用自身给出的文件结果：BT 任务读逐文件进度，普通任务核对唯一文件，不扫描目录。"""
+    if str(row.get("type") or "") == "qbt":
+        yield from _fnos_bt_files(uid, row)
+        return
+    name = row.get("name")
+    path = None
+    if isinstance(name, str) and name and "\0" not in name and "\\" not in name and name not in (".", ".."):
+        try:
+            path = _fnos_task_path(row, name)
+        except ValueError:
+            path = None
+    if path:
+        try:
+            is_dir = os.path.isdir(path) and not os.path.islink(path)
+        except OSError:
+            is_dir = False
+        if is_dir:
+            raise ValueError("该下载任务未提供逐文件状态，已保留等待或请手动处理")
+    item = _fnos_file(row)
+    if item:
+        yield item
+
+
 def completed_files(uid, provider, row):
-    """只使用下载器明确给出的完成记录。无完整路径时禁止扫描目录、匹配同名文件或猜测路径。"""
+    """只使用下载器明确给出的完成记录与逐文件结果；无完整路径或逐文件状态时禁止猜测或扫描目录。"""
     if provider == "baidu":
         yield from _baidu_files(uid, row)
         return
@@ -571,9 +944,7 @@ def completed_files(uid, provider, row):
             or _download_number(row.get("completion_time")) <= 0
             or str(row.get("error_code") or 0) != "0" or row.get("error_message")):
         raise ValueError("下载中心任务未确认完成")
-    item = _fnos_file(row)
-    if item:
-        yield item
+    yield from _fnos_files(uid, row)
 
 
 def _within_roots(path, roots):
@@ -593,9 +964,10 @@ def _audit_line(uid, provider, result):
     readable = denied = missing = invalid = 0
     roots = None
     roots_loaded = False
-    for row in result.values():
+    volume_ready, _volume_waiting = single_volume_groups(uid, provider, result)
+    for key, row in result.items():
         try:
-            items = list(completed_files(uid, provider, row))
+            items = [volume_ready[key]] if key in volume_ready else list(completed_files(uid, provider, row))
         except (ValueError, OSError):
             invalid += 1
             continue
