@@ -45,7 +45,7 @@ jobs:
           echo "YUZIP_AES_LIB=$PWD/rust/yuzip-aes/target/release/libyuzip_aes.so" >> "$GITHUB_ENV"
 
       - name: 语法检查（Python）
-        run: python3 -m py_compile src/server.py src/yuzip_server/*.py tools/tests-regress.py tools/tests-features.py tools/test_resolve_confirm.py tools/test_split_bigfile.py tools/test_split_merge.py tools/tests-uninstall.py tools/test_split_integrity.py tools/build_appjs.py tools/trim_python.py tools/fix_fpk_modes.py tools/bench-extract.py
+        run: python3 -m py_compile src/server.py src/yuzip_server/*.py tools/*.py tools/regress_sections/*.py
 
       - name: 前端语法和自动解压测试（Node）
         run: |

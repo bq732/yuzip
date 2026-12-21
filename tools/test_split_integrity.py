@@ -1,6 +1,6 @@
 """拆包完整性测试：保证 server.py 门面与 yuzip_server/ 模块包的契约成立。
 
-背景：后端拆为 19 个职责模块 + 公共 config，由 yuzip_server/__init__.py 按固定
+背景：后端拆为多个职责模块 + 公共 config，由 yuzip_server/__init__.py 按固定
 顺序导入并注入兄弟模块别名；server.py 保留旧的 ``import server`` 用法并把
 模块级重绑转发给真正拥有符号的模块。本测试防止以下回归：
   - 模块丢失 / 清单与目录不一致 / 顶层定义重复或遗漏；
