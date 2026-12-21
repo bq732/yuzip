@@ -325,17 +325,6 @@ def _download_rule(data, uid, rules):
                 dest=output, recursive=recursive, seedPolicy=seed_policy, enabled=True, **options)
 
 
-def _path_within_roots(path, roots):
-    if roots is None:
-        return True
-    real = os.path.realpath(path)
-    for root in roots:
-        base = root.rstrip("/") or "/"
-        if real == base or real.startswith((base if base == "/" else base + "/")):
-            return True
-    return False
-
-
 _DEDUP_LIMIT = 4096
 _DEDUP_CHECK_PER_ROUND = 64
 
@@ -716,7 +705,7 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
                 if not roots_loaded:
                     roots = acl.directory_roots(uid, fresh=True)
                     roots_loaded = True
-                if not _path_within_roots(folder, roots):
+                if not sources.within_roots(folder, roots):
                     run["permission"] += 1
                     continue
             try:
@@ -955,7 +944,7 @@ def _history_preview(uid, state, rule):
             for path, size in items:
                 if not _download_matches(rule, os.path.dirname(path)):
                     continue
-                if not rule["source"] and not _path_within_roots(os.path.dirname(path), roots):
+                if not rule["source"] and not sources.within_roots(os.path.dirname(path), roots):
                     continue
                 dest = rule["dest"] or os.path.dirname(path)
                 try:

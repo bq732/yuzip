@@ -62,6 +62,36 @@ def _stage_inventory(source, final, job):
     return files, dirs, size
 
 
+def _target_unchanged(dest, stamp, written_stamp=None):
+    """目标仍是提交时的文件：前 4 项指纹一致，且（若给了）完整指纹一致。"""
+    actual = _stamp(dest)
+    return actual[:4] == stamp[:4] and (written_stamp is None or actual == written_stamp)
+
+
+def _restore_entry(dest, old, stamp, written_stamp=None, unique=False):
+    """把备份 old 放回 dest；提交回滚与 API 恢复共用同一套源/目标指纹校验。
+
+    unique=True 时不覆盖用户后续写入（另选“恢复”名并用硬链接）；否则先删掉未被外部改动的新文件再换回原件。
+    """
+    _yz_pathutil.recheck_path(dest)
+    if unique:
+        if os.path.lexists(dest):
+            dest = _yz_pathutil.unique_target(dest + ".恢复")
+        os.link(old, dest, follow_symlinks=False)
+        if _stamp(dest)[:4] != tuple(stamp)[:4] or _stamp(old) != _stamp(dest):
+            raise ValueError("恢复期间文件发生变化，请手动核对")
+        _sync_dir(os.path.dirname(dest))
+        os.unlink(old)
+        return dest
+    if os.path.lexists(dest):
+        if not _target_unchanged(dest, stamp, written_stamp):
+            raise OSError("目标已被其他进程修改")
+        os.unlink(dest)
+    if old:
+        os.replace(old, dest)
+    return dest
+
+
 def _merge_stage_into(source, final, overwrite, job, files, dirs):
     # 备份独立于暂存区，回滚失败或异常断电时保留原件及路径映射。
     undo, created, written = [], [], {}
@@ -129,14 +159,7 @@ def _merge_stage_into(source, final, overwrite, job, files, dirs):
         leftovers = []
         for dest, old, stamp in reversed(undo):
             try:
-                _yz_pathutil.recheck_path(dest)
-                if os.path.lexists(dest):
-                    actual = _stamp(dest)
-                    if actual[:4] != stamp[:4] or (dest in written and actual != written[dest]):
-                        raise OSError("目标已被其他进程修改")
-                    os.unlink(dest)
-                if old:
-                    os.replace(old, dest)
+                _restore_entry(dest, old, stamp, written.get(dest))
             except (OSError, ValueError):
                 leftovers.append(dest)
         for directory in reversed(created):
@@ -307,17 +330,11 @@ def restore(uid, key):
     """不覆盖用户的后续写入。以排他硬链接恢复，源和目标在同盘。"""
     restored = []
     with _recovery_lock:
+        old = None
         for old, dest, stamp in _records(uid, key):
             if _yz_acl.acl_denied(os.path.dirname(old), uid, "write"):
                 raise ValueError("没有恢复目录写权限")
-            if os.path.lexists(dest):
-                dest = _yz_pathutil.unique_target(dest + ".恢复")
-            os.link(old, dest, follow_symlinks=False)
-            if _stamp(dest)[:4] != tuple(stamp) or _stamp(old) != _stamp(dest):
-                raise ValueError("恢复期间文件发生变化，请手动核对")
-            _sync_dir(os.path.dirname(dest))
-            os.unlink(old)
-            restored.append(dest)
+            restored.append(_restore_entry(dest, old, stamp, unique=True))
         if not restored:
             raise ValueError("没有可恢复的文件，请刷新并检查权限")
         # 未恢复、被修改的备份保留。只清理已空的恢复目录。

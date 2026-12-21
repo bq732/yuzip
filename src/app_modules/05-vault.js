@@ -164,7 +164,10 @@ $('btn-vault-add').onclick = async () => {
   }
 };
 
-$('vault-search').oninput = renderVault;
+$('vault-search').oninput = (() => {
+  let t = null;
+  return () => { clearTimeout(t); t = setTimeout(renderVault, 150); };
+})();
 document.addEventListener('visibilitychange', () => { if (document.hidden) maskVaultPasswords(); });
 
 // 备份只在浏览器中加解密。文件中保留格式版本、盐及随机 IV。

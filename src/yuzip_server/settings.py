@@ -1,5 +1,8 @@
 # —— 职责：可选功能配置、密码候选与自动尝试、内层包密码跳过信号 ——
+import base64
 import collections
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -155,6 +158,57 @@ MAX_PASSWORD_CANDIDATES = 240
 _AUTO_PWD_CACHE = collections.OrderedDict()
 _AUTO_PWD_CACHE_LOCK = threading.Lock()
 _AUTO_PWD_CACHE_MAX = 128
+# 跨任务缓存里的密码不以明文长期驻留：用进程内随机密钥封装，进程退出即失效。
+_AUTO_PWD_SEAL_KEY = os.urandom(32)
+_AUTO_PWD_SEAL_DOMAIN = b"yuzip-pwd-cache"
+
+
+def _auto_pwd_seal(cand):
+    entry = dict(cand)
+    pwd = entry.get("password")
+    if not isinstance(pwd, str) or not pwd:
+        return entry
+    data = pwd.encode("utf-8")
+    nonce = os.urandom(16)
+    stream = bytearray()
+    counter = 0
+    while len(stream) < len(data):
+        stream += hashlib.blake2b(nonce + counter.to_bytes(8, "big"),
+                                  key=_AUTO_PWD_SEAL_KEY, digest_size=32).digest()
+        counter += 1
+    cipher = bytes(a ^ b for a, b in zip(data, stream))
+    tag = hmac.new(_AUTO_PWD_SEAL_KEY, _AUTO_PWD_SEAL_DOMAIN + nonce + cipher,
+                   hashlib.sha256).digest()
+    entry["password"] = None
+    entry["_sealedPassword"] = base64.b64encode(nonce + tag + cipher).decode("ascii")
+    return entry
+
+
+def _auto_pwd_open(entry):
+    """还原跨任务缓存条目；封装损坏（如密钥已换代）时返回 None 按未命中处理。"""
+    entry = dict(entry)
+    sealed = entry.pop("_sealedPassword", None)
+    if sealed is None:
+        return entry
+    try:
+        raw = base64.b64decode(sealed, validate=True)
+        if len(raw) < 16 + 32:
+            return None
+        nonce, tag, cipher = raw[:16], raw[16:48], raw[48:]
+        expect = hmac.new(_AUTO_PWD_SEAL_KEY, _AUTO_PWD_SEAL_DOMAIN + nonce + cipher,
+                          hashlib.sha256).digest()
+        if not hmac.compare_digest(tag, expect):
+            return None
+        stream = bytearray()
+        counter = 0
+        while len(stream) < len(cipher):
+            stream += hashlib.blake2b(nonce + counter.to_bytes(8, "big"),
+                                      key=_AUTO_PWD_SEAL_KEY, digest_size=32).digest()
+            counter += 1
+        entry["password"] = bytes(a ^ b for a, b in zip(cipher, stream)).decode("utf-8")
+        return entry
+    except Exception:
+        return None
 
 
 def password_bytes(password, encoding=""):
@@ -345,7 +399,11 @@ def auto_password_cache_get(uid, path, settings=None, job=None):
             _AUTO_PWD_CACHE.pop(key, None)
             return None
         _AUTO_PWD_CACHE.move_to_end(key)
-        return dict(item[1])
+        opened = _auto_pwd_open(item[1])
+        if opened is None:
+            _AUTO_PWD_CACHE.pop(key, None)
+            return None
+        return opened
 
 
 def auto_password_cache_put(uid, path, cand, settings=None, job=None):
@@ -369,7 +427,7 @@ def auto_password_cache_put(uid, path, cand, settings=None, job=None):
         if not _auto_pwd_cache_enabled(get_settings(uid)):
             return
         with _AUTO_PWD_CACHE_LOCK:
-            _AUTO_PWD_CACHE[key] = (time.monotonic(), dict(cand))
+            _AUTO_PWD_CACHE[key] = (time.monotonic(), _auto_pwd_seal(cand))
             _AUTO_PWD_CACHE.move_to_end(key)
             while len(_AUTO_PWD_CACHE) > _AUTO_PWD_CACHE_MAX:
                 _AUTO_PWD_CACHE.popitem(last=False)

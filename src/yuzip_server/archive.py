@@ -145,18 +145,22 @@ def archive_format_capabilities(fmt):
             'password': base in ('7z', 'zip'),
             'passwordEncoding': base == 'zip'}
 
+def _names_for_base(directory, base, entries=None):
+    """在目录条目中挑出 `base` 本体及其分卷名；entries 可由调用方复用同一次 listdir。"""
+    if entries is None:
+        try:
+            entries = os.listdir(directory)
+        except OSError:
+            entries = ()
+    return [base] + [name for name in entries
+                     if name.startswith(base + ".") and name[len(base) + 1:].isdigit()]
+
+
 def _output_names(out):
     """输出归档本体与它当前的所有分卷名（同一目录下）。"""
     base = os.path.basename(out)
     directory = os.path.dirname(out) or "."
-    names = [base]
-    try:
-        for name in os.listdir(directory):
-            if name.startswith(base + ".") and name[len(base) + 1:].isdigit():
-                names.append(name)
-    except OSError:
-        pass
-    return directory, names
+    return directory, _names_for_base(directory, base)
 
 def count_volumes(out):
     """为 `out` 生成的分卷数量（未分卷时为 0）。"""
@@ -167,9 +171,14 @@ def _promote_output(temp, final):
     directory = os.path.dirname(final) or "."
     tbase = os.path.basename(temp)
     fbase = os.path.basename(final)
-    _, tnames = _output_names(temp)
+    # 替换与回滚都在同一目录：只列一次目录，同时取临时名与正式名各自的卷表。
+    try:
+        entries = os.listdir(directory)
+    except OSError:
+        entries = ()
+    tnames = _names_for_base(directory, tbase, entries)
     # 替换前先备份所有旧分卷，任一分卷失败即整体回滚：宁可多几次 rename，也不留下半新半旧的包。
-    _, old_names = _output_names(final)
+    old_names = _names_for_base(directory, fbase, entries)
     backups = {}
     kept = set()
     failed = []
@@ -387,15 +396,17 @@ def _do_archive_impl(job, params):
     if base_fmt in ("xz", "bz2", "gz") and (len(sources) > 1 or os.path.isdir(sources[0])):
         raise ValueError("%s 只能压缩单个文件；目录或多个文件请改用 tar.%s" % (fmt, base_fmt))
 
+    def _spawn_tar_stream(srcs, dummy):
+        # -so 时首参仅为归档名，用 /dev/null 占位不落盘。
+        return subprocess.Popen([_yz_config.SEVENZ, "a", "-ttar", "-so", "-y", "-bb0", dummy] + srcs,
+                                cwd=tempfile.gettempdir(), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
     def _tar_stream_pipeline(srcs, p2cmd, out_path, fmt_name, method, label):
         """把 7zz -so 的 tar 流经管道送进压缩器写出 out_path；两进程都登记到 job["procs"]。"""
-        stream_dir = tempfile.gettempdir()
-        # -so 时首参仅为归档名，用 /dev/null 占位不落盘。
         dummy = _yz_splitstream.stream_dummy()
         try:
-            p1 = subprocess.Popen([_yz_config.SEVENZ, "a", "-ttar", "-so", "-y", "-bb0", dummy] + srcs,
-                                  cwd=stream_dir, stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            p1 = _spawn_tar_stream(srcs, dummy)
             # 必须二进制块读：text 流 read(n) 会攒满块或等到 EOF 才返回，导致进度积压到进程退出才显示。
             try:
                 p2 = subprocess.Popen(p2cmd, stdin=p1.stdout, stdout=subprocess.PIPE,
@@ -513,15 +524,12 @@ def _do_archive_impl(job, params):
     def _zstd_via_lib(srcs, fmt_name, level_z, threads, multi):
         """进程内 libzstd 压缩：tar.zst 走 7zz tar 流，zst 单文件直压。"""
         # tar.zst 多源经 7zz -so 再喂 libzstd；zst 仅单文件。
-        stream_dir = tempfile.gettempdir()
         dummy = _yz_splitstream.stream_dummy()
         p1 = None
         src_stream = None
         try:
             if multi:
-                p1 = subprocess.Popen([_yz_config.SEVENZ, "a", "-ttar", "-so", "-y", "-bb0", dummy] + srcs,
-                                      cwd=stream_dir, stdin=subprocess.DEVNULL,
-                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                p1 = _spawn_tar_stream(srcs, dummy)
                 src_stream = p1.stdout
             else:
                 src_stream = open(srcs[0], "rb")

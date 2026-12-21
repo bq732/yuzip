@@ -168,6 +168,50 @@ def _prefixed_7z_offset(path):
 def _has_prefixed_7z(path):
     return _prefixed_7z_offset(path) >= 0
 
+def _prefixed_7z_and_rar_offsets(path):
+    """单次流式扫描同时定位带前缀的 7z（校验 Start Header CRC）与 RAR，避免同一文件先后扫两遍。"""
+    sevenz = -1
+    rar = -1
+    try:
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            limit = min(size, SEVENZ_PREFIX_LIMIT + 32)
+            rar_limit = min(size, _yz_splitstream.RAR_PREFIX_SCAN_LIMIT)
+            rar_sigs = _yz_splitstream.RAR_SIGNATURES
+            tail = b""
+            pos = 0
+            while pos < limit:
+                chunk = f.read(min(1024 * 1024, limit - pos))
+                if not chunk:
+                    break
+                data = tail + chunk
+                base = pos - len(tail)
+                if rar < 0:
+                    hits = []
+                    for sig in rar_sigs:
+                        idx = data.find(sig)
+                        if idx >= 0 and base + idx < rar_limit:
+                            hits.append(base + idx)
+                    if hits:
+                        rar = min(hits)
+                if sevenz < 0:
+                    start = data.find(SEVENZ_SIGNATURE)
+                    while 0 <= start <= len(data) - 32:
+                        crc, offset, length = struct.unpack_from("<IQQ", data, start + 8)
+                        end = base + start + 32
+                        if (data[start + 6] == 0 and end + offset + length <= size
+                                and crc == _yz_extract._native_crc32(data[start + 12:start + 32])):
+                            sevenz = base + start
+                            break
+                        start = data.find(SEVENZ_SIGNATURE, start + 1)
+                pos += len(chunk)
+                tail = data[-31:]
+                if sevenz >= 0 and rar >= 0:
+                    break
+    except OSError:
+        pass
+    return sevenz, rar
+
 def _detect_format_uncached(path):
     """真正执行魔数嗅探（无缓存）：先 O(1) 头部判断，带前缀包才读尾部或扫描。"""
     head = _head_bytes(path, 512)
@@ -203,9 +247,9 @@ def _detect_format_uncached(path):
                 return "iso"
     except Exception:
         pass
-    if _has_prefixed_7z(path):
+    sevenz_off, rar_offset = _prefixed_7z_and_rar_offsets(path)
+    if sevenz_off >= 0:
         return "7z"
-    rar_offset = _yz_splitstream.rar_prefix_offset(path)
     if rar_offset >= 0:
         with open(path, "rb") as f:
             f.seek(rar_offset)

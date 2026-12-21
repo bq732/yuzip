@@ -947,7 +947,8 @@ def completed_files(uid, provider, row):
     yield from _fnos_files(uid, row)
 
 
-def _within_roots(path, roots):
+def within_roots(path, roots):
+    """路径 realpath 后是否落在任一监控根目录内；roots 为 None 表示不限。"""
     if roots is None:
         return True
     real = os.path.realpath(path)
@@ -979,7 +980,7 @@ def _audit_line(uid, provider, result):
                 if not roots_loaded:
                     roots = acl.directory_roots(uid, fresh=True)
                     roots_loaded = True
-                if (not _within_roots(path, roots) or acl.acl_denied(path, uid, "read")
+                if (not within_roots(path, roots) or acl.acl_denied(path, uid, "read")
                         or not os.access(path, os.R_OK)):
                     denied += 1
                 else:

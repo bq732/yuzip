@@ -177,6 +177,16 @@ def _build_prepared(entries, encoder):
     return prepared
 
 
+def _precheck_zip_output(job, out, total_bytes):
+    uid = job.get("uid") if job else None
+    if _yz_acl.acl_denied(out, uid, "write"):
+        raise ValueError("当前用户没有写入目标目录的权限")
+    _yz_acl._check_free_space(out, total_bytes, job=job)
+    parent = os.path.dirname(out)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+
 def zip_archive_with_codec(job, sources, out, codec, level=6, volume=None):
     """用 Rust 原生内核写 ZIP；成员名按指定编码转成原始字节，不置 UTF-8 标志。"""
     try:
@@ -187,16 +197,8 @@ def zip_archive_with_codec(job, sources, out, codec, level=6, volume=None):
         raise ValueError("传统编码 ZIP 不支持分卷；如需分卷请选择 UTF-8 或 7z 格式")
 
     entries, total_bytes = _prepare_entries(sources)
-    total = max(1, len(entries))
     level = max(1, min(9, int(level or 6)))
-    uid = job.get("uid") if job else None
-    if _yz_acl.acl_denied(out, uid, "write"):
-        raise ValueError("当前用户没有写入目标目录的权限")
-    _yz_acl._check_free_space(out, total_bytes, job=job)
-
-    parent = os.path.dirname(out)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
+    _precheck_zip_output(job, out, total_bytes)
 
     try:
         prepared = _build_prepared(entries, lambda arc: _encode_entry_name(arc, codec))
@@ -217,13 +219,7 @@ def zip_archive_aes(job, sources, out, password, encoding="gbk", level=6):
 
     entries, total_bytes = _prepare_entries(sources)
     level = max(1, min(9, int(level or 6)))
-    uid = job.get("uid") if job else None
-    if _yz_acl.acl_denied(out, uid, "write"):
-        raise ValueError("当前用户没有写入目标目录的权限")
-    _yz_acl._check_free_space(out, total_bytes, job=job)
-    parent = os.path.dirname(out)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
+    _precheck_zip_output(job, out, total_bytes)
 
     try:
         prepared = _build_prepared(entries, lambda arc: arc.encode("utf-8"))

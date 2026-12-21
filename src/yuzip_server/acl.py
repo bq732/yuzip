@@ -162,6 +162,25 @@ def _release_space(job):
         _SPACE.pop(id(job), None)
 
 
+def _hold_space(path, need_bytes):
+    """登记一个随临时文件存续的磁盘预留（如合并后的分卷归档），文件删除时经 _release_space_path 归还。"""
+    if not path:
+        return
+    try:
+        device = os.stat(nearest_existing(path)).st_dev
+    except OSError:
+        return
+    with _SPACE_LOCK:
+        _SPACE[("path", path)] = (device, need_bytes, path)
+
+
+def _release_space_path(path):
+    if not path:
+        return
+    with _SPACE_LOCK:
+        _SPACE.pop(("path", path), None)
+
+
 def _allocated(path):
     """只抵扣已经实际落盘的字节。限制单次统计工作量，遗漏时保守预留。"""
     if not path:
@@ -215,8 +234,10 @@ def _check_free_space(dest, need_bytes, job=None):
     raise _yz_extract.ExtractLimitExceeded(msg)
 
 
-def _existing_child_dirs(path, limit=3):
-    """取目录下最多 limit 个已存在的子目录，供“授权继承”取证用。"""
+_CHILD_PROOF_SCAN_CAP = 32
+
+def _existing_child_dirs(path, limit=_CHILD_PROOF_SCAN_CAP):
+    """列出目录下的全部子目录（最多 limit 个），供“授权继承”取证用；超出上限返回 None 表示不可全量取证。"""
     out = []
     try:
         with os.scandir(path) as it:
@@ -226,24 +247,25 @@ def _existing_child_dirs(path, limit=3):
                         out.append(entry.path)
                 except OSError:
                     continue
-                if len(out) >= limit:
-                    break
+                if len(out) > limit:
+                    return None
     except OSError:
-        return []
+        return None
     return out
 
 
 def _children_prove_grant(path, uid, mode):
-    """网关对已授权共享目录根有误报（writable=false），最多抽查 3 个已存在子目录，全部可写才放行。
-    目标目录本身必须位于授权根边界内：只有子目录获授权、父目录不在任何授权根时不得反推放行。"""
-    if _within_authorized(path, uid, mode) is not True:
+    """网关对已授权共享目录根有误报（writable=false）时，仅当该目录下**全部**子目录都明确可写才放行。
+    只抽查前几个会留下“只对个别子目录有写权限却反推父目录可写”的越权面；目标目录本身必须位于授权根边界内，
+    子目录数量超过上限或任一子目录不可写/无法判定时一律拒绝。"""
+    if mode != "write" or _within_authorized(path, uid, mode) is not True:
         return False
-    # _existing_child_dirs 内部已 scandir，无需预判。
     children = _existing_child_dirs(path)
     if not children:
         return False
     if all(check_acl(child, uid, mode) is True for child in children):
-        _yz_http_helpers.log("ACL: %s 被网关拒绝，但子目录均授予写权限，按授权继承放行" % path)
+        _yz_http_helpers.log("ACL: %s 被网关拒绝，但全部 %d 个子目录均授予写权限，按授权继承放行"
+                             % (path, len(children)))
         return True
     return False
 

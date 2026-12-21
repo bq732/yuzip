@@ -5,7 +5,7 @@ function updateDestination() {
   if (!listing || batch) $('panel-extract').classList.remove('compact-source');
   $('source-toggle').textContent = $('panel-extract').classList.contains('compact-source') ? '更换或添加' : '收起';
   const src = currentExtractPath();
-  const home = $('extract-dest').value.trim() || src.slice(0,src.lastIndexOf('/'));
+  const home = $('extract-dest').value.trim() || parentPath(src);
   const root = treeRoot?.children.size === 1 ? treeRoot.children.values().next().value : null;
   const name = listing?.outputRoot || (root?.folder ? root.name : src.split('/').pop().replace(/(\.tar)?\.[^.]+$/i, ''));
   $('target-preview').textContent = batch ? '分别按包名或顶层文件夹输出' :

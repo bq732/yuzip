@@ -979,7 +979,10 @@ $('btn-vault-add').onclick = async () => {
   }
 };
 
-$('vault-search').oninput = renderVault;
+$('vault-search').oninput = (() => {
+  let t = null;
+  return () => { clearTimeout(t); t = setTimeout(renderVault, 150); };
+})();
 document.addEventListener('visibilitychange', () => { if (document.hidden) maskVaultPasswords(); });
 
 // 备份只在浏览器中加解密。文件中保留格式版本、盐及随机 IV。
@@ -1750,6 +1753,9 @@ async function doList(password, passwordEncoding) {
       toast('已自动匹配密码（来源：' + listing.autoPassword.source + '）');
     } else if (usePwd) {
       setSessionPassword(usePwd, useEnc, path);
+    } else if (password !== undefined) {
+      // 显式传入空密码也要清掉旧绑定，否则同名包下次会沿用旧缓存密码
+      clearSessionPassword();
     }
     // 从文件管理器打开且开启自动开始解压：列出内容后直接开始
     consumeAutoStartAfterList(path, result);
@@ -2043,11 +2049,17 @@ let flatRows = [], filteredTree = false, firstRow = -1;
 const ROW_HEIGHT = 46;
 function sortKids(node) {
   const order = $('tree-sort').value;
+  // 子节点集合与 _size 在构建后不变：同一排序方式的子列表缓存复用，避免每次展开/勾选全量重排
+  if (node._sorted && node._sorted.order === order && node._sorted.size === node.children.size) {
+    return node._sorted.list;
+  }
   const ext = n => n.name.split('.').pop();
-  return [...node.children.values()].sort((a,b) =>
+  const list = [...node.children.values()].sort((a,b) =>
     Number(!!b.folder) - Number(!!a.folder) ||
     (order === 'size' ? b._size - a._size : order === 'type' ? NAME_COLLATOR.compare(ext(a), ext(b)) : 0) ||
     NAME_COLLATOR.compare(a.name,b.name));
+  node._sorted = { order, size: node.children.size, list };
+  return list;
 }
 function toggleTreeNode(node) {
   node._expanded = !node._expanded;
@@ -2083,7 +2095,7 @@ function renderTree(reset = false) {
   const only = $('tree-only').checked;
   filteredTree = !!(term || only);
   flatRows = []; firstRow = -1;
-  const stack = sortKids(treeRoot).reverse().map(n => [n,0]);
+  const stack = [...sortKids(treeRoot)].reverse().map(n => [n,0]);
   while (stack.length) {
     const [node, depth] = stack.pop();
     if (!filteredTree) flatRows.push([node,depth]);
@@ -2091,7 +2103,7 @@ function renderTree(reset = false) {
       flatRows.push([node,0]);
     }
     if (node.children.size && (filteredTree || node._expanded)) {
-      for (const c of sortKids(node).reverse()) stack.push([c,depth+1]);
+      for (const c of [...sortKids(node)].reverse()) stack.push([c,depth+1]);
     }
   }
   $('select-label').textContent = filteredTree ? '全选结果' : '全选';
@@ -2247,7 +2259,7 @@ function drawPage() {
   const {offset, entries, matched, fileCount, selected, exclude} = listing;
   const chosen = e => selected.has(e.memberId) !== exclude;
   const fl = $('filelist');
-  fl.innerHTML = '';
+  const frag = document.createDocumentFragment();
   const toggle = $('page-toggle');
   const update = () => {
     const n = exclude ? fileCount - selected.size : selected.size;
@@ -2286,8 +2298,9 @@ function drawPage() {
     size.className = 'file-size muted';
     size.textContent = humanSize(e.Size);
     row.append(box,name,pathDetails(e.Path),size);
-    fl.appendChild(row);
+    frag.appendChild(row);
   }
+  fl.replaceChildren(frag);
   toggle.disabled = !entries.length;
   toggle.onclick = () => {
     const check = !entries.every(chosen);
@@ -2352,6 +2365,24 @@ function renderChips(containerId, list, withStats, onRemove) {
     if (!byBase.has(base)) byBase.set(base, []);
     byBase.get(base).push(p);
   }
+  // 预先把每个组内所有后缀的出现次数算好，消歧时按层数查表而非对每个 chip 线性扫描 rivals
+  const suffixCounts = new Map();
+  for (const [base, group] of byBase) {
+    if (group.length < 2) continue;
+    const uniq = new Set(group);
+    if (uniq.size < 2) continue;
+    const counts = new Map();
+    for (const p of uniq) {
+      const parts = p.split('/');
+      let suffix = parts[parts.length - 1];
+      // 只统计「有前缀」的后缀：旧逻辑用 p.endsWith('/'+suffix)，等长的整条路径不算对手
+      for (let count = 2; count < parts.length; count++) {
+        suffix = parts[parts.length - count] + '/' + suffix;
+        counts.set(suffix, (counts.get(suffix) || 0) + 1);
+      }
+    }
+    suffixCounts.set(base, counts);
+  }
   list.forEach((s, i) => {
     const chip = document.createElement('span'); chip.className = 'chip';
     chip.dataset.path = s;   
@@ -2364,11 +2395,22 @@ function renderChips(containerId, list, withStats, onRemove) {
     name.textContent = short[i] || s;
     if (duplicate.has(short[i])) {
       const parts = s.split('/');
-      const rivals = byBase.get(short[i]) || [];
-      for (let count = 2; count <= parts.length; count++) {
-        const suffix = parts.slice(-count).join('/');
-        name.textContent = suffix;
-        if (!rivals.some(p => p !== s && p.endsWith('/' + suffix))) break;
+      const counts = suffixCounts.get(short[i]);
+      if (counts) {
+        let suffix = short[i];
+        for (let count = 2; count <= parts.length; count++) {
+          suffix = parts[parts.length - count] + '/' + suffix;
+          name.textContent = suffix;
+          if (counts.get(suffix) === 1) break;
+        }
+      } else {
+        // 列表里只有完全相同的重复路径时，旧逻辑在 count=2 即判定无对手
+        const rivals = byBase.get(short[i]) || [];
+        for (let count = 2; count <= parts.length; count++) {
+          const suffix = parts.slice(-count).join('/');
+          name.textContent = suffix;
+          if (!rivals.some(p => p !== s && p.endsWith('/' + suffix))) break;
+        }
       }
     }
     chip.appendChild(name);
@@ -2442,7 +2484,7 @@ function currentDir() {
   
   const first = sources[0] || '';
   if (first && first.includes('/')) {
-    const dir = first.substring(0, first.lastIndexOf('/'));
+    const dir = parentPath(first);
     if (dir) return dir;   // 卷根无上级，回退主目录
   }
   return (cfg && cfg.home) || '/vol1/1000';
@@ -4520,7 +4562,7 @@ async function renderBrowser(path, offset=0, query='') {
     if (!offset) list.innerHTML = '';
     list.querySelector('.browse-next')?.remove();
     // 卷根之上不可浏览，省略「上级目录」以免请求越界
-    const parent = r.path.lastIndexOf('/') > 0 ? r.path.slice(0, r.path.lastIndexOf('/')) : '';
+    const parent = parentPath(r.path);
     if (parent && !offset) {
       const up = document.createElement('button');
       up.className = 'browse-item browse-up'; up.type = 'button';
@@ -4701,7 +4743,7 @@ function updateDestination() {
   if (!listing || batch) $('panel-extract').classList.remove('compact-source');
   $('source-toggle').textContent = $('panel-extract').classList.contains('compact-source') ? '更换或添加' : '收起';
   const src = currentExtractPath();
-  const home = $('extract-dest').value.trim() || src.slice(0,src.lastIndexOf('/'));
+  const home = $('extract-dest').value.trim() || parentPath(src);
   const root = treeRoot?.children.size === 1 ? treeRoot.children.values().next().value : null;
   const name = listing?.outputRoot || (root?.folder ? root.name : src.split('/').pop().replace(/(\.tar)?\.[^.]+$/i, ''));
   $('target-preview').textContent = batch ? '分别按包名或顶层文件夹输出' :

@@ -373,6 +373,7 @@ def materialize_split_archive(path, job, preferred_dir=None):
     last_err = None
     for directory in candidates:
         reserve = None
+        keep_held = False
         try:
             parent = directory if directory is not None else tempfile.gettempdir()
             fd, tmp = tempfile.mkstemp(prefix="YuZip-split-", suffix=ext, dir=parent)
@@ -404,6 +405,7 @@ def materialize_split_archive(path, job, preferred_dir=None):
             # 故登记 journal，启动清扫按 mtime 兜底清理。
             _yz_vault._temp_journal_add(tmp)
             _yz_http_helpers.log("合并 %d 个分卷到临时归档（位于 %s）" % (len(parts), parent))
+            keep_held = True
             return tmp
         except OSError as exc:
             last_err = exc
@@ -420,6 +422,9 @@ def materialize_split_archive(path, job, preferred_dir=None):
         finally:
             if reserve:
                 _yz_acl._release_space(reserve)
+            if keep_held:
+                # 合并后的临时归档在删除前继续占用磁盘预算，避免各分支的空间检查漏算它。
+                _yz_acl._hold_space(tmp, total_bytes or merged_bytes)
     raise _yz_extract.ExtractLimitExceeded(
         "合并分卷失败：目标目录、分卷所在目录和系统临时目录空间都不足或不可写（系统提示 %s）。"
         "请先清理磁盘或更换输出目录后重试。" % (last_err or "无法创建临时文件")) from None

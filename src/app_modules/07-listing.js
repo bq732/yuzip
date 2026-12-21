@@ -48,6 +48,9 @@ async function doList(password, passwordEncoding) {
       toast('已自动匹配密码（来源：' + listing.autoPassword.source + '）');
     } else if (usePwd) {
       setSessionPassword(usePwd, useEnc, path);
+    } else if (password !== undefined) {
+      // 显式传入空密码也要清掉旧绑定，否则同名包下次会沿用旧缓存密码
+      clearSessionPassword();
     }
     // 从文件管理器打开且开启自动开始解压：列出内容后直接开始
     consumeAutoStartAfterList(path, result);

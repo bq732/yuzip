@@ -233,11 +233,17 @@ let flatRows = [], filteredTree = false, firstRow = -1;
 const ROW_HEIGHT = 46;
 function sortKids(node) {
   const order = $('tree-sort').value;
+  // 子节点集合与 _size 在构建后不变：同一排序方式的子列表缓存复用，避免每次展开/勾选全量重排
+  if (node._sorted && node._sorted.order === order && node._sorted.size === node.children.size) {
+    return node._sorted.list;
+  }
   const ext = n => n.name.split('.').pop();
-  return [...node.children.values()].sort((a,b) =>
+  const list = [...node.children.values()].sort((a,b) =>
     Number(!!b.folder) - Number(!!a.folder) ||
     (order === 'size' ? b._size - a._size : order === 'type' ? NAME_COLLATOR.compare(ext(a), ext(b)) : 0) ||
     NAME_COLLATOR.compare(a.name,b.name));
+  node._sorted = { order, size: node.children.size, list };
+  return list;
 }
 function toggleTreeNode(node) {
   node._expanded = !node._expanded;
@@ -273,7 +279,7 @@ function renderTree(reset = false) {
   const only = $('tree-only').checked;
   filteredTree = !!(term || only);
   flatRows = []; firstRow = -1;
-  const stack = sortKids(treeRoot).reverse().map(n => [n,0]);
+  const stack = [...sortKids(treeRoot)].reverse().map(n => [n,0]);
   while (stack.length) {
     const [node, depth] = stack.pop();
     if (!filteredTree) flatRows.push([node,depth]);
@@ -281,7 +287,7 @@ function renderTree(reset = false) {
       flatRows.push([node,0]);
     }
     if (node.children.size && (filteredTree || node._expanded)) {
-      for (const c of sortKids(node).reverse()) stack.push([c,depth+1]);
+      for (const c of [...sortKids(node)].reverse()) stack.push([c,depth+1]);
     }
   }
   $('select-label').textContent = filteredTree ? '全选结果' : '全选';
@@ -437,7 +443,7 @@ function drawPage() {
   const {offset, entries, matched, fileCount, selected, exclude} = listing;
   const chosen = e => selected.has(e.memberId) !== exclude;
   const fl = $('filelist');
-  fl.innerHTML = '';
+  const frag = document.createDocumentFragment();
   const toggle = $('page-toggle');
   const update = () => {
     const n = exclude ? fileCount - selected.size : selected.size;
@@ -476,8 +482,9 @@ function drawPage() {
     size.className = 'file-size muted';
     size.textContent = humanSize(e.Size);
     row.append(box,name,pathDetails(e.Path),size);
-    fl.appendChild(row);
+    frag.appendChild(row);
   }
+  fl.replaceChildren(frag);
   toggle.disabled = !entries.length;
   toggle.onclick = () => {
     const check = !entries.every(chosen);

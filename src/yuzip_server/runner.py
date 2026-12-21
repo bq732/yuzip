@@ -59,6 +59,77 @@ class _ProgressLogAccumulator:
             return [line]
         return []
 
+def _kill_procs(procs):
+    """杀掉并回收一串子进程，忽略已结束或已关闭的进程。"""
+    for p in procs:
+        if p is None:
+            continue
+        try:
+            if p.poll() is None:
+                p.kill()
+        except Exception:
+            pass
+    for p in procs:
+        if p is None:
+            continue
+        try:
+            p.wait()
+        except Exception:
+            pass
+
+
+def _spawn_reader(stream, queue, binary=True, close=False):
+    """后台线程把流喂进队列：binary 按块读，否则逐行读；结束时放入 None 哨兵。"""
+    def _reader():
+        try:
+            if binary:
+                while True:
+                    chunk = stream.read(_yz_config.LOG_CHUNK)
+                    if not chunk:
+                        break
+                    if isinstance(chunk, str):
+                        chunk = chunk.encode("utf-8", "surrogateescape")
+                    queue.put(chunk)
+            else:
+                for line in stream:
+                    queue.put(line)
+        except Exception as exc:
+            _yz_http_helpers.log("reader thread failed: %s" % exc)  # 静默吞异常会掩盖中途读失败
+        finally:
+            if close:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            queue.put(None)
+
+    threading.Thread(target=_reader, daemon=True).start()
+
+
+def _watch_queue(job, queue, timeout, on_item, kill, fixed_deadline=None):
+    """消费子进程输出直到哨兵；连续无输出超时或取消时调用 kill 并抛错。
+
+    返回最后一块输出的单调时间，供调用方计算剩余等待时间。
+    """
+    last = time.monotonic()
+    while True:
+        remaining = ((fixed_deadline if fixed_deadline is not None else last + timeout) - time.monotonic())
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired("pipeline", timeout)
+        # 取消自检：/api/cancel 读进程表与这里写 job["proc"] 之间有窄竞态，轮询兜底保证 cancelled 置位后至多 0.5 秒内杀掉子进程。
+        if _cancelled(job):
+            kill()
+            raise RuntimeError("任务已取消")
+        try:
+            item = queue.get(timeout=min(0.5, remaining))
+        except _queue.Empty:
+            continue
+        if item is None:
+            return last
+        last = time.monotonic()
+        on_item(item)
+
+
 def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progress_span=100, listing=None, stdin_data=None):
     # -y 必须紧跟命令，否则 -- 之后会被当成文件名。
     cmd = [_yz_config.SEVENZ, args[0], "-y"] + args[1:]
@@ -76,65 +147,35 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
             pass
     _yz_core._job_update(job, proc=proc)
     queue = _queue.Queue()
-
-    def _reader():
-        try:
-            with proc.stdout:
-                while True:
-                    chunk = proc.stdout.read(_yz_config.LOG_CHUNK)
-                    if not chunk:
-                        break
-                    queue.put(chunk)
-        except Exception as exc:
-            _yz_http_helpers.log("reader thread failed: %s" % exc)  # 静默吞异常会掩盖中途读失败
-        finally:
-            queue.put(None)
-
-    threading.Thread(target=_reader, daemon=True).start()
+    _spawn_reader(proc.stdout, queue, binary=True, close=True)
     lines = []
     chunks = []
     live_log = bool(capture_log) and job is not None
     acc = _ProgressLogAccumulator(job, progress_base, progress_span) if live_log else None
-    # 停滞超时：每收到一块输出就续期，正常长任务不会被墙钟误杀。
-    last = [time.monotonic()]
 
     def _flush_line(line):
         lines.append(line)
         if line.strip():
             _yz_core._job_log(job, line)
 
+    def _on_chunk(chunk):
+        if acc is not None:
+            # 进度解析 + 退格日志行 + 尾巴防截断 + logbuf 封顶统一在累加器里。
+            for line in acc.feed(chunk):
+                _flush_line(line)
+        elif listing is not None:
+            listing.feed(chunk)
+        else:
+            chunks.append(chunk)
+
     try:
-        while True:
-            remaining = last[0] + timeout - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(cmd, timeout)
-            # 取消自检：/api/cancel 读进程表与这里写 job["proc"] 之间有窄竞态，轮询兜底保证 cancelled 置位后至多 0.5 秒内杀掉子进程。
-            if _cancelled(job):
-                proc.kill()
-                proc.wait()
-                raise RuntimeError("任务已取消")
-            try:
-                chunk = queue.get(timeout=min(0.5, remaining))
-            except _queue.Empty:
-                continue
-            if chunk is None:
-                break
-            last[0] = time.monotonic()
-            if acc is not None:
-                # 进度解析 + 退格日志行 + 尾巴防截断 + logbuf 封顶统一在累加器里。
-                for line in acc.feed(chunk):
-                    _flush_line(line)
-            elif listing is not None:
-                listing.feed(chunk)
-            else:
-                chunks.append(chunk)
+        last = _watch_queue(job, queue, timeout, _on_chunk, lambda: _kill_procs([proc]))
         if acc is not None:
             for line in acc.flush():
                 _flush_line(line)
-        proc.wait(timeout=max(0.001, last[0] + timeout - time.monotonic()))
+        proc.wait(timeout=max(0.001, last + timeout - time.monotonic()))
     except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
+        _kill_procs([proc])
         raise RuntimeError("7-Zip 处理停滞超时（超过 %d 秒没有任何输出）" % timeout)
     finally:
         _yz_core._job_update(job, proc=None, procs=[])
@@ -148,6 +189,7 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
     text = b"".join(chunks).decode("utf-8", "surrogateescape")
     return proc.returncode, text.replace("\r\n", "\n").replace("\r", "\n")
 
+
 def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
                    collect=False, deadline=None, parse_percent=False,
                    progress_base=0, progress_span=100):
@@ -155,35 +197,12 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
     timeout = timeout if timeout is not None else RUN7Z_TIMEOUT
     # deadline 显式传入时退化为绝对时限（保持原有调用方语义），不随输出续期。
     fixed_deadline = deadline
-    # last[0]：最近一次有输出的时刻；固定 deadline 模式下不续期。
-    last = [time.monotonic()]
     lines = []
 
-    def _remaining():
+    def _remaining(last):
         if fixed_deadline is not None:
             return fixed_deadline - time.monotonic()
-        return last[0] + timeout - time.monotonic()
-
-    def _expired():
-        # 异常命令串只用作内部信号，外层统一转成不含 argv 的 RuntimeError。
-        raise subprocess.TimeoutExpired("pipeline", timeout)
-
-    def _kill_all():
-        for p in procs:
-            if p is None:
-                continue
-            try:
-                if p.poll() is None:
-                    p.kill()
-            except Exception:
-                pass
-        for p in procs:
-            if p is None:
-                continue
-            try:
-                p.wait()
-            except Exception:
-                pass
+        return last + timeout - time.monotonic()
 
     def _append_line(line):
         if collect:
@@ -193,65 +212,36 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
 
     # parse_percent 分支的进度/日志解析统一走累加器，与 run7z 同一份实现。
     acc = _ProgressLogAccumulator(job, progress_base, progress_span)
+
+    def _on_item(item):
+        if parse_percent:
+            # 累加器已做退格取末段，直接收结果，不再经 _flush_line 二次处理。
+            for line in acc.feed(item):
+                _append_line(line)
+        else:
+            _append_line(item.rstrip("\r\n"))
+
     try:
         if stream is not None:
             q = _queue.Queue()
-            if parse_percent:
-                # 二进制块读，避免进度积压；text 管道读到的 str 统一转 bytes。
-                def _reader():
-                    try:
-                        while True:
-                            chunk = stream.read(_yz_config.LOG_CHUNK)
-                            if not chunk:
-                                break
-                            if isinstance(chunk, str):
-                                chunk = chunk.encode("utf-8", "surrogateescape")
-                            q.put(chunk)
-                    finally:
-                        q.put(None)
-            else:
-                def _reader():
-                    try:
-                        for line in stream:
-                            q.put(line)
-                    finally:
-                        q.put(None)
-
-            threading.Thread(target=_reader, daemon=True).start()
-            while True:
-                remaining = _remaining()
-                if remaining <= 0:
-                    _expired()
-                if _cancelled(job):
-                    _kill_all()
-                    raise RuntimeError("任务已取消")
-                try:
-                    item = q.get(timeout=min(0.5, remaining))
-                except _queue.Empty:
-                    continue
-                if item is None:
-                    break
-                last[0] = time.monotonic()
-                if parse_percent:
-                    # 累加器已做退格取末段，直接收结果，不再经 _flush_line 二次处理。
-                    for line in acc.feed(item):
-                        _append_line(line)
-                else:
-                    line = item.rstrip("\r\n")
-                    _append_line(line)
+            # 二进制块读避免进度积压；text 管道逐行读，进度解析时 str 统一转 bytes。
+            _spawn_reader(stream, q, binary=parse_percent)
+            last = _watch_queue(job, q, timeout, _on_item, lambda: _kill_procs(procs), fixed_deadline)
             if parse_percent:
                 for line in acc.flush():
                     _append_line(line)
+        else:
+            last = time.monotonic()
         # 所有进程都必须在同一 deadline 内结束；逐行读取提前结束时也要等生产者。
         for p in procs:
             if p is None:
                 continue
-            remaining = _remaining()
+            remaining = _remaining(last)
             if remaining <= 0:
-                _expired()
+                raise subprocess.TimeoutExpired("pipeline", timeout)
             p.wait(timeout=remaining)
     except subprocess.TimeoutExpired:
-        _kill_all()
+        _kill_procs(procs)
         raise RuntimeError("管道处理停滞超时（超过 %d 秒没有任何输出）" % timeout) from None
     finally:
         _yz_core._job_update(job, proc=None, procs=[])

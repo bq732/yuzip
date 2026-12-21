@@ -254,7 +254,7 @@ def _collect_batch_volumes(job, paths, settings, protected, stats):
             if not reason:
                 batch.groups.setdefault(name, []).append((number, identity))
         if reason:
-            stats["skipped"].append((path, reason))
+            _yz_nested._stats_push(stats, "skipped", (path, reason))
             _yz_nested._nested_detail(job, stats, path, 1, "skipped", reason + "，保留分卷")
         else:
             stats["registered"] += 1

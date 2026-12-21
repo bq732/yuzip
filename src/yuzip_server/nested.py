@@ -94,7 +94,7 @@ def _nested_archive_candidates(new_files, settings, job, *, stats=None, depth=1,
                 raise RuntimeError("任务已取消")
             if stats is not None:
                 reason = "文件已改变或无法检查，保留上层压缩包"
-                stats["skipped"].append((path, reason))
+                _stats_push(stats, "skipped", (path, reason))
                 _nested_detail(job, stats, path, depth, "skipped", reason)
     out.sort()
     return out
@@ -219,8 +219,15 @@ def _under_protection(path, protected):
 
 
 def _nested_cycle(job, path, ancestors):
-    """仅与同体积的祖先比较，不会跳过两个相同的兄弟包。"""
+    """仅与同体积的祖先比较，不会跳过两个相同的兄弟包；同任务内按 (路径, 大小, mtime) 缓存摘要。"""
+    cache = job.setdefault("_nested_digests", {})
+
     def digest(name):
+        st = os.stat(name)
+        key = (name, st.st_size, st.st_mtime_ns)
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
         _yz_pathutil.recheck_path(name)
         value = hashlib.sha256()
         with open(name, "rb") as fh:
@@ -228,7 +235,8 @@ def _nested_cycle(job, path, ancestors):
                 if job.get("cancelled"):
                     raise RuntimeError("任务已取消")
                 value.update(block)
-        return value.digest()
+        cache[key] = value.digest()
+        return cache[key]
 
     fingerprint = None
     size = os.path.getsize(path)
@@ -239,6 +247,22 @@ def _nested_cycle(job, path, ancestors):
             if fingerprint == digest(ancestor):
                 return True
     return False
+
+
+_NESTED_LIST_CAP = 100
+
+
+def _stats_push(stats, key, value):
+    """明细列表封顶，但计数保持精确；完整数量见 stats["counts"]。"""
+    counts = stats.setdefault("counts", {})
+    counts[key] = counts.get(key, 0) + 1
+    items = stats.setdefault(key, [])
+    if len(items) < _NESTED_LIST_CAP:
+        items.append(value)
+
+
+def _stats_count(stats, key):
+    return stats.setdefault("counts", {}).get(key, 0)
 
 
 def _nested_detail(job, stats, path, depth, state, reason="", retry=False):
@@ -317,12 +341,12 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
             raise RuntimeError("任务已取消")
         rel = os.path.basename(arc)
         if depth > max_depth:
-            stats["depth_limited"].append(arc)
+            _stats_push(stats, "depth_limited", arc)
             _nested_detail(job, stats, arc, depth, "limit", "达到层数上限")
             all_ok = False
             continue
         if _under_protection(arc, protected):
-            stats["skipped"].append((arc, "程序资源目录"))
+            _stats_push(stats, "skipped", (arc, "程序资源目录"))
             _nested_detail(job, stats, arc, depth, "protected", "程序资源目录，已保留")
             all_ok = False
             continue
@@ -330,7 +354,7 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
             if not stats.get("capped"):
                 _yz_core._job_log(job, "已达单任务内层压缩包数量上限 %d，保留剩余压缩包" % limit)
                 stats["capped"] = True
-            stats["skipped"].append((arc, "超过单任务内层压缩包数量上限 %d" % limit))
+            _stats_push(stats, "skipped", (arc, "超过单任务内层压缩包数量上限 %d" % limit))
             _nested_detail(job, stats, arc, depth, "limit", "达到内层包数量上限")
             all_ok = False
             continue
@@ -341,6 +365,7 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
         saved = _save_nested_transients(job)
         sub_result = eff_params = sub_new = None
         ok = cycle = False
+        failure = (False, "")
         prev_label = job.get("_nested_label")
         job["_nested_label"] = "内层第 %d 层：%s" % (depth, rel)
         try:
@@ -354,22 +379,27 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
                 sub_result, eff_params, sub_new = _yz_extract._extract_with_auto_password(job, sub_params, settings, nested=True)
                 ok = True
             except _yz_settings.NestedPasswordSkipped:
-                stats["skipped"].append((arc, "未输入密码，已跳过"))
+                failure = (False, "未输入密码，已跳过")
+                _stats_push(stats, "skipped", (arc, failure[1]))
                 all_ok = False
                 _yz_core._job_log(job, "跳过需要密码的内层包，保留原样：%s" % rel)
             except _yz_http_helpers.PasswordRequired:
-                stats["failed"].append((arc, "需要密码（自动尝试未匹配）"))
+                failure = (True, "需要密码（自动尝试未匹配）")
+                _stats_push(stats, "failed", (arc, failure[1]))
                 all_ok = False
             except _yz_extract.SizeConfirmRequired:
-                stats["skipped"].append((arc, "超过解压体积上限"))
+                failure = (False, "超过解压体积上限")
+                _stats_push(stats, "skipped", (arc, failure[1]))
                 all_ok = False
             except RuntimeError as exc:
                 if job.get("cancelled"):
                     raise
-                stats["failed"].append((arc, _nested_short_error(exc)))
+                failure = (True, _nested_short_error(exc))
+                _stats_push(stats, "failed", (arc, failure[1]))
                 all_ok = False
             except Exception as exc:
-                stats["failed"].append((arc, _nested_short_error(exc)))
+                failure = (True, _nested_short_error(exc))
+                _stats_push(stats, "failed", (arc, failure[1]))
                 all_ok = False
         finally:
             _restore_nested_transients(job, saved)
@@ -378,18 +408,18 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
             else:
                 job["_nested_label"] = prev_label
         if not ok:
-            failed = bool(stats["failed"] and stats["failed"][-1][0] == arc)
-            reason = stats["failed" if failed else "skipped"][-1][1]
+            # 列表封顶后不能用 [-1] 判断本次结果：按捕获异常时记录的局部标志与原因。
+            failed, reason = failure
             _nested_detail(job, stats, arc, depth, "failed" if failed else "skipped",
                            reason, retry=not cycle and _yz_commit._still_owned(arc, parent_new_files))
             _yz_core._job_log(job, "内层压缩包未解开，保持原样：%s" % rel)
             continue
         if sub_result.get("partial") or sub_result.get("skipped") or not sub_result.get("files"):
-            stats["skipped"].append((arc, "未完整解压，保留内层压缩包"))
+            _stats_push(stats, "skipped", (arc, "未完整解压，保留内层压缩包"))
             _nested_detail(job, stats, arc, depth, "skipped", "未完整解压，已保留", retry=True)
             all_ok = False
             continue
-        stats["extracted"].append(arc)
+        _stats_push(stats, "extracted", arc)
         hidden = _nested_extension(arc) not in NESTED_ARCHIVE_EXTS
         if hidden:
             stats["hidden"] += 1
@@ -398,13 +428,13 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
         except (TypeError, ValueError):
             pass
         _yz_core._job_log(job, "内层包已解压：%s（%s 个文件）" % (rel, sub_result.get("files")))
-        skipped_before = len(stats["skipped"])
+        skipped_before = _stats_count(stats, "skipped")
         next_candidates = _nested_archive_candidates(sub_new, settings, job, stats=stats, depth=depth+1)
-        child_ok = len(stats["skipped"]) == skipped_before
+        child_ok = _stats_count(stats, "skipped") == skipped_before
         if next_candidates:
             if depth >= max_depth:
-                stats["depth_limited"].extend(next_candidates)
                 for child in next_candidates:
+                    _stats_push(stats, "depth_limited", child)
                     _nested_detail(job, stats, child, depth + 1, "limit", "达到层数上限")
                 _yz_core._job_log(job, "已达最大嵌套层数 %d，保留 %d 个更内层压缩包" % (
                     max_depth, len(next_candidates)))
@@ -425,10 +455,10 @@ def _run_nested_level(job, parent_params, archives, depth, settings, stats, pare
                        and _cleanup_nested_archive(arc, parent_new_files))
             if not removed:
                 child_ok = False
-                stats["skipped"].append((arc, "文件已改变或清理未全部完成"))
+                _stats_push(stats, "skipped", (arc, "文件已改变或清理未全部完成"))
             if removed:
                 outcome = "已解压并清理"
-                stats["cleaned"].append(arc)
+                _stats_push(stats, "cleaned", arc)
                 _yz_core._job_log(job, "已清理中间压缩包：%s" % rel)
         if not child_ok:
             outcome = "下层处理或清理未全部完成，请检查保留的文件"
@@ -482,7 +512,7 @@ def _apply_post_extract_options(job, params, result, new_files, settings, origin
         return
     stats = {"registered": 0, "root": result.get("dest") or os.path.dirname(params["path"]),
              "ancestors": [params["path"]], "details": [], "total": 0, "extracted": [], "cleaned": [], "failed": [], "skipped": [],
-             "depth_limited": [], "files": 0, "attempted": 0, "hidden": 0}
+             "depth_limited": [], "counts": {}, "files": 0, "attempted": 0, "hidden": 0}
     held = set()
     if settings.get("recursiveExtract"):
         protected = _nested_protected(new_files or ()) if settings.get("protectResources") else set()
@@ -499,7 +529,7 @@ def _apply_post_extract_options(job, params, result, new_files, settings, origin
                 if job.get("cancelled") or "已取消" in str(exc):
                     raise
                 # 递归阶段的非取消失败不应让已成功的外层解压变成失败。
-                stats["failed"].append(("", _nested_short_error(exc)))
+                _stats_push(stats, "failed", ("", _nested_short_error(exc)))
     notes = []
     if stats["registered"]:
         notes.append("已登记 %d 个分卷，批次结束后独立配对%s" % (
@@ -508,27 +538,32 @@ def _apply_post_extract_options(job, params, result, new_files, settings, origin
     if stats["total"]:
         result["nestedDetails"] = stats["details"]
         result["nestedTotal"] = stats["total"]
-        result["nestedKept"] = stats["total"] - len(stats["cleaned"])
-    if stats["failed"] or stats["skipped"] or stats["depth_limited"]:
+        result["nestedKept"] = stats["total"] - _stats_count(stats, "cleaned")
+    failed_count = _stats_count(stats, "failed")
+    skipped_count = _stats_count(stats, "skipped")
+    depth_count = _stats_count(stats, "depth_limited")
+    if failed_count or skipped_count or depth_count:
         result["nestedPartial"] = True
-    if stats["extracted"]:
-        notes.append("递归解压 %d 个内层压缩包" % len(stats["extracted"]))
-        result["nestedCount"] = len(stats["extracted"])
+    extracted_count = _stats_count(stats, "extracted")
+    if extracted_count:
+        notes.append("递归解压 %d 个内层压缩包" % extracted_count)
+        result["nestedCount"] = extracted_count
         result["nestedFiles"] = stats["files"]
     if stats["hidden"]:
         notes.append("其中隐写包 %d 个" % stats["hidden"])
         result["nestedHidden"] = stats["hidden"]
-    if stats["cleaned"]:
-        notes.append("已清理 %d 个中间压缩包" % len(stats["cleaned"]))
-        result["nestedCleaned"] = len(stats["cleaned"])
-    if stats["failed"]:
+    cleaned_count = _stats_count(stats, "cleaned")
+    if cleaned_count:
+        notes.append("已清理 %d 个中间压缩包" % cleaned_count)
+        result["nestedCleaned"] = cleaned_count
+    if failed_count:
         names = "、".join(
             ("%s（%s）" % (os.path.basename(p) if p else "递归阶段", why))
             for p, why in stats["failed"][:5])
-        more = "" if len(stats["failed"]) <= 5 else " 等 %d 处" % len(stats["failed"])
+        more = "" if failed_count <= 5 else " 等 %d 处" % failed_count
         notes.append("内层压缩包未解开：%s%s" % (names, more))
         result["nestedFailed"] = [os.path.basename(p) for p, _ in stats["failed"][:100] if p]
-    if stats["skipped"]:
+    if skipped_count:
         names = "、".join("%s（%s）" % (os.path.basename(p), why)
                           for p, why in stats["skipped"][:5])
         notes.append("跳过内层压缩包：%s" % names)
@@ -536,13 +571,13 @@ def _apply_post_extract_options(job, params, result, new_files, settings, origin
     if stats.get("capped"):
         result["nestedLimitReached"] = True
         notes.append("已达单任务内层压缩包数量上限 %d，剩余压缩包保持原样" % stats["attempted"])
-    if stats["depth_limited"]:
-        notes.append("有 %d 个内层压缩包超过最大嵌套层数，保持原样" % len(stats["depth_limited"]))
+    if depth_count:
+        notes.append("有 %d 个内层压缩包超过最大嵌套层数，保持原样" % depth_count)
         result["nestedDepthLimited"] = [os.path.basename(p) for p in stats["depth_limited"][:100]]
     complete = (result.get("files") and not params.get("members") and not job.get("cancelled")
                 and not result.get("partial") and not result.get("skipped")
-                and not stats["failed"] and not stats["skipped"]
-                and not stats["depth_limited"] and not stats.get("capped"))
+                and not failed_count and not skipped_count
+                and not depth_count and not stats.get("capped"))
     deferred = False
     targets = None
     if settings.get("deleteOriginal") and original:

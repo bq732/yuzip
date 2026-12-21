@@ -47,6 +47,24 @@ function renderChips(containerId, list, withStats, onRemove) {
     if (!byBase.has(base)) byBase.set(base, []);
     byBase.get(base).push(p);
   }
+  // 预先把每个组内所有后缀的出现次数算好，消歧时按层数查表而非对每个 chip 线性扫描 rivals
+  const suffixCounts = new Map();
+  for (const [base, group] of byBase) {
+    if (group.length < 2) continue;
+    const uniq = new Set(group);
+    if (uniq.size < 2) continue;
+    const counts = new Map();
+    for (const p of uniq) {
+      const parts = p.split('/');
+      let suffix = parts[parts.length - 1];
+      // 只统计「有前缀」的后缀：旧逻辑用 p.endsWith('/'+suffix)，等长的整条路径不算对手
+      for (let count = 2; count < parts.length; count++) {
+        suffix = parts[parts.length - count] + '/' + suffix;
+        counts.set(suffix, (counts.get(suffix) || 0) + 1);
+      }
+    }
+    suffixCounts.set(base, counts);
+  }
   list.forEach((s, i) => {
     const chip = document.createElement('span'); chip.className = 'chip';
     chip.dataset.path = s;   
@@ -59,11 +77,22 @@ function renderChips(containerId, list, withStats, onRemove) {
     name.textContent = short[i] || s;
     if (duplicate.has(short[i])) {
       const parts = s.split('/');
-      const rivals = byBase.get(short[i]) || [];
-      for (let count = 2; count <= parts.length; count++) {
-        const suffix = parts.slice(-count).join('/');
-        name.textContent = suffix;
-        if (!rivals.some(p => p !== s && p.endsWith('/' + suffix))) break;
+      const counts = suffixCounts.get(short[i]);
+      if (counts) {
+        let suffix = short[i];
+        for (let count = 2; count <= parts.length; count++) {
+          suffix = parts[parts.length - count] + '/' + suffix;
+          name.textContent = suffix;
+          if (counts.get(suffix) === 1) break;
+        }
+      } else {
+        // 列表里只有完全相同的重复路径时，旧逻辑在 count=2 即判定无对手
+        const rivals = byBase.get(short[i]) || [];
+        for (let count = 2; count <= parts.length; count++) {
+          const suffix = parts.slice(-count).join('/');
+          name.textContent = suffix;
+          if (!rivals.some(p => p !== s && p.endsWith('/' + suffix))) break;
+        }
       }
     }
     chip.appendChild(name);
@@ -137,7 +166,7 @@ function currentDir() {
   
   const first = sources[0] || '';
   if (first && first.includes('/')) {
-    const dir = first.substring(0, first.lastIndexOf('/'));
+    const dir = parentPath(first);
     if (dir) return dir;   // 卷根无上级，回退主目录
   }
   return (cfg && cfg.home) || '/vol1/1000';

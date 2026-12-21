@@ -1,5 +1,7 @@
 # —— 职责：密码库与临时产物：密钥重建、加解密、落盘与日志清理 ——
 import base64
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -206,6 +208,7 @@ def _unlink_quiet(path):
     try:
         os.unlink(path)
         _temp_journal_remove_many((path,))
+        _yz_acl._release_space_path(path)
     except OSError:
         pass
 
@@ -219,18 +222,34 @@ def _cleanup_truncated_zip(out, job):
     if os.path.basename(out) not in preexisting:
         _unlink_quiet(out)
 
+_VAULT_V2_PREFIX = "enc:v2:"
+_VAULT_MAC_DOMAIN = b"yuzip-vault-enc-v2"
+_VAULT_MAC_SIZE = 32
+
+def _vault_mac(key, iv, cipher):
+    return hmac.new(key, _VAULT_MAC_DOMAIN + iv + cipher, hashlib.sha256).digest()
+
 def _vault_dec(value):
-    """密文为 base64(iv+密文)，明文兼容旧库。"""
+    """v2 密文为 base64(iv+HMAC-SHA256+密文)，篡改即拒；旧 enc: 为 base64(iv+密文)，明文兼容旧库。"""
     if not isinstance(value, str):
         return value
     if not value.startswith("enc:"):
         return value
+    v2 = value.startswith(_VAULT_V2_PREFIX)
     try:
-        raw = base64.b64decode(value[4:])
-        if len(raw) <= 16:
-            return ""
+        raw = base64.b64decode(value[len(_VAULT_V2_PREFIX):] if v2
+                               else value[4:], validate=True)
         key = _vault_key_bytes()
-        iv, body = raw[:16], raw[16:]
+        if v2:
+            if len(raw) < 16 + _VAULT_MAC_SIZE + 1:
+                raise ValueError("v2 密文过短")
+            iv, tag, body = raw[:16], raw[16:16 + _VAULT_MAC_SIZE], raw[16 + _VAULT_MAC_SIZE:]
+            if not hmac.compare_digest(tag, _vault_mac(key, iv, body)):
+                raise ValueError("v2 密文完整性校验失败（可能被篡改）")
+        else:
+            if len(raw) <= 16:
+                return ""
+            iv, body = raw[:16], raw[16:]
         return _vault_ctr_xor(key, iv, body).decode("utf-8")
     except VaultKeyError:
         raise
@@ -245,7 +264,8 @@ def _vault_enc(text):
     iv = os.urandom(16)
     data = text.encode("utf-8")
     cipher = _vault_ctr_xor(key, iv, data)
-    return "enc:" + base64.b64encode(iv + cipher).decode("ascii")
+    tag = _vault_mac(key, iv, cipher)
+    return _VAULT_V2_PREFIX + base64.b64encode(iv + tag + cipher).decode("ascii")
 
 _pending_hits = {}
 _hit_timer = None
@@ -474,6 +494,7 @@ def _unlink_many_quiet(paths):
         try:
             os.unlink(path)
             removed.append(path)
+            _yz_acl._release_space_path(path)
         except OSError:
             pass
     if removed:

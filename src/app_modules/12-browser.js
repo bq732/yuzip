@@ -205,7 +205,7 @@ async function renderBrowser(path, offset=0, query='') {
     if (!offset) list.innerHTML = '';
     list.querySelector('.browse-next')?.remove();
     // 卷根之上不可浏览，省略「上级目录」以免请求越界
-    const parent = r.path.lastIndexOf('/') > 0 ? r.path.slice(0, r.path.lastIndexOf('/')) : '';
+    const parent = parentPath(r.path);
     if (parent && !offset) {
       const up = document.createElement('button');
       up.className = 'browse-item browse-up'; up.type = 'button';

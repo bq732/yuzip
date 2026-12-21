@@ -53,8 +53,8 @@ pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
-/// WinZip AES 使用 16 字节小端计数器，首块从 1 开始；start_block 为当前数据块对应的计数器值。
-pub fn xor_keystream(cipher: &Cipher, start_block: u128, data: &mut [u8]) {
+/// 按给定字节序（大端或小端）生成计数器块，批量加密后异或进 data。
+fn xor_keystream_ordered(cipher: &Cipher, start_block: u128, data: &mut [u8], to_bytes: fn(u128) -> [u8; 16]) {
     if data.is_empty() {
         return;
     }
@@ -67,7 +67,7 @@ pub fn xor_keystream(cipher: &Cipher, start_block: u128, data: &mut [u8]) {
         let block_count = (remaining + 15) / 16;
         let take = block_count.min(BATCH);
         for block in blocks[..take].iter_mut() {
-            *block = GenericArray::clone_from_slice(&counter.to_le_bytes());
+            *block = GenericArray::clone_from_slice(&to_bytes(counter));
             counter = counter.wrapping_add(1);
         }
         cipher.encrypt_blocks(&mut blocks[..take]);
@@ -84,6 +84,11 @@ pub fn xor_keystream(cipher: &Cipher, start_block: u128, data: &mut [u8]) {
         }
         position += take * 16;
     }
+}
+
+/// WinZip AES 使用 16 字节小端计数器，首块从 1 开始；start_block 为当前数据块对应的计数器值。
+pub fn xor_keystream(cipher: &Cipher, start_block: u128, data: &mut [u8]) {
+    xor_keystream_ordered(cipher, start_block, data, u128::to_le_bytes);
 }
 
 /// 可跨任意分块边界续用的 WinZip AES-CTR 流（加解密同一操作，首块计数器为 1）。
@@ -141,31 +146,8 @@ impl CtrStream {
 
 /// 大端计数器流（密码库旧格式：计数器从 iv+1 起逐块大端递增）。
 pub fn ctr_xor_be(cipher: &Cipher, iv: &[u8; 16], data: &mut [u8]) {
-    let mut counter = u128::from_be_bytes(*iv).wrapping_add(1);
-    const BATCH: usize = 8;
-    let mut position = 0usize;
-    let mut blocks = [Block16::default(); BATCH];
-    while position < data.len() {
-        let remaining = data.len() - position;
-        let block_count = (remaining + 15) / 16;
-        let take = block_count.min(BATCH);
-        for block in blocks[..take].iter_mut() {
-            *block = GenericArray::clone_from_slice(&counter.to_be_bytes());
-            counter = counter.wrapping_add(1);
-        }
-        cipher.encrypt_blocks(&mut blocks[..take]);
-        for (index, keystream) in blocks[..take].iter().enumerate() {
-            let start = position + index * 16;
-            if start >= data.len() {
-                break;
-            }
-            let end = (start + 16).min(data.len());
-            for (dst, key_byte) in data[start..end].iter_mut().zip(keystream.iter()) {
-                *dst ^= *key_byte;
-            }
-        }
-        position += take * 16;
-    }
+    let start_block = u128::from_be_bytes(*iv).wrapping_add(1);
+    xor_keystream_ordered(cipher, start_block, data, u128::to_be_bytes);
 }
 
 /// PBKDF2-HMAC-SHA1（WinZip AES 固定 1000 轮）。

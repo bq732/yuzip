@@ -648,40 +648,41 @@ def _raise_native_error(code, error_buf, callback_error, name, plain=False, enco
     raise RuntimeError(detail or ("解压失败：%s" % name))
 
 
+def _native_ctr_xor(key, data, call):
+    """准备密钥/数据/错误缓冲并调用 Rust 的 CTR 导出函数，返回异或后的字节。"""
+    if not data:
+        return b""
+    lib = _require_native_lib()
+    key_len = len(key)
+    key_buf = ctypes.create_string_buffer(bytes(key))
+    data_buf = ctypes.create_string_buffer(bytes(data), len(data))
+    error_buf = ctypes.create_string_buffer(256)
+    code = call(lib, ctypes.cast(key_buf, ctypes.c_void_p), key_len,
+                ctypes.cast(data_buf, ctypes.c_void_p), len(data),
+                ctypes.cast(error_buf, ctypes.c_void_p), len(error_buf))
+    if code != 0:
+        raise RuntimeError(error_buf.value.decode("utf-8", "replace") or "AES-CTR 失败")
+    return data_buf.raw[:len(data)]
+
+
 def _native_aes_ctr_xor_be(key, iv, data):
     """密码库旧格式 AES-CTR（大端计数器从 iv+1 起）：走 Rust 内核。"""
     if not data:
         return b""
-    lib = _require_native_lib()
-    key_buf = ctypes.create_string_buffer(bytes(key))
-    iv_buf = ctypes.create_string_buffer(bytes(iv))
-    data_buf = ctypes.create_string_buffer(bytes(data), len(data))
-    error_buf = ctypes.create_string_buffer(256)
-    code = lib.yuzip_aes_ctr_xor_be(
-        ctypes.cast(key_buf, ctypes.c_void_p), len(key),
-        ctypes.cast(iv_buf, ctypes.c_void_p),
-        ctypes.cast(data_buf, ctypes.c_void_p), len(data),
-        ctypes.cast(error_buf, ctypes.c_void_p), len(error_buf))
-    if code != 0:
-        raise RuntimeError(error_buf.value.decode("utf-8", "replace") or "AES-CTR 失败")
-    return data_buf.raw[:len(data)]
+    iv = bytes(iv)
+    if len(iv) != 16:
+        raise ValueError("AES-CTR 需要 16 字节 IV")
+    iv_buf = ctypes.create_string_buffer(iv)
+    iv_ptr = ctypes.cast(iv_buf, ctypes.c_void_p)
+    return _native_ctr_xor(key, data, lambda lib, key_ptr, key_len, data_ptr, data_len, err_ptr, err_len:
+                           lib.yuzip_aes_ctr_xor_be(key_ptr, key_len, iv_ptr, data_ptr, data_len, err_ptr, err_len))
 
 
 def _aes_ctr_le(key, data, start_block=1):
     """WinZip AES-CTR（小端计数器，首块默认为 1）异或：走 Rust 内核。"""
-    if not data:
-        return b""
-    lib = _require_native_lib()
-    key_buf = ctypes.create_string_buffer(bytes(key))
-    data_buf = ctypes.create_string_buffer(bytes(data), len(data))
-    error_buf = ctypes.create_string_buffer(256)
-    code = lib.yuzip_aes_ctr_xor_le(
-        ctypes.cast(key_buf, ctypes.c_void_p), len(key),
-        int(start_block), ctypes.cast(data_buf, ctypes.c_void_p), len(data),
-        ctypes.cast(error_buf, ctypes.c_void_p), len(error_buf))
-    if code != 0:
-        raise RuntimeError(error_buf.value.decode("utf-8", "replace") or "AES-CTR 失败")
-    return data_buf.raw[:len(data)]
+    block = int(start_block)
+    return _native_ctr_xor(key, data, lambda lib, key_ptr, key_len, data_ptr, data_len, err_ptr, err_len:
+                           lib.yuzip_aes_ctr_xor_le(key_ptr, key_len, block, data_ptr, data_len, err_ptr, err_len))
 
 
 def _native_crc32(data, init=0):
@@ -715,9 +716,9 @@ def _native_stream_head(path, kind, out_cap=512):
 def _native_aes_extract(path, header_offset, compress_size, pwbytes, expected_crc,
                         expected_size, output_kind, output_path, output_memory,
                         output_written, workers, chunk, stop, job, guard_lock,
-                        limit_state, name, encoding=None):
+                        limit_state, name, encoding=None, part_list=None):
     lib = _require_native_lib()
-    parts = _native_part_list(_native_zip_parts(path))
+    parts = part_list if part_list is not None else _native_part_list(_native_zip_parts(path))
     output_refs = _native_output_spec(output_kind, output_path, output_memory, output_written)
     callback, callback_error = _native_callback(stop, job, guard_lock, limit_state)
     pw_buf = ctypes.create_string_buffer(bytes(pwbytes), max(1, len(pwbytes)))
@@ -737,9 +738,10 @@ def _native_aes_extract(path, header_offset, compress_size, pwbytes, expected_cr
 
 
 def _native_zip_extract_member(path, zi, output_kind, output_path, chunk, stop, job,
-                               guard_lock, limit_state, name, verify_only=False):
+                               guard_lock, limit_state, name, verify_only=False,
+                               part_list=None):
     lib = _require_native_lib()
-    parts = _native_part_list(_native_zip_parts(path))
+    parts = part_list if part_list is not None else _native_part_list(_native_zip_parts(path))
     output_refs = _native_output_spec(output_kind if not verify_only else 0, output_path)
     callback, callback_error = _native_callback(stop, job, guard_lock, limit_state)
     error_buf = ctypes.create_string_buffer(512)
@@ -759,13 +761,14 @@ def _native_zip_extract_member(path, zi, output_kind, output_path, chunk, stop, 
 
 
 def _extract_plain_zip_member(job, path, zi, target, overwrite, limit_state, name, chunk,
-                              guard_lock, stop, verify_only=False):
+                              guard_lock, stop, verify_only=False, part_list=None):
     """无加密 ZIP 成员（stored/deflate/deflate64/bzip2/LZMA）全部由 Rust 内核解压。"""
     if zi.flag_bits & 1:
         raise RuntimeError("成员 %s 使用非 AES 加密，请改用默认编码解密" % name)
     if verify_only:
         _native_zip_extract_member(
-            path, zi, 0, None, chunk, stop, job, guard_lock, limit_state, name, verify_only=True)
+            path, zi, 0, None, chunk, stop, job, guard_lock, limit_state, name, verify_only=True,
+            part_list=part_list)
         return
     tmp_target = None
     if overwrite and os.path.exists(target):
@@ -774,7 +777,8 @@ def _extract_plain_zip_member(job, path, zi, target, overwrite, limit_state, nam
     out_path = tmp_target or target
     try:
         _native_zip_extract_member(
-            path, zi, 1, out_path, chunk, stop, job, guard_lock, limit_state, name)
+            path, zi, 1, out_path, chunk, stop, job, guard_lock, limit_state, name,
+            part_list=part_list)
     except Exception:
         _yz_vault._unlink_quiet(out_path)
         raise
@@ -783,7 +787,8 @@ def _extract_plain_zip_member(job, path, zi, target, overwrite, limit_state, nam
 
 
 def _aes_decrypt_member(path, zi, name, target, pwbytes, encoding, chunk,
-                        stop, guard_lock, limit_state, job, verify_only=False, threads=0):
+                        stop, guard_lock, limit_state, job, verify_only=False, threads=0,
+                        part_list=None):
     """解一个 WinZip AES 成员：密码派生、verifier、读盘/解密/解压/校验/写盘全部交给 Rust 内核。"""
     aes_workers = _aes_worker_count(threads, max(zi.compress_size, 0))
     in_memory = zi.file_size <= _yz_core.AES_MEMORY_LIMIT
@@ -792,14 +797,16 @@ def _aes_decrypt_member(path, zi, name, target, pwbytes, encoding, chunk,
             _native_aes_extract(
                 path, zi.header_offset, zi.compress_size, pwbytes, zi.CRC,
                 zi.file_size, 0, None, None, None, aes_workers, chunk,
-                stop, job, guard_lock, limit_state, name, encoding=encoding)
+                stop, job, guard_lock, limit_state, name, encoding=encoding,
+                part_list=part_list)
             return
         memory = ctypes.create_string_buffer(max(1, zi.file_size))
         written = ctypes.c_uint64(0)
         _native_aes_extract(
             path, zi.header_offset, zi.compress_size, pwbytes, zi.CRC,
             zi.file_size, 2, None, memory, written, aes_workers, chunk,
-            stop, job, guard_lock, limit_state, name, encoding=encoding)
+            stop, job, guard_lock, limit_state, name, encoding=encoding,
+            part_list=part_list)
         with open(target, "wb") as out_fh:
             out_fh.write(memory.raw[:written.value])
         return
@@ -813,7 +820,8 @@ def _aes_decrypt_member(path, zi, name, target, pwbytes, encoding, chunk,
         _native_aes_extract(
             path, zi.header_offset, zi.compress_size, pwbytes, zi.CRC,
             zi.file_size, 0 if verify_only else 1, tmp_target, None, None,
-            aes_workers, chunk, stop, job, guard_lock, limit_state, name, encoding=encoding)
+            aes_workers, chunk, stop, job, guard_lock, limit_state, name, encoding=encoding,
+            part_list=part_list)
     except Exception:
         if tmp_target is not None:
             _yz_vault._unlink_quiet(tmp_target)
@@ -834,13 +842,13 @@ def verify_aes_zip_password(job, path, password, encoding):
         return None
     try:
         parts = _native_part_list(_native_zip_parts(path))
+        pw_buf = ctypes.create_string_buffer(bytes(pwbytes), max(1, len(pwbytes)))
+        error_buf = ctypes.create_string_buffer(256)
         with _yz_splitstream.zip_open_stream(path) as (zf, _f):
             for zi in zf.infolist():
                 if zi.is_dir() or not (zi.flag_bits & 1) or zi.compress_type != 99:
                     continue
-                pw_buf = ctypes.create_string_buffer(bytes(pwbytes), max(1, len(pwbytes)))
                 ok = ctypes.c_int(0)
-                error_buf = ctypes.create_string_buffer(256)
                 code = lib.yuzip_zip_aes_verify(
                     ctypes.byref(parts[3]), ctypes.c_uint64(zi.header_offset),
                     ctypes.cast(pw_buf, ctypes.c_void_p), len(pwbytes),
@@ -879,19 +887,23 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
         if job is not None:
             job["_zip_progress"] = {"done": 0, "total": max(1, int(need or 0)), "last": -1}
 
+        # 同一个包的卷表只构建一次，避免每个成员都重复拼接路径 + 分配 ctypes 缓冲。
+        native_parts = _native_part_list(_native_zip_parts(path))
+
         def run_member(zi, name, target, is_aes):
             chunk = _zip_chunk_size(zi.file_size, workers)
             if not is_aes:
                 try:
                     _extract_plain_zip_member(
                         job, path, zi, target, overwrite, limit_state, name, chunk,
-                        guard_lock, stop, verify_only=verify_only)
+                        guard_lock, stop, verify_only=verify_only, part_list=native_parts)
                 except _NativeUnsupported as exc:
                     raise RuntimeError("成员 %s 的压缩方式不受支持（%s）" % (name, exc)) from None
                 return
             try:
                 _aes_decrypt_member(path, zi, name, target, pwbytes, encoding, chunk,
-                                    stop, guard_lock, limit_state, job, verify_only, threads=threads)
+                                    stop, guard_lock, limit_state, job, verify_only, threads=threads,
+                                    part_list=native_parts)
             except _NativeUnsupported as exc:
                 raise RuntimeError("成员 %s 的压缩方式或加密信息不受支持（%s）" % (name, exc)) from None
 
@@ -1041,7 +1053,7 @@ def extract_tar_stream(job, path, dest, members, overwrite, threads, password, c
                 if skipped:
                     result["skipped"] = skipped
                     notes.append("有 %d 个同名文件被跳过、原有文件保持不变；如需替换请勾选「覆盖已存在文件」" % skipped)
-            renamed, used = repair_extracted_names(dest, codec, existing, raw_entries=after[2])
+            renamed, used = repair_extracted_names(dest, codec, raw_entries=after[2])
             if after[2]:
                 after = _scan_entries(dest)
             job["_after_snapshot"] = (dest, after[0])
@@ -1056,7 +1068,7 @@ def extract_tar_stream(job, path, dest, members, overwrite, threads, password, c
 
         # 整包解压：管道 -aos 对 tar 流无效，只按实际写出来核对；管道已在上面执行完毕，out/p2/tar_before 可复用。
         after = _scan_entries(dest, include_raw=True, exclude=existing)
-        renamed, used = repair_extracted_names(dest, codec, existing, raw_entries=after[2])
+        renamed, used = repair_extracted_names(dest, codec, raw_entries=after[2])
         if after[2]:
             after = _scan_entries(dest)
         if staged:
@@ -1445,23 +1457,9 @@ def _written_stats(out, dest, before, overwrite, members=None, already=0, archiv
         "解压失败：没有解出任何文件。若目标目录里已有同名文件，请勾选「覆盖已存在文件」"
         "或「自动重命名」后重试；若压缩包为空或已损坏，请检查文件是否完整。")
 
-def _raw_name_entries(root, exclude=None):
-    """生成 (目录, 磁盘名, 原始字节名)；兼容 7-Zip 26.x 直接透传与旧版 PUA 两种写法。"""
-    for dirpath, dirnames, filenames in os.walk(root.encode(), topdown=False):
-        for name in list(dirnames) + list(filenames):
-            if exclude and os.path.join(dirpath, name) in exclude:
-                continue
-            try:
-                text = name.decode("utf-8")
-            except UnicodeDecodeError:
-                yield dirpath, name, name          # 原始字节（26.x）
-                continue
-            if any(0xEF00 <= ord(ch) <= 0xEFFF for ch in text):
-                yield dirpath, name, _yz_codec.name_to_bytes(text)  # PUA 转义（旧版本）
-
-def repair_extracted_names(dest, codec="", existing=None, raw_entries=None):
+def repair_extracted_names(dest, codec="", raw_entries=None):
     """把 7-Zip 写出的原始字节名解码后重命名；只处理本次解压新增的文件。"""
-    found = list(raw_entries) if raw_entries is not None else list(_raw_name_entries(dest, existing))
+    found = list(raw_entries or ())
     if not found:
         return 0, ""
 
@@ -2302,7 +2300,7 @@ def _extract_7z_branch(job, ctx):
     if auto_rename:
         raw_stage = _scan_entries(dest, include_raw=True)
     stage_dirs = set(raw_stage[1])
-    renamed, used = repair_extracted_names(dest, codec, None, raw_entries=raw_stage[2])
+    renamed, used = repair_extracted_names(dest, codec, raw_entries=raw_stage[2])
     written, skipped = _yz_commit._commit_stage(layout, dest, job, overwrite)
     result = {"dest": final_dest, "files": written, "method": "7zzs", "output": out[-4000:]}
     note = ""
