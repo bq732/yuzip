@@ -287,6 +287,7 @@ for _name, _names in {
         '_detect_format_uncached',
         '_has_prefixed_7z',
         '_head_bytes',
+        '_prefixed_7z_and_rar_offsets',
         '_strip_volume_suffix',
         '_tar_octal',
         'detect_format',

@@ -1015,7 +1015,7 @@ def _sfx_password(header, fallback=False):
 
 def _sfx_fallback():
     # 模拟魔数探测未命中，列目录、验密、实际解压仍调用真实 7-Zip。
-    with patch.object(server, "_has_prefixed_7z", return_value=False):
+    with patch.object(server, "_prefixed_7z_and_rar_offsets", return_value=(-1, -1)):
         _sfx_password(False, fallback=True)
 
 
