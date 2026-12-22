@@ -143,6 +143,7 @@ async function loadExtractStatsNow() {
     });
     // 不调用 renderExtractChips，避免递归触发本函数
     renderChips('extract-chips', extractSelection(), true, removeExtractAt);
+    syncExtractMode();
   } catch (e) {
     if (extractStatGuard.isCurrent(seq)) extractStatKey = '';   // 统计仅装饰，失败允许下次重试
   }
@@ -159,8 +160,17 @@ function renderSources() {
 
 function syncArchiveButton() {
   const typed = !!($('src-path').value || '').trim();
-  $('btn-archive').disabled = !(sources.length > 0 || typed);
-  
+  const btn = $('btn-archive');
+  btn.disabled = !(sources.length > 0 || typed);
+  if (sources.length) {
+    const stats = sources.map(p => sourceStats[p]);
+    const known = stats.every(st => st && !st.error);
+    const files = known ? stats.reduce((a, st) => a + (st.dir ? (st.files || 0) : 1), 0) : null;
+    const size = known ? stats.reduce((a, st) => a + (st.size || 0), 0) : 0;
+    btn.textContent = '开始压缩(' + (files != null ? files + ' 个文件' + ' · ' + humanSize(size) : sources.length + ' 项') + ')';
+  } else {
+    btn.textContent = '开始压缩';
+  }
   $('btn-add-src').disabled = !typed;
 }
 

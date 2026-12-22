@@ -6,6 +6,7 @@ const downloadNames = {fnos:'飞牛下载中心', baidu:'百度网盘'};
 let downloadEditVersion = 0;
 let downloadProviderErrors = {};
 let downloadCollapsed = false;
+let downloadToggledByUser = false;
 let downloadHistoryPreview = null;
 let downloadHistoryRule = '';
 let downloadHistoryBusy = false;
@@ -422,6 +423,8 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
     if (list.children[index] !== node) list.insertBefore(node, list.children[index] || null);
   });
   while (list.children.length > desired.length) list.lastElementChild.remove();
+  if (!downloadToggledByUser) downloadCollapsed = !connected && !rules.length;
+  applyDownloadCollapsed();
   scheduleDownloadPoll(downloadStatus);
 }
 
@@ -528,7 +531,7 @@ for (const name of ['source','dest']) {
   };
 }
 $('download-form').onchange = syncDownloadOptions;
-$('download-toggle').onclick = () => { downloadCollapsed = !downloadCollapsed; applyDownloadCollapsed(); };
+$('download-toggle').onclick = () => { downloadToggledByUser = true; downloadCollapsed = !downloadCollapsed; applyDownloadCollapsed(); };
 $('download-new').onclick = () => editDownload();
 $('download-cancel').onclick = () => { $('download-form').hidden = true; editingDownload = ''; applyProviderAvailability(); };
 for (const provider of Object.keys(downloadNames)) {

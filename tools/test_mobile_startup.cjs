@@ -57,7 +57,7 @@ module.exports = async function mobileStartup(browser) {
           }
         };
         requestAnimationFrame(function sample() {
-          if (!document.getElementById('theme-toggle')?.getClientRects().length) return requestAnimationFrame(sample);
+          if (!document.querySelector('.wordmark')?.getClientRects().length) return requestAnimationFrame(sample);
           window.firstTheme = document.documentElement.dataset.theme;
         });
       },{scenario,fixed,host});
@@ -70,7 +70,7 @@ module.exports = async function mobileStartup(browser) {
         fixed ? 1 : 2, {polling:25});
       assert.equal(await page.getAttribute('html','data-starting'),modern ? 'mobile' : 'window');
       const color = await page.evaluate(() => getComputedStyle(document.documentElement).backgroundColor);
-      assert.equal(color,modern ? 'rgba(0, 0, 0, 0)' : fixed === 'light' ? 'rgb(244, 246, 250)' : 'rgb(11, 18, 32)');
+      assert.equal(color,modern ? 'rgba(0, 0, 0, 0)' : fixed === 'light' ? 'rgb(230, 240, 255)' : 'rgb(11, 20, 40)');
       release();
       await page.waitForFunction(() => !!window.firstTheme);
       assert.equal(await page.evaluate(() => window.firstTheme),

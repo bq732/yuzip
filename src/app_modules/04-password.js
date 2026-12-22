@@ -27,6 +27,7 @@ function syncPasswordVisibility(input, button, visible) {
   button.classList.toggle('active', visible);
   button.setAttribute('aria-pressed', String(visible));
   const label = visible ? '隐藏密码' : '显示密码';
+  button.textContent = visible ? '隐藏' : '显示';
   button.title = label;
   button.setAttribute('aria-label', label);
 }
@@ -138,6 +139,10 @@ function selectVaultPassword(id) {
   selected.ready = api('/api/vault', 'POST', { action: 'reveal', id }).then(r => {
     const pwd = typeof r.password === 'string' ? r.password : '';
     selected.password = pwd;
+    if (pwdSelected === selected) {
+      $('pwd-input').value = pwd;
+      syncPwdClear();
+    }
     return pwd;
   });
   selected.ready.catch(() => { /* 改编码需要密码时再提示 */ });
@@ -333,6 +338,9 @@ $('pwd-input').addEventListener('input', () => {
   $('pwd-saved').value = '';
   syncPwdClear();
 });
+$('pwd-input').addEventListener('input', () => {
+  if ($('pwd-saved').value && $('pwd-input').value !== (pwdSelected && pwdSelected.password)) moveSelectedToManual($('pwd-input').value);
+});
 $('pwd-saved').onchange = () => {
   $('pwd-input').value = '';
   const id = $('pwd-saved').value;
@@ -381,7 +389,8 @@ $('pwd-ok').onclick = async () => {
     try {
       if (fn) fn(pwd, encoding);
       if (saveToVault && pwd && !ref) {
-        savePassword(pwd, vaultLabel, encoding).then((r) => {
+        // 密码库只存文本（UTF-8），弹窗里的压缩包编码不随条目保存。
+        savePassword(pwd, vaultLabel).then((r) => {
           if (r && r.existed) toast('该密码已在密码库中');
           else if (r && r.ok) toast('已存入密码库');
         });

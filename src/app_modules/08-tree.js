@@ -203,7 +203,7 @@ function makeTreeRow(node, depth, sel) {
   row.appendChild(sel);
   const tog = document.createElement('span'); tog.className = 'tree-toggle';
   if (node.children.size) {
-    tog.textContent = node._expanded ? '▾' : '▸';
+    tog.textContent = node._expanded ? '收起' : '展开';
     tog.setAttribute('role', 'button');
     tog.setAttribute('tabindex', '0');
     tog.setAttribute('aria-label', (node._expanded ? '折叠 ' : '展开 ') + node.name);

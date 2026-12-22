@@ -45,8 +45,6 @@ function applyConfig(config) {
   buildCodepages($('codepage'));
   buildCodepages($('archive-codepage'));
   buildCodepages($('pwd-encoding'));
-  buildCodepages($('vault-encoding'));
-  buildCodepages($('vault-edit-encoding'));
   if (guessed && $('codepage')) $('codepage').value = guessed;
   const fmt = $('archive-fmt'); fmt.innerHTML = '';
   for (const f of cfg.formats) {

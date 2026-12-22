@@ -190,7 +190,7 @@ def _settings_ui_autosave_contract():
     assert re.findall(r'data-tab="([^"]+)"', html) == ["extract", "create", "tasks", "settings"]
     assert 'id="panel-vault"' not in html
     panel = html.split('id="panel-settings"', 1)[1].split('</main>', 1)[0]
-    assert re.findall(r"<h2>([^<]+)</h2>", panel) == ["密码库", "授权管理", "自动解压与密码", "清理与嵌套", "默认压缩与解压行为"]
+    assert re.findall(r"<h2>([^<]+)</h2>", panel) == ["密码库", "授权管理", "自动解压与密码", "清理与嵌套", "默认压缩与解压行为", "外观"]
     assert "pref-navStyle" not in panel and "pref-uiStyle" not in panel
     for vault_id in ("vault-pass", "vault-label", "btn-vault-add", "vault-list"):
         assert panel.count('id="%s"' % vault_id) == 1, vault_id

@@ -130,6 +130,13 @@ function syncListCardMode() {
   if (batch) $('sel-count').textContent = extractSelection().length + ' 个压缩包';
   if (typeof updateDestination === 'function') updateDestination();
 }
+function selectedExtractBytes() {
+  if (!listing) return 0;
+  if (listing.selectAll) return totalExtractSize();
+  let size = 0;
+  for (const p of listing.selected || []) size += treeNodes.get(p)?._size || 0;
+  return size;
+}
 function syncExtractMode() {
   const n = extractSelection().length;
   const typedN = extractTyped().length;
@@ -146,7 +153,17 @@ function syncExtractMode() {
   }
   if (exBtn) {
     const empty = listing?.paged ? listing.empty : listing && !listing.selectAll && listing.selected && !listing.selected.size && !listing.selected.length;
-    exBtn.textContent = n >= 2 ? '批量解压' : empty ? '请选择文件' : listing?.selectAll ? '解压全部' : '解压所选';
+    let label = n >= 2 ? '批量解压' : empty ? '请选择文件' : listing?.selectAll ? '解压全部' : '解压所选';
+    if (n >= 2) {
+      const sizes = extractSelection().map(p => sourceStats[p]);
+      const known = sizes.every(st => st && !st.error);
+      label += '(' + n + ' 个包' + (known ? ' · ' + humanSize(sizes.reduce((a, st) => a + (st.size || 0), 0)) : '') + ')';
+    } else if (n === 1 && !empty && listing) {
+      const size = selectedExtractBytes();
+      const count = listing.selectAll ? ((treeRoot && treeRoot._leafTotal) || listing.count) : 1;
+      label += '(' + count + ' 项' + (size ? ' · ' + humanSize(size) : '') + ')';
+    }
+    exBtn.textContent = label;
     const ready = n === 1 && listing?.path === currentExtractPath() && (listing.paged || listing.entries?.length);
     exBtn.disabled = extracting || batchExtracting || (n < 2 && (!ready || !!empty));
   }

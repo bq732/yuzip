@@ -40,8 +40,8 @@ const path = require('node:path');
       assert.equal(await page.textContent('#size-confirm-cancel'),sizeLimit ? '取消解压' : '取消');
       assert.equal(await page.isVisible('#size-confirm-hint'),sizeLimit);
       const text = await page.textContent('#size-confirm-modal');
-      if (sizeLimit) assert.match(text,/绕过体积上限.*占满磁盘/);
-      else assert.doesNotMatch(text,/绕过体积上限|占满磁盘|继续解压|取消解压/);
+      if (sizeLimit) assert.match(text,/体积上限不再拦截.*请确认磁盘空间充足/);
+      else assert.doesNotMatch(text,/体积上限不再拦截|占满磁盘|继续解压|取消解压/);
     };
     let configGate, moduleGate, styleGate, heldVersion = 0, failConfig = false, configReads = 0, rootReads = 0;
     const settings = {deleteOriginal:true,defaultFormat:'7z',protectResources:true,pairVolumes:true};
@@ -386,7 +386,7 @@ const path = require('node:path');
     await page.addInitScript(() => {
       if (!location.search.includes('startup')) return;
       requestAnimationFrame(function sample() {
-        const btn = document.getElementById('theme-toggle');
+        const btn = document.querySelector('.tabs');
         if (!btn?.getClientRects().length) return requestAnimationFrame(sample);
         window.firstFrame = [document.documentElement.dataset.theme];
       });
@@ -401,16 +401,18 @@ const path = require('node:path');
     await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
     await initial('dark');
     assert(await page.locator('#panel-extract[inert]').count());
+    await page.click('#tab-settings');
     releaseConfig();
     configGate = null;
     await page.waitForSelector('#config-status',{state:'hidden'});
     // 打开前端即预热密码库与授权列表，首次进入设置页前按钮、计数和列表高度已就绪。
+    await page.click('.authorizations.folded .fold');
     await page.waitForSelector('#grant-add:enabled');
     assert.equal(await page.textContent('#grant-count'),'1 个已授权目录');
     await page.waitForFunction(() => document.getElementById('vault-count').textContent === '1 / 200');
     assert.equal(await page.locator('#vault-list .vault-row').count(),1);
-    await page.click('#tab-settings');
-    assert.equal(await page.locator('.appearance').count(),0);
+    assert.equal(await page.locator('.appearance').count(),1);
+    assert(await page.locator('.appearance').locator('#theme-toggle').count());
     await page.setViewportSize({width:1280,height:800});
     await gotoUrl('http://yuzip.test/index.html?startup&slowHost');
     await page.waitForFunction(() => window.reads?.length);
@@ -507,7 +509,7 @@ const path = require('node:path');
       await gotoUrl('http://yuzip.test/host.html?' + (theme === 'dark' ? 'dark' : 'light&darkScheme'));
       const app = page.frame({name:'app'});
       await app.waitForFunction(() => window.reads?.length);
-      assert(await app.isVisible('#theme-toggle'), '等待飞牛主题时应能操作界面');
+      assert(await app.isVisible('.tabs'), '等待飞牛主题时应能操作界面');
       await app.waitForFunction(() => !!window.firstFrame);
       assert.deepEqual(await app.evaluate(() => window.firstFrame),[theme]);
       assert.equal(await app.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme')),previous);
@@ -667,20 +669,24 @@ const path = require('node:path');
     assert.equal(await mode(),'dark');
     await page.evaluate(() => window.change(window.mode='light'));
     assert.equal(await mode(),'light');
+    await page.click('#tab-settings');
     await page.click('#theme-toggle');
     assert.equal(await mode(),'dark');
     await page.click('#theme-toggle');
     await reloadPage({waitUntil:'networkidle'});
     assert.equal(await mode(),'light');
+    await page.click('#tab-settings');
     await page.click('#theme-toggle');
     assert.equal(await mode(),'dark');
+    assert.equal(await page.textContent('#theme-label'),'跟随系统');
+    assert(await page.isVisible('#theme-toggle'),'设置页外观卡片应显示主题切换');
+    await page.click('#tab-extract');
     await page.click('#btn-pick');
     assert(await page.isHidden('#browse-modal'));
     assert.equal(browsed,0);
-    assert.equal(await page.textContent('#theme-label'),'跟随系统');
-    assert(await page.isVisible('#theme-toggle .half-disc'));
     await page.click('#btn-set-password');
     await page.selectOption('#pwd-saved','ref');
+    await page.waitForFunction(() => document.getElementById('pwd-input').value.length > 0);
     assert(await page.isVisible('#pwd-clear'));
     await page.click('#pwd-ok');
     await page.click('#btn-set-password');
@@ -692,12 +698,13 @@ const path = require('node:path');
       await page.setViewportSize({width,height:940});
       // WebKit 改窗口后可能在两个动画帧之后仍沿用旧的 vw。等胶囊导航适配新视口，
       // 然后在同一次 evaluate 内连续切页，仍逐项精确比较每次切页后的几何位置。
-      await page.waitForFunction(w => innerWidth === w &&
-        Math.abs(document.querySelector('.tabs').getBoundingClientRect().width -
-          (w > 640 ? Math.min(460, Math.max(360, w * .38)) : Math.min(w - 24, 430))) < 1, width);
+      const expectedTabs = width <= 640 ? Math.min(width - 24, 430) :
+        width <= 960 ? 330 : Math.min(460, Math.max(360, width * .38));
+      await page.waitForFunction(([w, expected]) => innerWidth === w &&
+        Math.abs(document.querySelector('.tabs').getBoundingClientRect().width - expected) < 1, [width, expectedTabs]);
       const positions = await page.evaluate(() => ['extract','settings','extract'].map(tab => {
         document.getElementById('tab-' + tab).click();
-        const geometry = ['.tabs','main','#theme-toggle'].flatMap(selector => {
+        const geometry = ['.tabs','main'].flatMap(selector => {
           const rect = document.querySelector(selector).getBoundingClientRect();
           return [rect.left, rect.width];
         });
@@ -716,10 +723,11 @@ const path = require('node:path');
     assert.equal(await page.locator('#panel-settings .fold').count(),5);
     assert.equal(await page.locator('.card.folded').count(),2);
     await page.click('.defaults .fold');
-    assert.equal(await page.locator('.appearance').count(),0);
+    assert.equal(await page.locator('.appearance').count(),1);
+    assert(await page.locator('.appearance').locator('#theme-toggle').count());
     // 自动尝试密码提示不再写死密码库按 UTF-8 尝试。
-    assert.doesNotMatch(await page.innerText('#panel-settings'),/密码库里的密码按 UTF-8 尝试/);
-    assert.match(await page.innerText('#panel-settings'),/密码库里的密码按各自保存的编码尝试/);
+    assert.doesNotMatch(await page.textContent('#panel-settings'),/密码库里的密码按 UTF-8 尝试/);
+    assert.match(await page.textContent('#panel-settings'),/密码库里的密码按各自保存的编码尝试/);
     // 主按钮悬浮保持蓝底白字，不能变白。
     await page.hover('#btn-vault-add');
     const primaryHover = await page.locator('#btn-vault-add').evaluate(el => {
@@ -736,23 +744,15 @@ const path = require('node:path');
       for (const width of [320,390,640,641,768,1366]) {
         await page.setViewportSize({width,height:800});
         await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-        const button = await page.evaluate(() => {
-          const style = getComputedStyle(document.querySelector('#theme-toggle'));
-          return [style.borderRadius,style.color,style.backgroundImage,
-            getComputedStyle(document.querySelector('#theme-toggle svg')).color];
-        });
-        assert.equal(button[0],'28px');
-        assert(button[2] !== 'none');
-        if (theme === 'dark') {
-          assert.equal(button[1],'rgb(240, 246, 255)');
-          assert.equal(button[3],'rgb(179, 215, 255)');
-        }
+        assert(await page.isVisible('#theme-toggle'),'设置页应显示主题切换');
+        assert.equal(await page.locator('#theme-toggle svg').count(),1,'主题切换使用图标按钮');
         const geom = await page.evaluate(() => {
           const bar = document.querySelector('.tabs').getBoundingClientRect();
-          const toggle = document.querySelector('#theme-toggle').getBoundingClientRect();
+          const expected = innerWidth <= 640 ? Math.min(innerWidth - 24,430) :
+            innerWidth <= 960 ? 330 : Math.min(460, Math.max(360, innerWidth * .38));
           return [document.body.scrollWidth <= document.body.clientWidth && document.documentElement.scrollWidth <= innerWidth,
-            innerWidth <= 640 ? bar.top > toggle.bottom : bar.right <= toggle.left,
-            innerWidth > 640 || Math.abs(bar.width - Math.min(innerWidth - 24,430)) < 1];
+            document.querySelector('.appearance').contains(document.querySelector('#theme-toggle')),
+            Math.abs(bar.width - expected) < 1];
         });
         assert.deepEqual(geom,[true,true,true],[width,theme].join(' '));
       }
@@ -781,7 +781,7 @@ const path = require('node:path');
     assert.equal(await page.inputValue('#archive-fmt'),'zip');
     await page.check('#once-keep');
     await page.click('#tab-settings');
-    assert.equal(await page.locator('.card.folded').count(),5);
+    assert.equal(await page.locator('.card.folded').count(),3);
     await page.click('.card:has(#set-auto-password) .fold');
     await page.check('#set-auto-password');
     await page.waitForFunction(() => document.querySelector('#save-state').textContent==='已保存');
@@ -858,6 +858,7 @@ const path = require('node:path');
     assert.equal(await mode(),'light','固定的飞牛浅色不受设备深色影响');
     await page.evaluate(() => { window.mode='dark'; window.dispatchEvent(new Event('pageshow')); });
     await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
+    await page.click('#tab-settings');
     await page.click('#theme-toggle');
     await page.evaluate(() => { window.mode='light'; document.dispatchEvent(new Event('resume')); });
     await page.waitForTimeout(400);
@@ -871,6 +872,7 @@ const path = require('node:path');
     assert.equal(await mode(),'light');
     await page.evaluate(() => document.dispatchEvent(new Event('resume')));
     await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
+    await page.click('#tab-extract');
     asked.length = 0;
     grants.clear();
     const pick = async (selector, files) => {
@@ -942,7 +944,7 @@ const path = require('node:path');
       return nodes.every((el,i) => i === 0 ||
         !!(nodes[i-1].compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING));
     }));
-    await page.click('.authorizations.folded .fold');
+    if (await page.locator('.authorizations.folded .fold').count()) await page.click('.authorizations.folded .fold');
     await page.waitForSelector('#grant-add:enabled');
     // 切回设置时故意卡住列表。已确认的操作仍应可用，迟到的旧快照不能覆盖新增授权。
     await page.click('#tab-tasks');
@@ -1084,11 +1086,14 @@ const path = require('node:path');
     console.log('PASS archive password summary for 7z and zip without ReferenceError');
     console.log('PASS direct file and folder grants, manual input, old host, shared administration, revoke, per-task options and delete preflight');
     await page.click('#tab-tasks');
-    const downloadIntro = await page.locator('#download-body > p.hint').first().textContent();
-    assert.match(downloadIntro, /多个监控同时命中同一压缩包时，按列表从上到下的顺序由排在前面的监控优先处理/);
-    assert.match(downloadIntro, /检测按钮用于检测与对应下载器的连接状态/);
+    const downloadIntro = await page.textContent('#download-body');
+    assert.match(downloadIntro, /多个监控同时命中同一压缩包时，由列表靠前的监控优先处理且只提交一次/);
+    assert.match(downloadIntro, /「检测」只检查下载器连接，不会触发解压/);
     assert.doesNotMatch(downloadIntro, /约每.*秒|全量读取完成记录/);
     assert.equal(await page.locator('#download-refresh').count(),0);
+    assert.equal(await page.isVisible('#download-body'),false,'未连接下载器时默认收起');
+    assert.equal(await page.textContent('#download-toggle'),'展开');
+    await page.click('#download-toggle');
     assert.equal(await page.isVisible('#download-body'),true);
     assert.equal(await page.textContent('#download-toggle'),'收起');
     await page.click('#download-toggle');
@@ -1096,7 +1101,6 @@ const path = require('node:path');
     assert.equal(await page.textContent('#download-toggle'),'展开');
     await page.click('#download-toggle');
     assert.equal(await page.isVisible('#download-body'),true);
-    assert.equal(await page.textContent('#download-toggle'),'收起');
     await page.click('#download-auth');
     await page.waitForFunction(() => document.querySelector('#download-notice').textContent.includes('授权范围异常'));
     assert.equal(await page.getAttribute('#download-url','href'),null);
@@ -1104,7 +1108,7 @@ const path = require('node:path');
     await page.click('#download-auth');
     await page.waitForSelector('#download-url:visible');
     assert.equal(await page.getAttribute('#download-url','href'),'http://yuzip.test' + loginURL);
-    assert.match(await page.innerText('#download-consent'),/飞牛 AI Agent.*按需勾选.*无需授予其他权限/);
+    assert.match(await page.innerText('#download-consent'),/飞牛 AI Agent.*按需勾选.*可只选一项/);
     await page.fill('#download-code','test-code');
     await page.click('#download-connect');
     await page.waitForFunction(() => !document.getElementById('download-limited').hidden &&
@@ -1178,7 +1182,7 @@ const path = require('node:path');
     assert.equal(await page.isChecked('#download-provider-baidu'),true);
     assert.equal(await page.isDisabled('#download-recursive'),true);
     assert.equal(await page.isVisible('#download-full-hint'),true);
-    assert.match(await page.innerText('#download-full-hint'),/全部下载.*仅处理当前账号有读写权限的目录/);
+    assert.match(await page.innerText('#download-full-hint'),/全部下载.*仅处理有权限的目录/);
     await page.evaluate(() => { window.noPickGrant = true; });
     await pick('#download-pick-source',['/vol1/收件']);
     assert.equal(asked.at(-1),'/vol1/收件');
@@ -1235,7 +1239,7 @@ const path = require('node:path');
     await page.waitForFunction(() => document.querySelectorAll('#download-list article').length === 2);
     assert.deepEqual(asked.slice(beforeSave).sort(),['/vol1/网盘','/vol2/解包']);
     assert.deepEqual(monitors[1].providers,['baidu']);
-    assert.match(await page.locator('#download-priority-hint').textContent(),/多个监控同时命中同一压缩包.*上移.*下移/);
+    assert.match(await page.locator('#download-priority-hint').textContent(),/多个监控命中同一文件.*上移.*下移/);
     assert.match(await page.locator('#download-list article').first().getByText('上移').getAttribute('title'),/提高优先级/);
     assert.equal(monitors[1].recursive,false);
     assert.equal(monitors[1].options.recursiveLimit,36);
@@ -1354,7 +1358,8 @@ const path = require('node:path');
     assert.equal(await page.locator('#download-alert').count(),0);
     assert.match(await page.textContent('#download-list article'), /检查失败[\s\S]*百度网盘 · 飞牛授权失效[\s\S]*飞牛下载中心 · 任务列表 2 条/);
     const detailLines = await page.locator('#download-list article').first().locator('.download-detail').evaluateAll(els => els.map(el => ({text:el.textContent, red:el.classList.contains('download-error')})));
-    assert.deepEqual(detailLines.map(x => x.text), ['最近检查 ' + new Date(1710100000 * 1000).toLocaleString(),
+    const checkedAt = await page.evaluate(() => '最近检查 ' + new Date(1710100000 * 1000).toLocaleString());
+    assert.deepEqual(detailLines.map(x => x.text), [checkedAt,
       '百度网盘 · 飞牛授权失效，请重新授权','飞牛下载中心 · 任务列表 2 条','百度网盘 · 完成列表返回 1 条',
       '本次检查 1 条完成记录']);
     assert.deepEqual(detailLines.map(x => x.red), [false,true,false,false,false]);
@@ -1529,19 +1534,19 @@ const path = require('node:path');
     const vaultRows = await page.locator('#vault-list .vault-row').allInnerTexts();
     assert(vaultRows.some(t => t.includes('GBK常用') && t.includes('GBK')),'非 UTF-8 条目应显示编码标识');
     await page.fill('#vault-pass','新增中文');
-    await page.selectOption('#vault-encoding','big5');
     await page.fill('#vault-label','新增条');
     await page.click('#btn-vault-add');
     await page.waitForFunction(() => [...document.querySelectorAll('#vault-list .vault-row')].some(r => r.textContent.includes('新增条')));
     assert.deepEqual(vaultCalls.find(c => c.action === 'save' && c.label === '新增条'),
-      {action:'save',password:'新增中文',label:'新增条',encoding:'big5'});
+      {action:'save',password:'新增中文',label:'新增条'});
     await page.locator('#vault-list .vault-row').filter({hasText:'新增条'}).locator('button[title="修改"]').click();
     await page.waitForSelector('#vault-edit-modal:visible');
-    assert.equal(await page.inputValue('#vault-edit-encoding'),'big5');
-    await page.selectOption('#vault-edit-encoding','gb18030');
+    assert.equal(await page.locator('#vault-edit-encoding').count(),0,'修改密码不提供编码选择');
+    await page.fill('#vault-edit-label','改备注');
     await page.click('#vault-edit-save');
     await page.waitForFunction(() => document.getElementById('vault-edit-modal').hidden);
-    assert(vaultCalls.some(c => c.action === 'update' && c.label === '新增条' && c.encoding === 'gb18030'));
+    const updated = vaultCalls.find(c => c.action === 'update' && c.label === '改备注');
+    assert(updated && !('encoding' in updated),'修改密码不提交编码');
 
     await page.click('#tab-extract');
     await page.click('#btn-set-password');
@@ -1575,7 +1580,8 @@ const path = require('node:path');
       await page.waitForTimeout(25);
     }
     const manualSave = vaultCalls.find(c => c.action === 'save' && c.password === '手动中文');
-    assert(manualSave && manualSave.encoding === 'gbk','手动密码写入密码库应携带弹窗编码');
+    assert(manualSave && !('encoding' in manualSave),'手动密码写入密码库不携带弹窗编码');
+    assert(vaultDb.some(v => v.password === '手动中文' && v.encoding === 'utf-8'),'弹窗保存的中文密码按 UTF-8 入库');
     console.log('PASS vault encoding, password modal encoding sync and visible Chinese input');
 
     // 密码库默认时间命名、弹窗备注、自有确认框、统一显示按钮与回车不闪回。
@@ -1584,7 +1590,7 @@ const path = require('node:path');
     for (const id of pwdInputs) {
       assert.equal(await page.getAttribute(id,'autocomplete'),'off',id + ' 不应触发浏览器保存/生成密码建议');
       const btn = id.replace('-input','-show').replace('-pass','-pass-show');
-      assert(await page.locator(btn + ' svg').count(),id + ' 应始终带显示密码图标');
+      assert.equal(await page.textContent(btn),'显示',id + ' 应始终带显示密码文字按钮');
     }
     await page.click('#tab-settings');
     const vaultCard2 = page.locator('#panel-settings .card').filter({has:page.locator('#vault-list')});
@@ -1647,7 +1653,7 @@ const path = require('node:path');
     assert.equal(await page.getAttribute('#pwd-show','aria-pressed'),'true');
     assert.notEqual(await page.locator('#pwd-show').evaluate(el => getComputedStyle(el).backgroundColor),showStyleBefore,
       '明文模式应有明显高亮区分');
-    assert(await page.locator('#pwd-show .eye-off').isVisible(),'明文模式应切换为划线图标');
+    assert.equal(await page.textContent('#pwd-show'),'隐藏','明文模式应切换为隐藏文字');
     vaultCalls.length = 0;
     await page.click('#pwd-ok');
     await page.waitForSelector('#pwd-modal',{state:'hidden'});
@@ -1672,7 +1678,7 @@ const path = require('node:path');
     await page.click('#tab-settings');
     await page.click('#vault-export');
     await page.waitForSelector('#backup-modal:visible');
-    assert(await page.locator('#backup-pass-show svg').isVisible());
+    assert.equal(await page.textContent('#backup-pass-show'),'显示');
     await page.fill('#backup-pass','1234567890');
     await page.click('#backup-pass-show');
     assert.equal(await page.getAttribute('#backup-pass','type'),'text');

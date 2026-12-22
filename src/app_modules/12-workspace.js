@@ -106,14 +106,17 @@ function loadDefaults() {
 // 折叠摘要与保存状态分开，避免后台返回时覆盖摘要或展开后恢复旧状态。
 const foldControls = [];
 // 现有各栏的折叠位已持久化，新增栏使用下一个位，不随显示顺序变化。
-const settingCards = [...document.querySelectorAll('#panel-settings .card:not(.authorizations)'),
+const settingCards = [document.querySelector('#panel-settings .card:has(#vault-list)'),
+  ...document.querySelectorAll('#panel-settings .card:not(.authorizations):not(.appearance):not(:has(#vault-list))'),
   document.querySelector('#panel-settings .authorizations')];
 function updateFoldSummaries() {
   const s = currentSettings();
   for (const card of settingCards) {
     if (!card.classList.contains('folded')) continue;
     const summary = card.querySelector('.fold-summary');
-    if (card.classList.contains('defaults')) {
+    if (card.querySelector('#vault-list')) {
+      summary.textContent = vaultLoaded ? vault.length + ' 条记录' : '当前账号的密码';
+    } else if (card.classList.contains('defaults')) {
       summary.textContent = [...card.querySelectorAll('select')].map(el => {
         const text = el.selectedOptions[0]?.textContent || '';
         if (el.id === 'pref-defaultThreads') return '线程 ' + text;
@@ -121,8 +124,6 @@ function updateFoldSummaries() {
       }).filter(Boolean).join(' · ');
     } else if (card.classList.contains('authorizations')) {
       summary.textContent = $('grant-count').textContent;
-    } else if (card.querySelector('#vault-list')) {
-      summary.textContent = vaultLoaded ? vault.length + ' 条记录' : '当前账号的密码';
     } else if (card.querySelector('#set-recursive')) {
       summary.textContent = (s.recursiveExtract ? s.recursiveDepth + ' 层 · ' + s.recursiveLimit +
         ' 个包' + (s.cleanupNested ? ' · 清理中间包' : '') : '未开启内层解压') +

@@ -170,9 +170,9 @@ window.addEventListener('pageshow', (e) => {
 // —— 职责：飞牛主题同步与固定偏好 ——
 // 跟随模式先读取当前飞牛窗口，SDK 返回的主题始终优先。
 const themeChoices = {
-  auto: ['跟随系统', 'M17.45 12a5.45 5.45 0 1 1-10.9 0 5.45 5.45 0 1 1 10.9 0ZM3 9A9.5 9.5 0 0 1 19 5.6M19 2.3v3.6h-3.6M21 15a9.5 9.5 0 0 1-16 3.4M5 21.7v-3.6h3.6'],
-  dark: ['固定深色', 'M20 15A9 9 0 0 1 9 3a9 9 0 1 0 11 12Z'],
-  light: ['固定浅色', 'M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1'],
+  auto: '跟随系统',
+  dark: '固定深色',
+  light: '固定浅色',
 };
 const themeKey = 'com.yu.yuzip.theme';
 const hostThemeKey = 'com.yu.yuzip.hostTheme';
@@ -234,16 +234,14 @@ function initialTheme() {
   return 'light';
 }
 function drawTheme() {
-  const [label, icon] = themeChoices[themeMode];
+  const label = themeChoices[themeMode];
   const effective = themeMode === 'auto' ? (hostTheme || initialTheme()) : themeMode;
   document.documentElement.dataset.theme = effective;
   document.documentElement.dataset.themeMode = themeMode;
-  $('theme-icon').setAttribute('d', icon);
   $('theme-label').textContent = label;
   const btn = $('theme-toggle');
-  btn.title = label + (themeMode === 'auto' && hostTheme ? '（飞牛' + (effective === 'dark' ? '深色' : '浅色') + '）' : '') + '，点击切换到' + themeChoices[nextTheme()][0];
+  btn.title = label + (themeMode === 'auto' && hostTheme ? '（飞牛' + (effective === 'dark' ? '深色' : '浅色') + '）' : '') + '，点击切换到' + themeChoices[nextTheme()];
   btn.setAttribute('aria-label', btn.title);
-  btn.title += '。仅保存在当前浏览器，不跨设备同步';
 }
 function nextTheme() {
   return { auto: 'dark', dark: 'light', light: 'auto' }[themeMode];
@@ -446,6 +444,7 @@ function syncPasswordVisibility(input, button, visible) {
   button.classList.toggle('active', visible);
   button.setAttribute('aria-pressed', String(visible));
   const label = visible ? '隐藏密码' : '显示密码';
+  button.textContent = visible ? '隐藏' : '显示';
   button.title = label;
   button.setAttribute('aria-label', label);
 }
@@ -557,6 +556,10 @@ function selectVaultPassword(id) {
   selected.ready = api('/api/vault', 'POST', { action: 'reveal', id }).then(r => {
     const pwd = typeof r.password === 'string' ? r.password : '';
     selected.password = pwd;
+    if (pwdSelected === selected) {
+      $('pwd-input').value = pwd;
+      syncPwdClear();
+    }
     return pwd;
   });
   selected.ready.catch(() => { /* 改编码需要密码时再提示 */ });
@@ -752,6 +755,9 @@ $('pwd-input').addEventListener('input', () => {
   $('pwd-saved').value = '';
   syncPwdClear();
 });
+$('pwd-input').addEventListener('input', () => {
+  if ($('pwd-saved').value && $('pwd-input').value !== (pwdSelected && pwdSelected.password)) moveSelectedToManual($('pwd-input').value);
+});
 $('pwd-saved').onchange = () => {
   $('pwd-input').value = '';
   const id = $('pwd-saved').value;
@@ -800,7 +806,8 @@ $('pwd-ok').onclick = async () => {
     try {
       if (fn) fn(pwd, encoding);
       if (saveToVault && pwd && !ref) {
-        savePassword(pwd, vaultLabel, encoding).then((r) => {
+        // 密码库只存文本（UTF-8），弹窗里的压缩包编码不随条目保存。
+        savePassword(pwd, vaultLabel).then((r) => {
           if (r && r.existed) toast('该密码已在密码库中');
           else if (r && r.ok) toast('已存入密码库');
         });
@@ -865,21 +872,22 @@ function renderVault() {
     pw.className = 'vault-pw muted';
     pw.textContent = '••••••';
     const eye = document.createElement('button');
-    eye.className = 'ghost icon'; eye.textContent = '👁'; eye.title = '显示/隐藏';
+    eye.className = 'ghost'; eye.textContent = '显示'; eye.title = '显示/隐藏';
     eye.onclick = async () => {
-      if (pw.textContent !== '••••••') { pw.textContent = '••••••'; return; }
+      if (pw.textContent !== '••••••') { pw.textContent = '••••••'; eye.textContent = '显示'; return; }
       try {
         const r = await api('/api/vault', 'POST', {action:'reveal', id:v.id});
         if (activeTab !== 'settings' || document.hidden) return;
         pw.textContent = r.password;
-        setTimeout(() => { pw.textContent = '••••••'; }, 15000);
+        eye.textContent = '隐藏';
+        setTimeout(() => { pw.textContent = '••••••'; eye.textContent = '显示'; }, 15000);
       } catch (e) { toast(e.message); }
     };
     const edit = document.createElement('button');
-    edit.className = 'ghost icon'; edit.textContent = '✎'; edit.title = '修改';
+    edit.className = 'ghost'; edit.textContent = '修改'; edit.title = '修改';
     edit.onclick = () => openVaultEdit(v);
     const del = document.createElement('button');
-    del.className = 'ghost icon'; del.textContent = '✕'; del.title = '删除';
+    del.className = 'ghost'; del.textContent = '删除'; del.title = '删除';
     del.onclick = () => showConfirm('删除「' + name.textContent + '」？删除后不可恢复。', async () => {
       try { await api('/api/vault', 'POST', { action: 'delete', id: v.id }); await reloadVault(); toast('已删除'); }
       catch (e) { toast('删除失败: ' + e.message); }
@@ -912,8 +920,9 @@ function vaultTimeLabel() {
 }
 async function savePassword(password, label, encoding = '') {
   try {
-    const r = await api('/api/vault', 'POST', { action: 'save', password, label,
-      encoding: encoding || '' });
+    const payload = { action: 'save', password, label };
+    if (encoding) payload.encoding = encoding;
+    const r = await api('/api/vault', 'POST', payload);
     await reloadVault();
     return r;
   } catch (e) {
@@ -931,7 +940,6 @@ async function openVaultEdit(v) {
     $('vault-edit-pass').value = r.password;
     syncPasswordClear($('vault-edit-pass'), $('vault-edit-pass-clear'));
   } catch (e) { toast(e.message); return; }
-  $('vault-edit-encoding').value = passwordEncodingValue(r.encoding ?? v.encoding);
   $('vault-edit-label').value = v.label || '';
   syncPasswordVisibility($('vault-edit-pass'), $('vault-edit-pass-show'), false);
   openModal('vault-edit-modal', '#vault-edit-pass');
@@ -941,7 +949,6 @@ function closeVaultEdit() {
   editingVaultId = null;
   $('vault-edit-pass').value = '';
   syncPasswordClear($('vault-edit-pass'), $('vault-edit-pass-clear'));
-  $('vault-edit-encoding').value = '';
   $('vault-edit-label').value = '';
   syncPasswordVisibility($('vault-edit-pass'), $('vault-edit-pass-show'), false);
 }
@@ -951,8 +958,7 @@ $('vault-edit-save').onclick = async () => {
   if (!password) { toast('请输入密码'); return; }
   try {
     await api('/api/vault', 'POST', { action: 'update', id: editingVaultId,
-      password, label: $('vault-edit-label').value.trim(),
-      encoding: $('vault-edit-encoding').value });
+      password, label: $('vault-edit-label').value.trim() });
     closeVaultEdit();
     await reloadVault();
     toast('已修改');
@@ -968,13 +974,11 @@ $('vault-edit-pass').onkeydown = (e) => {
 $('btn-vault-add').onclick = async () => {
   const pw = $('vault-pass').value;
   if (!pw) { toast('请输入密码'); return; }
-  if (await savePassword(pw, $('vault-label').value.trim() || vaultTimeLabel(),
-      $('vault-encoding') ? $('vault-encoding').value : '')) {
+  if (await savePassword(pw, $('vault-label').value.trim() || vaultTimeLabel())) {
     toast('已保存到密码库');
     $('vault-pass').value = '';
     syncPasswordClear($('vault-pass'), $('vault-pass-clear'));
     $('vault-label').value = '';
-    $('vault-encoding').value = '';
     syncPasswordVisibility($('vault-pass'), $('vault-pass-show'), false);
   }
 };
@@ -1117,8 +1121,6 @@ function applyConfig(config) {
   buildCodepages($('codepage'));
   buildCodepages($('archive-codepage'));
   buildCodepages($('pwd-encoding'));
-  buildCodepages($('vault-encoding'));
-  buildCodepages($('vault-edit-encoding'));
   if (guessed && $('codepage')) $('codepage').value = guessed;
   const fmt = $('archive-fmt'); fmt.innerHTML = '';
   for (const f of cfg.formats) {
@@ -2019,7 +2021,7 @@ function makeTreeRow(node, depth, sel) {
   row.appendChild(sel);
   const tog = document.createElement('span'); tog.className = 'tree-toggle';
   if (node.children.size) {
-    tog.textContent = node._expanded ? '▾' : '▸';
+    tog.textContent = node._expanded ? '收起' : '展开';
     tog.setAttribute('role', 'button');
     tog.setAttribute('tabindex', '0');
     tog.setAttribute('aria-label', (node._expanded ? '折叠 ' : '展开 ') + node.name);
@@ -2461,6 +2463,7 @@ async function loadExtractStatsNow() {
     });
     // 不调用 renderExtractChips，避免递归触发本函数
     renderChips('extract-chips', extractSelection(), true, removeExtractAt);
+    syncExtractMode();
   } catch (e) {
     if (extractStatGuard.isCurrent(seq)) extractStatKey = '';   // 统计仅装饰，失败允许下次重试
   }
@@ -2477,8 +2480,17 @@ function renderSources() {
 
 function syncArchiveButton() {
   const typed = !!($('src-path').value || '').trim();
-  $('btn-archive').disabled = !(sources.length > 0 || typed);
-  
+  const btn = $('btn-archive');
+  btn.disabled = !(sources.length > 0 || typed);
+  if (sources.length) {
+    const stats = sources.map(p => sourceStats[p]);
+    const known = stats.every(st => st && !st.error);
+    const files = known ? stats.reduce((a, st) => a + (st.dir ? (st.files || 0) : 1), 0) : null;
+    const size = known ? stats.reduce((a, st) => a + (st.size || 0), 0) : 0;
+    btn.textContent = '开始压缩(' + (files != null ? files + ' 个文件' + ' · ' + humanSize(size) : sources.length + ' 项') + ')';
+  } else {
+    btn.textContent = '开始压缩';
+  }
   $('btn-add-src').disabled = !typed;
 }
 
@@ -2512,6 +2524,7 @@ const downloadNames = {fnos:'飞牛下载中心', baidu:'百度网盘'};
 let downloadEditVersion = 0;
 let downloadProviderErrors = {};
 let downloadCollapsed = false;
+let downloadToggledByUser = false;
 let downloadHistoryPreview = null;
 let downloadHistoryRule = '';
 let downloadHistoryBusy = false;
@@ -2928,6 +2941,8 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
     if (list.children[index] !== node) list.insertBefore(node, list.children[index] || null);
   });
   while (list.children.length > desired.length) list.lastElementChild.remove();
+  if (!downloadToggledByUser) downloadCollapsed = !connected && !rules.length;
+  applyDownloadCollapsed();
   scheduleDownloadPoll(downloadStatus);
 }
 
@@ -3034,7 +3049,7 @@ for (const name of ['source','dest']) {
   };
 }
 $('download-form').onchange = syncDownloadOptions;
-$('download-toggle').onclick = () => { downloadCollapsed = !downloadCollapsed; applyDownloadCollapsed(); };
+$('download-toggle').onclick = () => { downloadToggledByUser = true; downloadCollapsed = !downloadCollapsed; applyDownloadCollapsed(); };
 $('download-new').onclick = () => editDownload();
 $('download-cancel').onclick = () => { $('download-form').hidden = true; editingDownload = ''; applyProviderAvailability(); };
 for (const provider of Object.keys(downloadNames)) {
@@ -3541,8 +3556,9 @@ function drawTaskList(list, jobs) {
       const key = 'batch-' + id;
       const btn = elements.get(key) || document.createElement('button');
       btn.className = 'ghost batch-group';
-      btn.textContent = (collapsedBatches.has(id) ? '▸ ' : '▾ ') + '批次 ' + id.slice(-5) +
-        ' · 已结束 ' + (total?.done ?? rows.filter(j => j.done).length) + ' / ' + (total?.total ?? rows.length) + ' · 待处理 ' + rows.filter(j => category(j) === 'attention').length;
+      btn.textContent = '批次 ' + id.slice(-5) +
+        ' · 已结束 ' + (total?.done ?? rows.filter(j => j.done).length) + ' / ' + (total?.total ?? rows.length) + ' · 待处理 ' + rows.filter(j => category(j) === 'attention').length +
+        (collapsedBatches.has(id) ? ' · 展开' : ' · 收起');
       btn.onclick = () => {
         if (collapsedBatches.has(id)) collapsedBatches.delete(id); else collapsedBatches.add(id);
         drawTaskList(list,jobs);
@@ -3975,6 +3991,13 @@ function syncListCardMode() {
   if (batch) $('sel-count').textContent = extractSelection().length + ' 个压缩包';
   if (typeof updateDestination === 'function') updateDestination();
 }
+function selectedExtractBytes() {
+  if (!listing) return 0;
+  if (listing.selectAll) return totalExtractSize();
+  let size = 0;
+  for (const p of listing.selected || []) size += treeNodes.get(p)?._size || 0;
+  return size;
+}
 function syncExtractMode() {
   const n = extractSelection().length;
   const typedN = extractTyped().length;
@@ -3991,7 +4014,17 @@ function syncExtractMode() {
   }
   if (exBtn) {
     const empty = listing?.paged ? listing.empty : listing && !listing.selectAll && listing.selected && !listing.selected.size && !listing.selected.length;
-    exBtn.textContent = n >= 2 ? '批量解压' : empty ? '请选择文件' : listing?.selectAll ? '解压全部' : '解压所选';
+    let label = n >= 2 ? '批量解压' : empty ? '请选择文件' : listing?.selectAll ? '解压全部' : '解压所选';
+    if (n >= 2) {
+      const sizes = extractSelection().map(p => sourceStats[p]);
+      const known = sizes.every(st => st && !st.error);
+      label += '(' + n + ' 个包' + (known ? ' · ' + humanSize(sizes.reduce((a, st) => a + (st.size || 0), 0)) : '') + ')';
+    } else if (n === 1 && !empty && listing) {
+      const size = selectedExtractBytes();
+      const count = listing.selectAll ? ((treeRoot && treeRoot._leafTotal) || listing.count) : 1;
+      label += '(' + count + ' 项' + (size ? ' · ' + humanSize(size) : '') + ')';
+    }
+    exBtn.textContent = label;
     const ready = n === 1 && listing?.path === currentExtractPath() && (listing.paged || listing.entries?.length);
     exBtn.disabled = extracting || batchExtracting || (n < 2 && (!ready || !!empty));
   }
@@ -4527,11 +4560,11 @@ function refreshBrowseRows() {
     b.classList.toggle('selected', on);
     const mark = b.querySelector('.browse-check');
     if (mark) {
-      mark.textContent = on ? '☑' : '☐';
+      mark.textContent = on ? '已选' : '未选';
       mark.setAttribute('aria-checked', on ? 'true' : 'false');
     }
     else if (b.classList.contains('browse-file')) {
-      b.textContent = (on ? '☑ ' : '☐ ') + b.dataset.browseName;
+      b.textContent = (on ? '已选 · ' : '未选 · ') + b.dataset.browseName;
     }
   }
 }
@@ -4654,7 +4687,7 @@ async function renderBrowser(path, offset=0, query='') {
           
           const mark = document.createElement('span');
           mark.className = 'browse-check';
-          mark.textContent = chosen ? '☑' : '☐';
+          mark.textContent = chosen ? '已选' : '未选';
           mark.setAttribute('role', 'checkbox');
           mark.setAttribute('tabindex', '0');
           mark.setAttribute('aria-checked', chosen ? 'true' : 'false');
@@ -4673,9 +4706,9 @@ async function renderBrowser(path, offset=0, query='') {
             toggle();
           };
           b.appendChild(mark);
-          b.appendChild(document.createTextNode(' 📁 ' + e.name));
+          b.appendChild(document.createTextNode(' ' + e.name));
         } else {
-          b.textContent = '📁 ' + e.name;
+          b.textContent = e.name;
         }
         // 单选进目录时清此前文件选择，避免确定时取到旧文件
         b.onclick = () => { if (!browseMulti) browseSelection.clear(); renderBrowser(e.path); };
@@ -4683,7 +4716,7 @@ async function renderBrowser(path, offset=0, query='') {
         const chosen = browseSelection.has(e.path);
         b.classList.add('browse-file');
         if (chosen) b.classList.add('selected');
-        b.textContent = (chosen ? '☑ ' : '☐ ') + e.name;
+        b.textContent = (chosen ? '已选 · ' : '未选 · ') + e.name;
         b.onclick = () => {
           if (browseMulti) {
             if (browseSelection.has(e.path)) browseSelection.delete(e.path);
@@ -4908,14 +4941,17 @@ function loadDefaults() {
 // 折叠摘要与保存状态分开，避免后台返回时覆盖摘要或展开后恢复旧状态。
 const foldControls = [];
 // 现有各栏的折叠位已持久化，新增栏使用下一个位，不随显示顺序变化。
-const settingCards = [...document.querySelectorAll('#panel-settings .card:not(.authorizations)'),
+const settingCards = [document.querySelector('#panel-settings .card:has(#vault-list)'),
+  ...document.querySelectorAll('#panel-settings .card:not(.authorizations):not(.appearance):not(:has(#vault-list))'),
   document.querySelector('#panel-settings .authorizations')];
 function updateFoldSummaries() {
   const s = currentSettings();
   for (const card of settingCards) {
     if (!card.classList.contains('folded')) continue;
     const summary = card.querySelector('.fold-summary');
-    if (card.classList.contains('defaults')) {
+    if (card.querySelector('#vault-list')) {
+      summary.textContent = vaultLoaded ? vault.length + ' 条记录' : '当前账号的密码';
+    } else if (card.classList.contains('defaults')) {
       summary.textContent = [...card.querySelectorAll('select')].map(el => {
         const text = el.selectedOptions[0]?.textContent || '';
         if (el.id === 'pref-defaultThreads') return '线程 ' + text;
@@ -4923,8 +4959,6 @@ function updateFoldSummaries() {
       }).filter(Boolean).join(' · ');
     } else if (card.classList.contains('authorizations')) {
       summary.textContent = $('grant-count').textContent;
-    } else if (card.querySelector('#vault-list')) {
-      summary.textContent = vaultLoaded ? vault.length + ' 条记录' : '当前账号的密码';
     } else if (card.querySelector('#set-recursive')) {
       summary.textContent = (s.recursiveExtract ? s.recursiveDepth + ' 层 · ' + s.recursiveLimit +
         ' 个包' + (s.cleanupNested ? ' · 清理中间包' : '') : '未开启内层解压') +

@@ -445,8 +445,9 @@ function drawTaskList(list, jobs) {
       const key = 'batch-' + id;
       const btn = elements.get(key) || document.createElement('button');
       btn.className = 'ghost batch-group';
-      btn.textContent = (collapsedBatches.has(id) ? '▸ ' : '▾ ') + '批次 ' + id.slice(-5) +
-        ' · 已结束 ' + (total?.done ?? rows.filter(j => j.done).length) + ' / ' + (total?.total ?? rows.length) + ' · 待处理 ' + rows.filter(j => category(j) === 'attention').length;
+      btn.textContent = '批次 ' + id.slice(-5) +
+        ' · 已结束 ' + (total?.done ?? rows.filter(j => j.done).length) + ' / ' + (total?.total ?? rows.length) + ' · 待处理 ' + rows.filter(j => category(j) === 'attention').length +
+        (collapsedBatches.has(id) ? ' · 展开' : ' · 收起');
       btn.onclick = () => {
         if (collapsedBatches.has(id)) collapsedBatches.delete(id); else collapsedBatches.add(id);
         drawTaskList(list,jobs);

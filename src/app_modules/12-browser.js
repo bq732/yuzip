@@ -106,11 +106,11 @@ function refreshBrowseRows() {
     b.classList.toggle('selected', on);
     const mark = b.querySelector('.browse-check');
     if (mark) {
-      mark.textContent = on ? '☑' : '☐';
+      mark.textContent = on ? '已选' : '未选';
       mark.setAttribute('aria-checked', on ? 'true' : 'false');
     }
     else if (b.classList.contains('browse-file')) {
-      b.textContent = (on ? '☑ ' : '☐ ') + b.dataset.browseName;
+      b.textContent = (on ? '已选 · ' : '未选 · ') + b.dataset.browseName;
     }
   }
 }
@@ -233,7 +233,7 @@ async function renderBrowser(path, offset=0, query='') {
           
           const mark = document.createElement('span');
           mark.className = 'browse-check';
-          mark.textContent = chosen ? '☑' : '☐';
+          mark.textContent = chosen ? '已选' : '未选';
           mark.setAttribute('role', 'checkbox');
           mark.setAttribute('tabindex', '0');
           mark.setAttribute('aria-checked', chosen ? 'true' : 'false');
@@ -252,9 +252,9 @@ async function renderBrowser(path, offset=0, query='') {
             toggle();
           };
           b.appendChild(mark);
-          b.appendChild(document.createTextNode(' 📁 ' + e.name));
+          b.appendChild(document.createTextNode(' ' + e.name));
         } else {
-          b.textContent = '📁 ' + e.name;
+          b.textContent = e.name;
         }
         // 单选进目录时清此前文件选择，避免确定时取到旧文件
         b.onclick = () => { if (!browseMulti) browseSelection.clear(); renderBrowser(e.path); };
@@ -262,7 +262,7 @@ async function renderBrowser(path, offset=0, query='') {
         const chosen = browseSelection.has(e.path);
         b.classList.add('browse-file');
         if (chosen) b.classList.add('selected');
-        b.textContent = (chosen ? '☑ ' : '☐ ') + e.name;
+        b.textContent = (chosen ? '已选 · ' : '未选 · ') + e.name;
         b.onclick = () => {
           if (browseMulti) {
             if (browseSelection.has(e.path)) browseSelection.delete(e.path);

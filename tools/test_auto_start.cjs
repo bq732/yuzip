@@ -298,7 +298,7 @@ test('主题跟随飞牛，手动固定时忽略宿主变化', async () => {
   ctx.window = ctx.document;
   ctx.document.addEventListener = () => {};
   ctx.document.documentElement = { dataset: {} };
-  for (const id of ['theme-icon', 'theme-toggle']) ctx.$(id).setAttribute = () => {};
+  ctx.$('theme-toggle').setAttribute = () => {};
   const file = path.join(__dirname, '../src/app_modules/02-theme.js');
   vm.runInContext(fs.readFileSync(file, 'utf8'), ctx);
   await new Promise(resolve => setImmediate(resolve));

@@ -50,21 +50,22 @@ function renderVault() {
     pw.className = 'vault-pw muted';
     pw.textContent = '••••••';
     const eye = document.createElement('button');
-    eye.className = 'ghost icon'; eye.textContent = '👁'; eye.title = '显示/隐藏';
+    eye.className = 'ghost'; eye.textContent = '显示'; eye.title = '显示/隐藏';
     eye.onclick = async () => {
-      if (pw.textContent !== '••••••') { pw.textContent = '••••••'; return; }
+      if (pw.textContent !== '••••••') { pw.textContent = '••••••'; eye.textContent = '显示'; return; }
       try {
         const r = await api('/api/vault', 'POST', {action:'reveal', id:v.id});
         if (activeTab !== 'settings' || document.hidden) return;
         pw.textContent = r.password;
-        setTimeout(() => { pw.textContent = '••••••'; }, 15000);
+        eye.textContent = '隐藏';
+        setTimeout(() => { pw.textContent = '••••••'; eye.textContent = '显示'; }, 15000);
       } catch (e) { toast(e.message); }
     };
     const edit = document.createElement('button');
-    edit.className = 'ghost icon'; edit.textContent = '✎'; edit.title = '修改';
+    edit.className = 'ghost'; edit.textContent = '修改'; edit.title = '修改';
     edit.onclick = () => openVaultEdit(v);
     const del = document.createElement('button');
-    del.className = 'ghost icon'; del.textContent = '✕'; del.title = '删除';
+    del.className = 'ghost'; del.textContent = '删除'; del.title = '删除';
     del.onclick = () => showConfirm('删除「' + name.textContent + '」？删除后不可恢复。', async () => {
       try { await api('/api/vault', 'POST', { action: 'delete', id: v.id }); await reloadVault(); toast('已删除'); }
       catch (e) { toast('删除失败: ' + e.message); }
@@ -97,8 +98,9 @@ function vaultTimeLabel() {
 }
 async function savePassword(password, label, encoding = '') {
   try {
-    const r = await api('/api/vault', 'POST', { action: 'save', password, label,
-      encoding: encoding || '' });
+    const payload = { action: 'save', password, label };
+    if (encoding) payload.encoding = encoding;
+    const r = await api('/api/vault', 'POST', payload);
     await reloadVault();
     return r;
   } catch (e) {
@@ -116,7 +118,6 @@ async function openVaultEdit(v) {
     $('vault-edit-pass').value = r.password;
     syncPasswordClear($('vault-edit-pass'), $('vault-edit-pass-clear'));
   } catch (e) { toast(e.message); return; }
-  $('vault-edit-encoding').value = passwordEncodingValue(r.encoding ?? v.encoding);
   $('vault-edit-label').value = v.label || '';
   syncPasswordVisibility($('vault-edit-pass'), $('vault-edit-pass-show'), false);
   openModal('vault-edit-modal', '#vault-edit-pass');
@@ -126,7 +127,6 @@ function closeVaultEdit() {
   editingVaultId = null;
   $('vault-edit-pass').value = '';
   syncPasswordClear($('vault-edit-pass'), $('vault-edit-pass-clear'));
-  $('vault-edit-encoding').value = '';
   $('vault-edit-label').value = '';
   syncPasswordVisibility($('vault-edit-pass'), $('vault-edit-pass-show'), false);
 }
@@ -136,8 +136,7 @@ $('vault-edit-save').onclick = async () => {
   if (!password) { toast('请输入密码'); return; }
   try {
     await api('/api/vault', 'POST', { action: 'update', id: editingVaultId,
-      password, label: $('vault-edit-label').value.trim(),
-      encoding: $('vault-edit-encoding').value });
+      password, label: $('vault-edit-label').value.trim() });
     closeVaultEdit();
     await reloadVault();
     toast('已修改');
@@ -153,13 +152,11 @@ $('vault-edit-pass').onkeydown = (e) => {
 $('btn-vault-add').onclick = async () => {
   const pw = $('vault-pass').value;
   if (!pw) { toast('请输入密码'); return; }
-  if (await savePassword(pw, $('vault-label').value.trim() || vaultTimeLabel(),
-      $('vault-encoding') ? $('vault-encoding').value : '')) {
+  if (await savePassword(pw, $('vault-label').value.trim() || vaultTimeLabel())) {
     toast('已保存到密码库');
     $('vault-pass').value = '';
     syncPasswordClear($('vault-pass'), $('vault-pass-clear'));
     $('vault-label').value = '';
-    $('vault-encoding').value = '';
     syncPasswordVisibility($('vault-pass'), $('vault-pass-show'), false);
   }
 };
