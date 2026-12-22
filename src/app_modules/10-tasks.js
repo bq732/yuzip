@@ -700,7 +700,7 @@ async function startJob(endpoint, payload, title, onSubmitted) {
         
         setSessionPassword(pwd, encoding, bindPath);
         startJob(endpoint, withPassword(payload, pwd, encoding), title, onSubmitted);
-      }, passwordModeForEndpoint(endpoint));
+      }, passwordModeForEndpoint(endpoint), () => toast('已取消，本次任务未提交'));
       return null;
     }
     toast('启动失败: ' + e.message);

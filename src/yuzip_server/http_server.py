@@ -255,7 +255,22 @@ def _resubmit_job(job, params, uid, **overrides):
     if isinstance(job.get("_settings_snapshot"), dict):
         with _yz_core.JOBS_LOCK:
             _yz_core.JOBS[new_id]["_settings_snapshot"] = dict(job["_settings_snapshot"])
-    _yz_jobs.submit_job(new_id, route_fn, submit_params)
+    try:
+        _yz_jobs.submit_job(new_id, route_fn, submit_params)
+    except Exception:
+        with _yz_core.PARALLEL_LOCK:
+            for item in [i for i in _yz_core._JOB_QUEUE if i[0] == new_id]:
+                try:
+                    _yz_core._JOB_QUEUE.remove(item)
+                except ValueError:
+                    pass
+        with _yz_core.JOBS_LOCK:
+            job = _yz_core.JOBS.get(new_id)
+            if job and not job.get("done"):
+                job.update(done=True, ok=False, error="任务提交失败", errorCode="io",
+                           finished=time.time(), queued=False)
+                _yz_core.JOBS.pop(new_id, None)
+        raise
     return new_id
 
 
@@ -366,6 +381,8 @@ def _post_job_password(handler, data, uid):
         if (not job or not wait or prompt_id != data.get("promptId")
                 or wait.get("event") is None):
             err = (400, "该任务当前不需要输入密码")
+        elif wait.get("result") is not None:
+            err = (409, "该密码提示已处理，请等待任务继续")
         elif action in ("skip", "cancel", "cancelled"):
             wait["result"] = {"action": "skip"}
             wait["event"].set()
@@ -461,18 +478,28 @@ def _post_batch_extract(handler, data, uid):
     ids, requests = [], []
     # 批次提交时统一读取并固定设置快照；子任务与配对任务都只使用该快照。
     base_settings = _yz_settings.get_settings(uid)
-    for path_item in paths:
-        params = dict(data)
-        params.pop("paths", None)
-        params["path"] = path_item
-        params["uid"] = data["uid"]  # 保持与通用 /api/extract 一致的 int uid
-        # autoRename 以用户勾选为准；未传时保持旧的批量默认（自动重命名）。
-        params["autoRename"] = bool(data.get("autoRename", True))
-        # 每个子任务用各自压缩包文件名作标题，与单个解压「解压 xxx.zip」一致，队列里一眼看出是哪一包。
-        file_title = "解压 " + os.path.basename(str(path_item))
-        jid = _yz_jobs.new_job("extract", file_title, uid, params)
-        ids.append(jid)
-        requests.append(params)
+    try:
+        for path_item in paths:
+            params = dict(data)
+            params.pop("paths", None)
+            params["path"] = path_item
+            params["uid"] = data["uid"]  # 保持与通用 /api/extract 一致的 int uid
+            # autoRename 以用户勾选为准；未传时保持旧的批量默认（自动重命名）。
+            params["autoRename"] = bool(data.get("autoRename", True))
+            # 每个子任务用各自压缩包文件名作标题，与单个解压「解压 xxx.zip」一致，队列里一眼看出是哪一包。
+            file_title = "解压 " + os.path.basename(str(path_item))
+            jid = _yz_jobs.new_job("extract", file_title, uid, params)
+            ids.append(jid)
+            requests.append(params)
+    except Exception:
+        with _yz_core.JOBS_LOCK:
+            for jid in ids:
+                job = _yz_core.JOBS.get(jid)
+                if job and not job.get("done"):
+                    job.update(done=True, ok=False, cancelled=True, queued=False,
+                               error="批量任务创建失败", finished=time.time())
+                    _yz_core.JOBS.pop(jid, None)
+        raise
     prefs = dict(base_settings)
     opts = data.get("options")
     if isinstance(opts, dict):
@@ -573,8 +600,16 @@ def _post_resolve_confirm(handler, data, uid):
     try:
         new_id = _resubmit_job(job, params, uid, sizeConfirmed=True)
     except ValueError as exc:
+        with _yz_core.JOBS_LOCK:
+            if _yz_core.JOBS.get(job["id"]) is job:
+                job.update(confirmResolved=None, needConfirm=True)
         _yz_http_helpers.error(handler, 400, str(exc))
         return
+    except Exception:
+        with _yz_core.JOBS_LOCK:
+            if _yz_core.JOBS.get(job["id"]) is job:
+                job.update(confirmResolved=None, needConfirm=True)
+        raise
     _yz_core._job_pop(job, "params")
     _yz_http_helpers.json_response(handler, 200, {"ok": True, "action": "continued", "id": new_id})
     return
@@ -1351,7 +1386,7 @@ def main():
         os.unlink(_yz_config.SOCKET_PATH)
     server = UnixServer(_yz_config.SOCKET_PATH, Handler)
     _yz_jobs._restore_interrupted()
-    threading.Thread(target=_yz_jobs._activity_writer, daemon=True).start()
+    _yz_jobs.start_activity_writer()
     threading.Thread(target=_yz_jobs._history_maintenance, daemon=True).start()
     os.chmod(_yz_config.SOCKET_PATH, _yz_config.SOCKET_MODE)
     _yz_http_helpers.log("serving %s on %s (www=%s, socket mode=%o)" % (_yz_config.GATEWAY_PREFIX, _yz_config.SOCKET_PATH, _yz_config.WWW_DIR, _yz_config.SOCKET_MODE))
@@ -1365,6 +1400,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        _yz_jobs.stop_activity_writer()
         downloads.stop_downloads()
         _yz_jobs._checkpoint()
         _yz_vault._flush_vault_hits()

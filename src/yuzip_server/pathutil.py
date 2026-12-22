@@ -155,7 +155,7 @@ def browse_dirs(path, uid, *, offset=0, limit=0, query="", dirs_only=False):
         return {"name": name, "path": child, "dir": is_dir}
 
     # ACL 查询是网络往返，大目录首次浏览串行会拖到数秒；小并发池摊平延迟。
-    if type(offset) is not int or offset < 0 or type(limit) is not int or not 0 <= limit <= 200:
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 0 <= limit <= 200 or (offset and not limit):
         raise ValueError("无效的目录分页参数")
     todo = scanned[offset:offset+limit] if limit else scanned
     if len(todo) > 1:

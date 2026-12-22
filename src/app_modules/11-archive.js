@@ -255,7 +255,7 @@ async function onBatchExtract() {
       } finally { cancel.hidden = true; cancel.onclick = null; }
     } catch (e) {
       // 兼容后端把 needPassword 放 ok:false 响应的写法
-      if (e.needPassword) pre = { needPassword: true, wrongPassword: [] };
+      if (e.needPassword) { pre = pre || { needPassword:false, wrongPassword:[], splitVolumes:[] }; pre.needPassword = true; }
       else { showAlert('批量解压预检失败', e.message); return; }
     }
     

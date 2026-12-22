@@ -23,6 +23,9 @@ def _zip_entries_from_sources(sources):
             base = os.path.basename(os.path.normpath(src))
             for root, dirs, files in os.walk(src):
                 dirs.sort()
+                for name in list(dirs):
+                    if os.path.islink(os.path.join(root, name)):
+                        raise ValueError("压缩源目录不能包含符号链接：" + name)
                 rel_root = os.path.relpath(root, src).replace(os.sep, "/")
                 if rel_root == ".":
                     rel_root = ""
@@ -32,6 +35,8 @@ def _zip_entries_from_sources(sources):
                     entries.append((root, arc_dir, True))
                 for name in sorted(files):
                     full = os.path.join(root, name)
+                    if os.path.islink(full):
+                        raise ValueError("压缩源目录不能包含符号链接：" + name)
                     rel = os.path.relpath(full, src).replace(os.sep, "/")
                     entries.append((full, (base + "/" + rel) if base else rel, False))
         else:

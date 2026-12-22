@@ -157,24 +157,45 @@ fetch_python() {
   echo "$trimmed"
 }
 
+aes_arch_ok() {
+  local file=$1 want=$2
+  "$PY" - "$file" "$want" <<'PY'
+import struct, sys
+path, want = sys.argv[1], sys.argv[2]
+try:
+    with open(path, "rb") as f:
+        head = f.read(20)
+except OSError:
+    sys.exit(1)
+if len(head) < 20 or head[:4] != b"\x7fELF" or head[4] != 2 or head[5] != 1:
+    sys.exit(1)
+machine = struct.unpack("<H", head[18:20])[0]
+expected = {"x64": 62, "arm64": 183}[want]
+sys.exit(0 if machine == expected else 1)
+PY
+}
+
 prepare_aes_lib() {
-  local arch=$1 cpu=x64 dir dest built
+  local arch=$1 cpu=x64 dir dest built triple
   [ "$arch" = arm ] && cpu=arm64
+  [ "$cpu" = arm64 ] && triple=aarch64-unknown-linux-gnu || triple=x86_64-unknown-linux-gnu
   dir="$DEPS/yuzip-aes/lib/$cpu"
   dest="$dir/libyuzip_aes.so"
+  if [ -s "$dest" ] && ! aes_arch_ok "$dest" "$cpu"; then
+    die "existing yuzip-aes library has wrong architecture: $dest"
+  fi
   if [ ! -s "$dest" ]; then
     mkdir -p "$dir"
-    built="$ROOT/rust/yuzip-aes/target/release/libyuzip_aes.so"
-    if [ -s "$built" ]; then
-      cp "$built" "$dest"
-    elif command -v cargo >/dev/null 2>&1; then
+    built="$ROOT/rust/yuzip-aes/target/$triple/release/libyuzip_aes.so"
+    if command -v cargo >/dev/null 2>&1; then
       log "building yuzip-aes native kernel ($cpu)"
-      (cd "$ROOT/rust/yuzip-aes" && cargo build --release --locked) >&2 || die "yuzip-aes build failed"
+      (cd "$ROOT/rust/yuzip-aes" && cargo build --release --locked --target "$triple") >&2 || die "yuzip-aes build failed"
       [ -s "$built" ] || die "yuzip-aes build output missing: $built"
-      cp "$built" "$dest"
     else
       die "missing yuzip-aes native library: $dest (build rust/yuzip-aes before packaging)"
     fi
+    aes_arch_ok "$built" "$cpu" || die "yuzip-aes library architecture mismatch: expected $cpu"
+    cp "$built" "$dest"
   fi
   if [ "$arch" = arm ]; then AES_LIB_ARM64=$dest; else AES_LIB_X64=$dest; fi
 }

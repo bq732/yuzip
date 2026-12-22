@@ -303,6 +303,15 @@ def _auth_paths_file():
                         "accessible_paths")
 
 
+def _split_env_roots(value):
+    """支持换行或冒号分隔的绝对路径，路径内部冒号保持完整。"""
+    if "\n" in value:
+        parts = value.splitlines()
+    else:
+        parts = re.split(r":(?=/)", value)
+    return [part.strip() for part in parts if part.strip()]
+
+
 def _authorized_roots():
     """应用被授权访问的目录根（realpath、去重、保序）：None=无配置来源，[]=零授权拒绝，[...]=正常边界。"""
     # 按 env 快照 + 授权文件 mtime 缓存授权根，变化即失效。
@@ -326,10 +335,9 @@ def _authorized_roots():
                 with open(paths_file, "r", encoding="utf-8") as fh:
                     raw = fh.read()
                 for line in raw.splitlines():
-                    for part in line.split(":"):
-                        part = part.strip()
-                        if part:
-                            file_roots.append(part)
+                    part = line.strip()
+                    if part:
+                        file_roots.append(part)
             except OSError:
                 file_exists = False
         if file_exists:
@@ -337,10 +345,7 @@ def _authorized_roots():
         elif env_a or env_s:
             candidates = []
             for var in (env_a, env_s):
-                for part in var.split(":"):
-                    part = part.strip()
-                    if part:
-                        candidates.append(part)
+                candidates.extend(_split_env_roots(var))
         else:
             # 无任何配置来源：只有显式开发开关才跳过边界，生产 fail-closed（零授权根）。
             roots = None if _dev_no_acl() else []

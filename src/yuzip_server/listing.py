@@ -397,7 +397,7 @@ def _archive_size_guard(zpath, job=None, password=None, forced_type=None,
     except OSError:
         fallback = 0
     total = _check_archive_members(
-        entries, 0, lambda e: bool(e.get("LinkTarget")) or "L" in (e.get("Attributes", "") or "").split(),
+        entries, 0, lambda e: bool(e.get("LinkTarget") or e.get("Symbolic Link") or e.get("Hard Link")) or "L" in (e.get("Attributes", "") or "").split(),
         size_confirmed=size_confirmed, members=members, fallback_size=fallback)
     return total, entries
 

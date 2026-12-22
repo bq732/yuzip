@@ -697,10 +697,11 @@ def auto_list_with_password(job, params):
         cand = {"password": pwd,
                 "encoding": _normalize_password_encoding(params.get("passwordEncoding")),
                 "source": "input"}
-        ok = True
-        if path and _yz_format.is_zip(path):
+        is_zip = bool(path and _yz_format.is_zip(path))
+        ok = bool(path) and not is_zip
+        if is_zip:
             try:
-                ok = candidate_password_ok(job, path, cand, uid, settings=settings) is not False
+                ok = candidate_password_ok(job, path, cand, uid, settings=settings) is True
             except Exception:
                 ok = False
         if ok:

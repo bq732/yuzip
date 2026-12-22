@@ -26,8 +26,6 @@ def is_tar_header(header):
     """判断 512 字节是否为有效 tar 头（校验和 + 字段格式）。"""
     if len(header) < 512:
         return False
-    if header[257:262] == b"ustar":
-        return True
     stored = _tar_octal(header[148:156])
     size = _tar_octal(header[124:136])
     if stored is None or size is None or size < 0:

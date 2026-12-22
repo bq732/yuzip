@@ -605,6 +605,8 @@ def single_volume_groups(uid, provider, rows):
         except OSError:
             fmt = ""
         if not fmt or fmt == "iso":
+            if first:
+                waiting.add(first[1])
             continue
         if fmt in ("zip", "7z") and not splitstream.verified_volume_span(local_parts):
             waiting.add(first[1])

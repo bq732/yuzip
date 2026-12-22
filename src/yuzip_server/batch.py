@@ -64,8 +64,20 @@ class ExtractionBatch:
             if self.deferred_sources:
                 self._finish_pairing(None, job)
             return
-        children = [(_yz_jobs.new_job("extract", "分卷配对 " + name, self.owner), parts)
-                    for name, parts in groups.items()]
+        children = []
+        try:
+            for name, parts in groups.items():
+                children.append((_yz_jobs.new_job("extract", "分卷配对 " + name, self.owner), parts))
+        except Exception:
+            with _yz_core.JOBS_LOCK:
+                for child_id, _ in children:
+                    child = _yz_core.JOBS.get(child_id)
+                    if child and not child.get("done"):
+                        child.update(done=True, ok=False, cancelled=True,
+                                     error="分卷配对任务提交失败", finished=time.time(),
+                                     queued=False)
+                        child.pop("_batch", None)
+            raise
         # 分卷任务之间也共享新验证的密码，但不再从它们的产物派生新的配对任务。
         with _yz_settings.SETTINGS_LOCK:
             snapshot = dict(self.settings_snapshot)

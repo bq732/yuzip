@@ -1,6 +1,7 @@
 # —— 职责：任务队列：任务视图、worker、提交与调度 ——
 import collections
 import contextlib
+import copy
 import json
 import os
 import tempfile
@@ -50,14 +51,22 @@ def sweep_jobs():
 
 
 _activity = threading.Event()
+_writer_stop = threading.Event()
+_writer_thread = None
+_checkpoint_lock = threading.Lock()
 _active_file = os.path.join(os.path.dirname(_yz_vault.TEMP_JOURNAL), "active-tasks.json")
 
 
 def _checkpoint():
     # 只保存账号、任务编号、类型和开始时间，不保存可执行参数、标题或文件名。
-    with _yz_core.JOBS_LOCK:
-        rows = [[j["uid"], jid, j["kind"], j["started"]] for jid, j in _yz_core.JOBS.items()
-                if not j.get("done") and _yz_core.valid_uid(j.get("uid"))]
+    with _checkpoint_lock:
+        with _yz_core.JOBS_LOCK:
+            rows = [[j["uid"], jid, j["kind"], j["started"]] for jid, j in _yz_core.JOBS.items()
+                    if not j.get("done") and _yz_core.valid_uid(j.get("uid"))]
+        _write_checkpoint(rows)
+
+
+def _write_checkpoint(rows):
     tmp = None
     try:
         if not rows:
@@ -96,11 +105,30 @@ def _restore_interrupted():
 
 
 def _activity_writer():
-    while True:
-        _activity.wait()
+    while not _writer_stop.is_set():
+        if not _activity.wait(0.25):
+            continue
+        if _writer_stop.is_set():
+            break
         time.sleep(0.15)
         _activity.clear()
-        _checkpoint()
+        if not _writer_stop.is_set():
+            _checkpoint()
+
+
+def start_activity_writer():
+    global _writer_thread
+    _writer_stop.clear()
+    _writer_thread = threading.Thread(target=_activity_writer, daemon=True)
+    _writer_thread.start()
+
+
+def stop_activity_writer():
+    _writer_stop.set()
+    _activity.set()
+    thread = _writer_thread
+    if thread is not None:
+        thread.join(timeout=1.0)
 
 
 def _job_state(job):
@@ -212,7 +240,8 @@ def job_view(jid, uid=None, compact=False):
             "runSeconds": job.get("runSeconds"),
             "timings": None if compact else dict(job.get("_timings", {})),
             "log": [] if compact else list(job["log"])[-60:], "error": job["error"],
-            "result": _summary_result(job["result"]) if compact else job["result"],
+            "result": (_summary_result(job["result"]) if compact
+                       else copy.deepcopy(job["result"])),
             "cancelled": job.get("cancelled", False),
             "queued": job.get("queued", False),
             "started": job.get("started", 0),
@@ -437,7 +466,16 @@ def pump_jobs_locked():
         else:
             _yz_core._RUNNING_LIGHT += 1
         _yz_core._JOB_QUEUE.remove(item)
-        _spawn_worker(*item)
+        try:
+            _spawn_worker(*item)
+        except Exception:
+            if item[3] == "heavy":
+                _yz_core._RUNNING -= 1
+            else:
+                _yz_core._RUNNING_LIGHT -= 1
+            _yz_core._JOB_QUEUE.appendleft(item)
+            _slot_changed.notify_all()
+            break
 
 
 @contextlib.contextmanager

@@ -79,6 +79,10 @@ def _restore_entry(dest, old, stamp, written_stamp=None, unique=False):
             dest = _yz_pathutil.unique_target(dest + ".恢复")
         os.link(old, dest, follow_symlinks=False)
         if _stamp(dest)[:4] != tuple(stamp)[:4] or _stamp(old) != _stamp(dest):
+            try:
+                os.unlink(dest)
+            except OSError:
+                pass
             raise ValueError("恢复期间文件发生变化，请手动核对")
         _sync_dir(os.path.dirname(dest))
         os.unlink(old)
@@ -156,7 +160,6 @@ def _merge_stage_into(source, final, overwrite, job, files, dirs):
                 # 排他创建，检查后并发出现的文件不允许被覆盖。
                 try:
                     os.link(src, dest)
-                    os.unlink(src)
                 except FileExistsError:
                     raise
                 except OSError:
@@ -168,6 +171,15 @@ def _merge_stage_into(source, final, overwrite, job, files, dirs):
                         os.replace(src, dest)
                     except BaseException:
                         os.unlink(dest)
+                        raise
+                else:
+                    try:
+                        os.unlink(src)
+                    except OSError:
+                        try:
+                            os.unlink(dest)
+                        except OSError:
+                            pass
                         raise
                 written[dest] = _stamp(dest)
                 if written[dest][:4] != stamp[:4]:

@@ -31,9 +31,10 @@ def make_root(prefix, env_names=()):
     for name in env_names:
         value = os.environ.get(name)
         if value:
-            # 统一为 realpath：macOS 上 /tmp 是 /private/tmp 的符号链接，
-            # 测试若混用两种写法，写入前的 recheck_path 会误判为 TOCTOU 越界。
-            return os.path.realpath(value)
+            # 环境变量指定的是父目录，测试只用专用子目录，避免清理时误删已有文件。
+            base = os.path.realpath(value)
+            os.makedirs(base, exist_ok=True)
+            return os.path.join(base, "yuzip-test-root")
     root = tempfile.mkdtemp(prefix=prefix, dir="/tmp")
     root = os.path.realpath(root)
     atexit.register(shutil.rmtree, root, True)

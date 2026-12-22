@@ -399,8 +399,8 @@ def verify_download(path, dest, uid, expected=None, remove=False):
     """授权、文件身份与归档边界在排队及执行时均须成立。"""
     if pathutil.safe_path(path, must_exist=True) != path or os.path.realpath(dest) != dest:
         raise ValueError("文件或输出目录指向链接")
-    if acl._within_authorized(path, uid, "write") is False:
-        raise DownloadPermissionError("没有下载文件读写权限")
+    if acl._within_authorized(path, uid, "read") is False:
+        raise DownloadPermissionError("没有下载文件读取权限")
     if (acl.acl_denied(path, uid) or acl.check_acl(path, uid, fresh=True) is False
             or not os.access(path, os.R_OK)):
         raise DownloadPermissionError("没有下载文件读取权限")
@@ -429,8 +429,8 @@ def verify_download(path, dest, uid, expected=None, remove=False):
                     raise ValueError("分卷文件不是独立的普通文件")
                 if not pst.st_size:
                     raise ValueError("分卷文件为空")
-                if acl._within_authorized(part, uid, "write") is False:
-                    raise DownloadPermissionError("没有下载分卷读写权限")
+                if acl._within_authorized(part, uid, "read") is False:
+                    raise DownloadPermissionError("没有下载分卷读取权限")
                 if (acl.acl_denied(part, uid) or acl.check_acl(part, uid, fresh=True) is False
                         or not os.access(part, os.R_OK)):
                     raise DownloadPermissionError("没有下载分卷读取权限")

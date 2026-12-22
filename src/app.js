@@ -2958,7 +2958,10 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
 }
 
 async function refreshDownloads(request = {action:'list'}, rule) {
-  if (downloadBusy) return;
+  if (downloadBusy) {
+    if (request.action !== 'interval') toast('正在处理上一个下载操作，请稍候');
+    return;
+  }
   downloadBusy = true;
   const panel = $('download-panel');
   panel.setAttribute('aria-busy','true');
@@ -3040,7 +3043,6 @@ async function refreshDownloads(request = {action:'list'}, rule) {
     }
     if (action === 'interval') $('download-interval-status').textContent = e.message;
     if (action === 'connect') {
-      hideDownloadLogin();
       try {
         const state = await api('/api/downloads', 'POST', {action:'list'});
         renderDownloads(state);
@@ -3822,7 +3824,7 @@ async function startJob(endpoint, payload, title, onSubmitted) {
         
         setSessionPassword(pwd, encoding, bindPath);
         startJob(endpoint, withPassword(payload, pwd, encoding), title, onSubmitted);
-      }, passwordModeForEndpoint(endpoint));
+      }, passwordModeForEndpoint(endpoint), () => toast('已取消，本次任务未提交'));
       return null;
     }
     toast('启动失败: ' + e.message);
@@ -4127,7 +4129,7 @@ async function onBatchExtract() {
       } finally { cancel.hidden = true; cancel.onclick = null; }
     } catch (e) {
       // 兼容后端把 needPassword 放 ok:false 响应的写法
-      if (e.needPassword) pre = { needPassword: true, wrongPassword: [] };
+      if (e.needPassword) { pre = pre || { needPassword:false, wrongPassword:[], splitVolumes:[] }; pre.needPassword = true; }
       else { showAlert('批量解压预检失败', e.message); return; }
     }
     
