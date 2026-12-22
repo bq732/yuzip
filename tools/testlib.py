@@ -73,10 +73,11 @@ def fresh_dir(path, root=None):
 def allow_test_root(server, root):
     """放宽 server 的 VOL 根限制：接受测试根目录及其父目录。"""
     real = os.path.realpath(root)
-    names = sorted({os.path.basename(real),
-                    os.path.basename(os.path.dirname(real)) or "tmp"},
-                   key=len, reverse=True)
-    alt = "|".join(re.escape(n) for n in names)
-    server.VOL_RE = re.compile(r"^/(private/)?(" + alt + r")(/|$)")
-    server.VOL_ROOT_RE = re.compile(r"^/(private/)?(" + alt + r")$")
+    parent = os.path.dirname(real)
+    paths = {real, parent}
+    if real.startswith("/private/"):
+        paths.update(p[8:] for p in (real, parent))
+    alt = "|".join(re.escape(p) for p in sorted(paths, key=len, reverse=True))
+    server.VOL_RE = re.compile(r"^(?:" + alt + r")(/|$)")
+    server.VOL_ROOT_RE = re.compile(r"^(?:" + alt + r")$")
     return real

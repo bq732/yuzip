@@ -14,6 +14,8 @@ function setup() {
     document: { querySelectorAll: () => [], addEventListener() {}, hidden: false },
     cfg: { settings: { autoStartFromOpen: true } },
     listing: null, sessionPassword: '', sessionPasswordPath: '',
+    treeRoot: null, treeNodes: new Map(), totalExtractSize: () => 0,
+    sourceStats: {}, extractStatKey: '',
     listGuard: (() => { let s = 0; return { next: () => ++s, isCurrent: x => x === s, invalidate: () => { s++; } }; })(),
     normalizePathList: v => String(v || '').split(',').map(s => s.trim()).filter(Boolean),
     mergePaths: (a, b) => [...new Set([...a, ...b])],
@@ -237,7 +239,7 @@ test('单包预览后可手动解压，探测期间增加第二个包不自动�
   app.addExtractPicked(['/vol1/another.zip']);
   await pending;
   assert.equal(app.jobs.length, 0);
-  assert.equal(app.$('btn-extract').textContent, '批量解压');
+  assert.equal(app.$('btn-extract').textContent, '批量解压(2 个包)');
   assert.equal(app.$('btn-extract').disabled, false);
 
   // 用户主动点击才进入上游的批量预检和提交逻辑。

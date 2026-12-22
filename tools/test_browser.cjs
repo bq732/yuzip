@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 
 (async () => {
+  const baseUrl = 'http://yuzip.test/index.html';
   // 缺少 Playwright 或未安装浏览器时优雅跳过，不阻塞 CI。
   const skip = msg => console.log('SKIP ' + msg);
   let chromium, webkit;
@@ -49,6 +50,7 @@ const path = require('node:path');
     let admin = false, denyDelete = false, deleteChecks = 0, grantLists = 0;
     const vaultDb = [{id:'ref', label:'常用', password:'库密码', encoding:'utf-8'}];
     const vaultCalls = [];
+    const vaultItems = () => vaultDb.map(({id,label,encoding}) => ({id,label,encoding}));
     const vaultEnc = value => {
       const v = String(value || '').trim().toLowerCase();
       return (!v || v === 'auto' || v === 'utf8' || v === 'utf-8') ? 'utf-8' : v;
@@ -70,6 +72,8 @@ const path = require('node:path');
       const url = new URL(r.request().url());
       const name = url.pathname.slice(1);
       if (url.host !== 'yuzip.test') return r.abort();
+      const reply = json => r.fulfill({json});
+      const fail = (status, error) => r.fulfill({status,json:{ok:false,error}});
       if (name.startsWith('api/')) {
         const obj = {ok:true};
         if (name === 'api/config') {
@@ -90,7 +94,7 @@ const path = require('node:path');
           if (body.action === 'verify' || body.action === 'check-files') obj.files = body.paths.filter(p => files.has(p));
           if (body.action === 'check-delete') {
             deleteChecks++;
-            if (denyDelete) return r.fulfill({status:400,json:{ok:false,error:'原包不可写，请选择「本次保留原包」'}});
+            if (denyDelete) return fail(400,'原包不可写，请选择「本次保留原包」');
           }
           Object.assign(obj,{available:true,admin,sharedAvailable:true,
             items:[...[...grants].map(path=>({path,personal:true})),...[...shared].map(path=>({path,personal:false}))]});
@@ -111,13 +115,13 @@ const path = require('node:path');
           }
           if (arg.action === 'validate') {
             checks.push(arg);
-            if (arg.dest === '/vol2/只读') return r.fulfill({status:400,json:{ok:false,error:'输出目录不可写'}});
+            if (arg.dest === '/vol2/只读') return fail(400,'输出目录不可写');
             return r.fulfill({json:{ok:true,verified:true}});
           }
           if (arg.action === 'interval') {
             const n = Number(arg.seconds);
             if (!Number.isInteger(n) || n < 1 || n > 3600)
-              return r.fulfill({status:400,json:{ok:false,error:'检查间隔需在 1–3600 秒之间'}});
+              return fail(400,'检查间隔需在 1–3600 秒之间');
             checkInterval = n;
             obj.checkInterval = n;
             return r.fulfill({json:{...obj,connected,rules:monitors,checkInterval}});
@@ -155,7 +159,7 @@ const path = require('node:path');
             }}});
           }
           if (arg.action === 'resume' && failResume) {
-            return r.fulfill({status:400,json:{ok:false,error:'启用监控失败：监控目录权限已失效'}});
+            return fail(400,'启用监控失败：监控目录权限已失效');
           }
           if (arg.action === 'history_add') {
             historyAdded.push(arg);
@@ -167,7 +171,7 @@ const path = require('node:path');
             const providersA = [...(arg.providers || [])].sort().join(',');
             const dup = monitors.find(m => m.id !== arg.id && m.source === arg.source && m.dest === arg.dest &&
               [...(m.providers || [])].sort().join(',') === providersA);
-            if (dup) return r.fulfill({status:400,json:{ok:false,error:'已存在相同的监控任务（监控目录、输出目录和下载器选择完全相同），无法重复添加'}});
+            if (dup) return fail(400,'已存在相同的监控任务（监控目录、输出目录和下载器选择完全相同），无法重复添加');
             if (arg.id) monitors = monitors.filter(m => m.id !== arg.id);
             monitors.push({...arg,id:arg.id || 'monitor' + (++monitorSeq),enabled:true});
           }
@@ -188,7 +192,7 @@ const path = require('node:path');
         if (name === 'api/resolve-confirm') {
           if (failConfirmOnce) {
             failConfirmOnce = false;
-            return r.fulfill({status:503,json:{ok:false,error:'稍后重试'}});
+            return fail(503,'稍后重试');
           }
           obj.id = 'continued';
           taskRows = [{id:obj.id,kind:'extract',done:true,ok:false,needPassword:true,state:'waiting'}];
@@ -197,28 +201,28 @@ const path = require('node:path');
         if (name === 'api/vault') {
           const body = r.request().postDataJSON() || {};
           const action = body.action || 'list';
+          const vaultReply = (data = {}) => reply({ok:true,capacity:200,...data,items:vaultItems()});
           vaultCalls.push(body);
           if (action === 'reveal') {
             const item = vaultDb.find(v => v.id === body.id);
-            if (!item) return r.fulfill({status:404,json:{ok:false,error:'密码条目已失效'}});
-            return r.fulfill({json:{ok:true,password:item.password,encoding:item.encoding}});
+            if (!item) return fail(404,'密码条目已失效');
+            return reply({ok:true,password:item.password,encoding:item.encoding});
           }
           if (action === 'match') {
             const enc = vaultEnc(body.encoding);
             const item = vaultDb.find(v => v.password === body.password && vaultEnc(v.encoding) === enc);
-            return r.fulfill({json:{ok:true,item:item ? {id:item.id,label:item.label,encoding:item.encoding} : null}});
+            return reply({ok:true,item:item ? {id:item.id,label:item.label,encoding:item.encoding} : null});
           }
           if (action === 'save') {
             const enc = vaultEnc(body.encoding);
             const existed = vaultDb.some(v => v.password === body.password && vaultEnc(v.encoding) === enc);
             if (!existed) vaultDb.push({id:'v' + vaultDb.length,label:body.label || '未命名',
               password:body.password,encoding:enc});
-            return r.fulfill({json:{ok:true,existed,capacity:200,
-              items:vaultDb.map(({id,label,encoding}) => ({id,label,encoding}))}});
+            return vaultReply({existed});
           }
           if (action === 'update') {
             const item = vaultDb.find(v => v.id === body.id);
-            if (!item) return r.fulfill({status:400,json:{ok:false,error:'没有找到要修改的密码条目'}});
+            if (!item) return fail(400,'没有找到要修改的密码条目');
             item.password = body.password;
             item.label = body.label || '未命名';
             item.encoding = vaultEnc(body.encoding !== undefined ? body.encoding : item.encoding);
@@ -227,17 +231,14 @@ const path = require('node:path');
               if (other !== item && other.password === item.password &&
                   vaultEnc(other.encoding) === item.encoding) vaultDb.splice(i,1);
             }
-            return r.fulfill({json:{ok:true,capacity:200,
-              items:vaultDb.map(({id,label,encoding}) => ({id,label,encoding}))}});
+            return vaultReply();
           }
           if (action === 'delete') {
             const i = vaultDb.findIndex(v => v.id === body.id);
             if (i >= 0) vaultDb.splice(i,1);
-            return r.fulfill({json:{ok:true,capacity:200,
-              items:vaultDb.map(({id,label,encoding}) => ({id,label,encoding}))}});
+            return vaultReply();
           }
-          return r.fulfill({json:{ok:true,capacity:200,existed:false,
-            items:vaultDb.map(({id,label,encoding}) => ({id,label,encoding}))}});
+          return vaultReply({existed:false});
         }
         if (name === 'api/settings') {
           assert(!('navStyle' in r.request().postDataJSON()) && !('uiStyle' in r.request().postDataJSON()));
@@ -382,6 +383,18 @@ const path = require('node:path');
     }
     async function gotoUrl(url, options) { await quiescePolling(); return rawGoto(url, options); }
     async function reloadPage(options) { await quiescePolling(); return rawReload(options); }
+    async function openVaultCard() {
+      await page.click('#tab-settings');
+      const card = page.locator('#panel-settings .card').filter({has:page.locator('#vault-list')});
+      if (await card.evaluate(el => el.classList.contains('folded'))) await card.locator('.fold').click();
+    }
+    async function openPasswordDialog() {
+      if (!(await page.isVisible('#pwd-modal'))) {
+        if (!(await page.isVisible('#panel-extract'))) await page.click('#tab-extract');
+        await page.click('#btn-set-password');
+      }
+      await page.waitForSelector('#pwd-modal:visible');
+    }
     // 在首个有可见控件的动画帧取样，避免只检查最终状态而漏掉闪屏。
     await page.addInitScript(() => {
       if (!location.search.includes('startup')) return;
@@ -397,7 +410,7 @@ const path = require('node:path');
     };
     let releaseConfig;
     configGate = new Promise(resolve => { releaseConfig = resolve; });
-    await gotoUrl('http://yuzip.test/index.html?startup&mobileHost=1');
+    await gotoUrl(baseUrl + '?startup&mobileHost=1');
     await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
     await initial('dark');
     assert(await page.locator('#panel-extract[inert]').count());
@@ -414,7 +427,7 @@ const path = require('node:path');
     assert.equal(await page.locator('.appearance').count(),1);
     assert(await page.locator('.appearance').locator('#theme-toggle').count());
     await page.setViewportSize({width:1280,height:800});
-    await gotoUrl('http://yuzip.test/index.html?startup&slowHost');
+    await gotoUrl(baseUrl + '?startup&slowHost');
     await page.waitForFunction(() => window.reads?.length);
     await initial('dark');
     await page.evaluate(() => {
@@ -423,7 +436,7 @@ const path = require('node:path');
     });
     assert.equal(await page.getAttribute('html','data-theme'),'dark');
     await page.evaluate(() => localStorage.setItem('com.yu.yuzip.theme','dark'));
-    await gotoUrl('http://yuzip.test/index.html?startup&slowHost');
+    await gotoUrl(baseUrl + '?startup&slowHost');
     await initial('dark');
     assert.equal(await page.evaluate(() => window.themeReads || 0),0);
     await page.evaluate(() => localStorage.removeItem('com.yu.yuzip.theme'));
@@ -589,7 +602,7 @@ const path = require('node:path');
       await page.emulateMedia({colorScheme:actual});
       await page.evaluate(value => localStorage.setItem('com.yu.yuzip.hostTheme',value),cached);
       moduleGate = new Promise(resolve => { releaseModule = resolve; });
-      await gotoUrl('http://yuzip.test/index.html?startup&mobileHost=1&slowHost',{waitUntil:'commit'});
+      await gotoUrl(baseUrl + '?startup&mobileHost=1&slowHost',{waitUntil:'commit'});
       await page.waitForFunction(() => document.querySelector('link[rel=stylesheet]')?.sheet &&
         document.documentElement.dataset.starting === 'window');
       assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme),cached);
@@ -610,13 +623,13 @@ const path = require('node:path');
     await isolated.evaluate(() => window.reads.forEach(resolve => resolve({theme:'dark'})));
     await isolated.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
     console.log('PASS standalone mobile startup, slow SDK and cross-origin iframe');
-    await gotoUrl('http://yuzip.test/index.html?startup&standalone&noHost');
+    await gotoUrl(baseUrl + '?startup&standalone&noHost');
     await page.waitForFunction(() => !!window.firstFrame);
     assert.equal(await page.evaluate(() => !!window.subscribed),false,'独立网页不能订阅宿主事件');
     // 在配置加载中点进任务页，账号就绪前不能拉取监控，之后无需切页即可看到列表。
     const previousLists = downloadLists;
     configGate = new Promise(resolve => { releaseConfig = resolve; });
-    await gotoUrl('http://yuzip.test/index.html?startup&mobileHost=1&slowHost');
+    await gotoUrl(baseUrl + '?startup&mobileHost=1&slowHost');
     await page.click('#tab-tasks');
     assert.equal(await page.locator('#panel-tasks[inert]').count(),1);
     assert.equal(downloadLists,previousLists);
@@ -652,7 +665,7 @@ const path = require('node:path');
     }
     failConfig = true;
     const readsBefore = [configReads,rootReads];
-    await gotoUrl('http://yuzip.test/index.html?startup&noHost');
+    await gotoUrl(baseUrl + '?startup&noHost');
     await initial('light');
     await page.waitForSelector('#config-retry:visible');
     assert(await page.locator('#panel-extract[inert]').count());
@@ -664,7 +677,7 @@ const path = require('node:path');
     await page.evaluate(() => localStorage.clear());
     await page.setViewportSize({width:390,height:844});
     console.log('PASS static first frame, slow/failed config, retry, theme and iframe gutter');
-    await gotoUrl('http://yuzip.test/index.html',{waitUntil:'networkidle'});
+    await gotoUrl(baseUrl,{waitUntil:'networkidle'});
     const mode = () => page.locator('html').getAttribute('data-theme');
     assert.equal(await mode(),'dark');
     await page.evaluate(() => window.change(window.mode='light'));
@@ -684,12 +697,12 @@ const path = require('node:path');
     await page.click('#btn-pick');
     assert(await page.isHidden('#browse-modal'));
     assert.equal(browsed,0);
-    await page.click('#btn-set-password');
+    await openPasswordDialog();
     await page.selectOption('#pwd-saved','ref');
     await page.waitForFunction(() => document.getElementById('pwd-input').value.length > 0);
     assert(await page.isVisible('#pwd-clear'));
     await page.click('#pwd-ok');
-    await page.click('#btn-set-password');
+    await openPasswordDialog();
     await page.click('#pwd-clear');
     assert.equal(await page.inputValue('#pwd-saved'),'');
     await page.click('#pwd-ok');
@@ -775,7 +788,7 @@ const path = require('node:path');
     assert(await page.isVisible('#pref-defaultPolicy'));
     assert(await page.isHidden('.defaults .fold-summary'));
     await page.setViewportSize({width:390,height:844});
-    await gotoUrl('http://yuzip.test/index.html?path=/vol1/1000/pick.zip',{waitUntil:'networkidle'});
+    await gotoUrl(baseUrl + '?path=/vol1/1000/pick.zip',{waitUntil:'networkidle'});
     await page.waitForSelector('.tree-row');
     assert(await page.locator('.tree-row').count() < 100);
     assert.equal(await page.inputValue('#archive-fmt'),'zip');
@@ -810,7 +823,7 @@ const path = require('node:path');
     assert(!('members' in submitted));
     paged = true;
     await page.setViewportSize({width:390,height:844});
-    await gotoUrl('http://yuzip.test/index.html?path=/vol1/1000/big.zip',{waitUntil:'networkidle'});
+    await gotoUrl(baseUrl + '?path=/vol1/1000/big.zip',{waitUntil:'networkidle'});
     await page.click('#page-next');
     await page.waitForFunction(() => document.querySelector('#page-range').textContent.startsWith('201'));
     await page.locator('.tree-row input').first().uncheck();
@@ -845,7 +858,7 @@ const path = require('node:path');
     });
     // 明确从浅色切换到深色，独立于前面的首屏用例最终使用的设备外观。
     await page.emulateMedia({colorScheme:'light'});
-    await gotoUrl('http://yuzip.test/index.html?mobileHost=1',{waitUntil:'networkidle'});
+    await gotoUrl(baseUrl + '?mobileHost=1',{waitUntil:'networkidle'});
     assert.equal(await mode(),'dark');
     assert.equal(await page.evaluate(() => !!window.subscribed),false,'App 内嵌页不能订阅宿主事件');
     const beforeSwitch = await page.evaluate(() => { window.mode='light'; return window.themeReads; });
@@ -1029,11 +1042,11 @@ const path = require('node:path');
     grants.clear(); admin = false;
     await page.click('#grant-refresh');
     await page.waitForSelector('#grant-list button',{state:'detached'});
-    await gotoUrl('http://yuzip.test/index.html?path=/vol1/u/来自文件管理器/doc.zip',{waitUntil:'networkidle'});
+    await gotoUrl(baseUrl + '?path=/vol1/u/来自文件管理器/doc.zip',{waitUntil:'networkidle'});
     assert.equal(asked.at(-1),'/vol1/u/来自文件管理器');
     assert(!asked.includes('/vol1/u/来自文件管理器/doc.zip'));
     assert.match(await page.textContent('#extract-chips'),/doc.zip/);
-    await gotoUrl('http://yuzip.test/index.html?path=/vol1/u/拒绝/doc.zip',{waitUntil:'networkidle'});
+    await gotoUrl(baseUrl + '?path=/vol1/u/拒绝/doc.zip',{waitUntil:'networkidle'});
     assert.equal(await page.textContent('#extract-chips'),'');
     assert.match(await page.textContent('#toast'),/未获得授权，已取消授权/);
     await page.fill('#open-path','/vol1/手输/in.zip');
@@ -1429,7 +1442,7 @@ const path = require('node:path');
     ];
     for (const mobile of [false,true]) {
       await page.setViewportSize({width:mobile ? 390 : 1366,height:820});
-      await gotoUrl('http://yuzip.test/index.html' + (mobile ? '?mobileHost=1' : ''),{waitUntil:'networkidle'});
+      await gotoUrl(baseUrl + (mobile ? '?mobileHost=1' : ''),{waitUntil:'networkidle'});
       await page.click('#tab-tasks');
       const unpack = page.locator('[data-id=unpack] .open-folder');
       const pack = page.locator('[data-id=pack] .open-folder');
@@ -1448,7 +1461,7 @@ const path = require('node:path');
 
     // 首次进入设置页不再因密码库/授权晚到而整体下移；批量解压时嵌套选项紧跟外层开关并同列排列。
     await page.setViewportSize({width:1366,height:820});
-    await gotoUrl('http://yuzip.test/index.html',{waitUntil:'networkidle'});
+    await gotoUrl(baseUrl,{waitUntil:'networkidle'});
     await page.waitForFunction(() => document.getElementById('vault-count').textContent === '1 / 200' &&
       !document.getElementById('grant-add').disabled);
     await page.click('#tab-settings');
@@ -1481,7 +1494,7 @@ const path = require('node:path');
     const pending = {id:'outer',kind:'extract',title:'外包',done:true,ok:true,clearable:false,state:'settling'};
     const waiting = {kind:'extract',done:true,ok:false,state:'waiting'};
     taskRows = [pending,{...waiting,id:'password',needPassword:true}];
-    await gotoUrl('http://yuzip.test/index.html',{waitUntil:'networkidle'});
+    await gotoUrl(baseUrl,{waitUntil:'networkidle'});
     await page.waitForSelector('#pwd-modal:visible');
     await page.click('#pwd-cancel');
     const outer = page.locator('[data-id=outer] .task-status');
@@ -1525,12 +1538,10 @@ const path = require('node:path');
     );
     vaultCalls.length = 0;
     await page.click('#tab-extract');
-    await gotoUrl('http://yuzip.test/index.html',{waitUntil:'networkidle'});
+    await gotoUrl(baseUrl,{waitUntil:'networkidle'});
     await page.waitForFunction(n => document.getElementById('vault-count').textContent === n + ' / 200',vaultDb.length);
     if (await page.isVisible('#pwd-modal')) await page.click('#pwd-cancel');
-    await page.click('#tab-settings');
-    const vaultCard = page.locator('#panel-settings .card').filter({has:page.locator('#vault-list')});
-    if (await vaultCard.evaluate(el => el.classList.contains('folded'))) await vaultCard.locator('.fold').click();
+    await openVaultCard();
     const vaultRows = await page.locator('#vault-list .vault-row').allInnerTexts();
     assert(vaultRows.some(t => t.includes('GBK常用') && t.includes('GBK')),'非 UTF-8 条目应显示编码标识');
     await page.fill('#vault-pass','新增中文');
@@ -1548,12 +1559,11 @@ const path = require('node:path');
     const updated = vaultCalls.find(c => c.action === 'update' && c.label === '改备注');
     assert(updated && !('encoding' in updated),'修改密码不提交编码');
 
-    await page.click('#tab-extract');
-    await page.click('#btn-set-password');
-    await page.waitForSelector('#pwd-modal:visible');
+    await openPasswordDialog();
     await page.selectOption('#pwd-saved','gbk');
-    await page.waitForFunction(() => document.getElementById('pwd-encoding').value === 'gbk');
-    assert.equal(await page.inputValue('#pwd-input'),'');
+    await page.waitForFunction(() => document.getElementById('pwd-encoding').value === 'gbk' &&
+      document.getElementById('pwd-input').value === '库密码');
+    assert.equal(await page.inputValue('#pwd-input'),'库密码');
     await page.selectOption('#pwd-encoding','');
     await page.waitForFunction(() => document.getElementById('pwd-saved').value === 'ref');
     assert.equal(await page.inputValue('#pwd-input'),'');
@@ -1592,9 +1602,7 @@ const path = require('node:path');
       const btn = id.replace('-input','-show').replace('-pass','-pass-show');
       assert.equal(await page.textContent(btn),'显示',id + ' 应始终带显示密码文字按钮');
     }
-    await page.click('#tab-settings');
-    const vaultCard2 = page.locator('#panel-settings .card').filter({has:page.locator('#vault-list')});
-    if (await vaultCard2.evaluate(el => el.classList.contains('folded'))) await vaultCard2.locator('.fold').click();
+    await openVaultCard();
     vaultCalls.length = 0;
     const rowsBefore = await page.locator('#vault-list .vault-row').count();
     // 密码库设置框带 X 清除按钮，与显示密码按钮同高。
@@ -1630,9 +1638,7 @@ const path = require('node:path');
     await page.waitForFunction(n => document.querySelectorAll('#vault-list .vault-row').length === n, rowsBefore);
     assert(vaultCalls.some(c => c.action === 'delete'),'确认删除应调用接口');
 
-    await page.click('#tab-extract');
-    await page.click('#btn-set-password');
-    await page.waitForSelector('#pwd-modal:visible');
+    await openPasswordDialog();
     assert(await page.isHidden('#pwd-save-label-wrap'),'未勾选写入密码库时不显示备注框');
     await page.check('#pwd-save');
     assert(await page.isVisible('#pwd-save-label-wrap'),'勾选写入密码库时应提供备注框');

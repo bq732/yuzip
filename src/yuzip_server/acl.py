@@ -335,9 +335,7 @@ def _authorized_roots():
                 with open(paths_file, "r", encoding="utf-8") as fh:
                     raw = fh.read()
                 for line in raw.splitlines():
-                    part = line.strip()
-                    if part:
-                        file_roots.append(part)
+                    file_roots.extend(_split_env_roots(line))
             except OSError:
                 file_exists = False
         if file_exists:

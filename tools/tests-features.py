@@ -76,6 +76,12 @@ def make_zip(path, entries):
     return path
 
 
+def make_split_parts(d):
+    whole = Path(make_zip(str(d / "joined.zip"), [("joined.txt", b"test payload")])).read_bytes()
+    return [make_zip(str(d / ("part%d.zip" % i)), [("joined.zip.%03d" % i, body)])
+            for i, body in [(2, whole[64:]), (1, whole[:64])]]
+
+
 def list_files(root):
     out = []
     for dirpath, _dirs, files in os.walk(root):
@@ -1364,9 +1370,7 @@ def _batch_parts():
     settings(uid, recursiveExtract=True, pairVolumes=False, deleteOriginal=True, cleanupNested=True)
     d = Path(fresh_dir(ROOT + "/batchparts"))
     d.mkdir()
-    whole = Path(make_zip(str(d / "joined.zip"), [("joined.txt", b"test payload")])).read_bytes()
-    paths = [make_zip(str(d / ("part%d.zip" % i)), [("joined.zip.%03d" % i, body)])
-             for i, body in [(2, whole[64:]), (1, whole[:64])]]
+    paths = make_split_parts(d)
     with patch.object(server, "heavy_limit", return_value=1):
         ids = _batch_post(uid, paths, options={"recursiveExtract": True, "pairVolumes": True})
         # 批次提交后修改设置页，不应影响已提交批次的外包、配对及分卷/原包清理。
@@ -1400,9 +1404,7 @@ def _batch_parts_cleanup_off():
     settings(uid, recursiveExtract=True, pairVolumes=True, cleanupNested=True, deleteOriginal=False)
     d = Path(fresh_dir(ROOT + "/batchpartskeep"))
     d.mkdir()
-    whole = Path(make_zip(str(d / "joined.zip"), [("joined.txt", b"test payload")])).read_bytes()
-    paths = [make_zip(str(d / ("part%d.zip" % i)), [("joined.zip.%03d" % i, body)])
-             for i, body in [(2, whole[64:]), (1, whole[:64])]]
+    paths = make_split_parts(d)
     with patch.object(server, "heavy_limit", return_value=1):
         ids = _batch_post(uid, paths, options={"recursiveExtract": True, "pairVolumes": True,
                                                "cleanupNested": False, "keepOriginal": False})
@@ -1424,9 +1426,7 @@ def _batch_parts_keep_original():
     settings(uid, recursiveExtract=True, pairVolumes=True, cleanupNested=False, deleteOriginal=True)
     d = Path(fresh_dir(ROOT + "/batchpartskeeporig"))
     d.mkdir()
-    whole = Path(make_zip(str(d / "joined.zip"), [("joined.txt", b"test payload")])).read_bytes()
-    paths = [make_zip(str(d / ("part%d.zip" % i)), [("joined.zip.%03d" % i, body)])
-             for i, body in [(2, whole[64:]), (1, whole[:64])]]
+    paths = make_split_parts(d)
     with patch.object(server, "heavy_limit", return_value=1):
         ids = _batch_post(uid, paths, options={"recursiveExtract": True, "pairVolumes": True,
                                                "cleanupNested": False, "keepOriginal": True})
@@ -1493,9 +1493,7 @@ def _batch_parts_cleanup_failure():
     settings(uid, recursiveExtract=True, pairVolumes=True, cleanupNested=True, deleteOriginal=False)
     d = Path(fresh_dir(ROOT + "/batchpartsfail"))
     d.mkdir()
-    whole = Path(make_zip(str(d / "joined.zip"), [("joined.txt", b"test payload")])).read_bytes()
-    paths = [make_zip(str(d / ("part%d.zip" % i)), [("joined.zip.%03d" % i, body)])
-             for i, body in [(2, whole[64:]), (1, whole[:64])]]
+    paths = make_split_parts(d)
     with patch.object(server, "heavy_limit", return_value=1), \
             patch.object(acl, "may_remove_original", return_value=False):
         ids = _batch_post(uid, paths, options={"recursiveExtract": True, "pairVolumes": True,
