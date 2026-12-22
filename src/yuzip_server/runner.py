@@ -42,6 +42,7 @@ class _ProgressLogAccumulator:
                     break
         if best >= 0:
             _yz_core._job_bump_progress(self.job, best)
+            _yz_core._job_speed_progress(self.job, best)
         self.tail = scan[-_yz_config.LOG_TAIL:]  # 防 "4" 与 "5%" 被切到两个块
         self.logbuf += chunk.decode("utf-8", "surrogateescape")
         lines = []

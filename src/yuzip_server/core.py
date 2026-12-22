@@ -64,6 +64,68 @@ def _job_bump_progress(job, value):
             job["progress"] = value
 
 
+def _job_speed_total(job, total):
+    """记录本轮解压的字节总量并重置速度采样。"""
+    if job is None:
+        return
+    try:
+        total = int(total or 0)
+    except (TypeError, ValueError):
+        total = 0
+    with JOBS_LOCK:
+        job["_speed_total"] = total if total > 0 else 0
+        job["_speed_base"] = None
+        job["_speed_done"] = 0
+        job["_speed_t"] = time.monotonic()
+        job["_speed_bps"] = 0.0
+
+
+def _job_speed_bytes(job, done):
+    """按已处理字节更新实时速度（EWMA，避免数字大幅跳动）。"""
+    if job is None:
+        return
+    now = time.monotonic()
+    with JOBS_LOCK:
+        total = job.get("_speed_total") or 0
+        if not total:
+            return
+        try:
+            done = int(done)
+        except (TypeError, ValueError):
+            return
+        prev = job.get("_speed_done")
+        if prev is None or done < prev:
+            job["_speed_done"] = done
+            job["_speed_t"] = now
+            return
+        dt = now - job.get("_speed_t", now)
+        if dt < 0.15:
+            return
+        inst = (done - prev) / dt
+        old = job.get("_speed_bps") or 0.0
+        job["_speed_bps"] = inst if old <= 0 else old * 0.6 + inst * 0.4
+        job["_speed_done"] = done
+        job["_speed_t"] = now
+
+
+def _job_speed_progress(job, pct):
+    """7z 百分比进度换算为已解压字节后更新速度；首次进度作为本轮基线。"""
+    if job is None:
+        return
+    with JOBS_LOCK:
+        total = job.get("_speed_total") or 0
+        if not total:
+            return
+        if job.get("_speed_base") is None:
+            job["_speed_base"] = pct
+            job["_speed_t"] = time.monotonic()
+            return
+        base = job["_speed_base"]
+        span = max(1.0, 100.0 - base)
+        done = max(0, int(total * max(0.0, pct - base) / span))
+    _job_speed_bytes(job, done)
+
+
 def _job_append(job, key, value):
     """在 JOBS_LOCK 下向任务的列表字段追加一项。"""
     if job is None:

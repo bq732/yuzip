@@ -25,9 +25,8 @@ try {
   if (!lang.startsWith('zh')) document.title = 'YuZip';
 } catch (e) {  }
 
-// 外观可独立使用。业务控件只在本次网关配置通过校验、下拉和一次性选项就绪后解锁。
-const accountSections = document.querySelectorAll(
-  '#panel-extract, #panel-create, #panel-tasks, #panel-settings .card:not(.appearance)');
+// 业务控件只在本次网关配置通过校验、下拉和一次性选项就绪后解锁。
+const accountSections = document.querySelectorAll('#panel-extract, #panel-create, #panel-tasks, #panel-settings .card');
 function lockAccountSections(locked) {
   for (const section of accountSections) {
     section.toggleAttribute('inert', locked);
@@ -57,7 +56,6 @@ async function initializeAccount(request) {
     if (redirecting) return;
     if (error) throw Error(error);
     applyConfig(config);
-    migrateAppearance(cfg.settings);
     renderSettingsForm();
     resetOnceOptions();
     loadDefaults();
@@ -74,9 +72,12 @@ async function initializeAccount(request) {
   loadRecoveries(true);
   if (activeTab === 'settings') { loadVault(); loadAuthorizations(); }
   else if (!startupPath) {
-    // 打开前端即预热设置页的密码库与授权状态，首次进入设置页不再出现空列表、按钮禁用或卡片下移。
-    loadVault(true);
-    loadAuthorizations(true);
+    // 空闲时预热设置页的密码库与授权状态，避免与首屏文件列表、后台任务恢复抢占请求。
+    const preheat = () => {
+      if (activeTab !== 'settings') { loadVault(true); loadAuthorizations(true); }
+    };
+    if (window.requestIdleCallback) requestIdleCallback(preheat, {timeout: 1500});
+    else setTimeout(preheat, 200);
   }
   // 文件关联优先，避免恢复后台任务抢走焦点、打断仍在等待授权的打开操作。
   initFromUrl();
@@ -90,7 +91,6 @@ if (restoredTab) {
   startupPath = null;
   showTab(restoredTab);
 }
-loadAppearance();
 restoreFolds();
 renderSources();
 renderExtractChips();

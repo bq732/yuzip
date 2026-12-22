@@ -94,6 +94,7 @@ function taskMetaText(j) {
   if (j.result?.nestedPartial) return '已解开 ' + (j.result.nestedCount || 0) + ' / ' + (j.result.nestedTotal || '—') + ' 个内层包';
   if (j.queued) return '等待执行名额';
   s += pct + '%';
+  if (!j.done && j.speedMBps > 0) s += ' · ' + j.speedMBps.toFixed(1) + ' MB/s';
   if (j.started) s += ' · 用时 ' + fmtElapsed(j.elapsed);
   if (j.batchId) s += ' · 批次 ' + j.batchId.slice(-5);
   return s;
@@ -630,7 +631,7 @@ function showSizeConfirm(id, message) {
   showConfirm(message || '该任务解压体积超过上限，是否继续解压？',
     () => resolveSizeConfirm(id, 'continued'), {
       title: '体积超限提醒', action: '继续解压', cancel: '取消解压',
-      hint: '继续解压将绕过体积上限，但压缩比异常与不安全路径仍会被拦截。超大文件可能占满磁盘，请确认空间充足。',
+      hint: '体积上限不再拦截，压缩比异常和不安全路径仍会拦截；请确认磁盘空间充足。',
       onCancel: () => resolveSizeConfirm(id, 'cancelled')
     });
 }

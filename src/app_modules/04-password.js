@@ -237,15 +237,15 @@ const pwdQueue = createCallbackQueue((item) => {
       : (prefill ? passwordEncodingValue(sessionPasswordEncoding) : '');
     const encDisabled = archiveMode ? !caps.passwordEncoding : false;
     setMuted(pwdEnc, encDisabled,
-      encDisabled ? '非 ZIP 格式的密码固定按 UTF-8 处理，无需选择编码' : '');
+      encDisabled ? '非 ZIP 固定使用 UTF-8' : '');
   }
   const pwdEncHint = $('pwd-encoding-hint');
   if (pwdEncHint) {
     pwdEncHint.textContent = !archiveMode
       ? '按打包时的编码选择，常见 GBK / UTF-8。'
       : caps.passwordEncoding
-        ? '自研 AES 写入器，密码必须使用创建压缩包时使用的编码。'
-        : '非 ZIP 格式的密码固定按 UTF-8 处理，无需选择编码。';
+        ? '密码须与创建压缩包时的编码一致。'
+        : '非 ZIP 格式固定使用 UTF-8。';
     pwdEncHint.hidden = !!(archiveMode && caps && !caps.passwordEncoding);
   }
 

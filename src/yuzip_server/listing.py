@@ -161,6 +161,71 @@ def _list_cache_put(key, entries):
             _, evicted = _LIST_CACHE.popitem(last=False)
             total -= len(evicted[1])
 
+# 已处理列表（含乱码判定与 FixedPath）短缓存：命中后无需逐条重复检测，条目视为只读。
+_LIST_VIEW_CACHE = collections.OrderedDict()
+_LIST_VIEW_MAX_KEYS = 24
+_LIST_VIEW_MAX_ENTRIES = 120000
+_LIST_VIEW_MAX_BYTES = 96 * 1024 * 1024
+
+def _view_cache_get(key, codec):
+    if not key:
+        return None
+    token = (key, codec or "")
+    now = time.monotonic()
+    with _LIST_CACHE_LOCK:
+        item = _LIST_VIEW_CACHE.get(token)
+        if not item:
+            return None
+        if now - item[0] > _LIST_CACHE_TTL:
+            _LIST_VIEW_CACHE.pop(token, None)
+            return None
+        _LIST_VIEW_CACHE.move_to_end(token)
+        return item[1], item[2], item[3]
+
+def _view_cache_put(key, codec, entries, effective, guessed):
+    if not key or not entries or len(entries) > _LIST_VIEW_MAX_ENTRIES:
+        return
+    estimate = sum(512 + len(e.get("Path", "")) * 4 + len(e) * 64 for e in entries)
+    if estimate > _LIST_VIEW_MAX_BYTES:
+        return
+    token = (key, codec or "")
+    with _LIST_CACHE_LOCK:
+        _LIST_VIEW_CACHE[token] = (time.monotonic(), entries, effective, guessed, estimate)
+        _LIST_VIEW_CACHE.move_to_end(token)
+        while len(_LIST_VIEW_CACHE) > _LIST_VIEW_MAX_KEYS:
+            _LIST_VIEW_CACHE.popitem(last=False)
+        total = sum(len(v[1]) for v in _LIST_VIEW_CACHE.values())
+        while _LIST_VIEW_CACHE and (total > _LIST_VIEW_MAX_ENTRIES or
+                sum(v[4] for v in _LIST_VIEW_CACHE.values()) > _LIST_VIEW_MAX_BYTES):
+            _, evicted = _LIST_VIEW_CACHE.popitem(last=False)
+            total -= len(evicted[1])
+
+# 同一归档的并发首次列目录只允许一个请求真正启动 7z，其余等待后复用缓存。
+_LIST_FLIGHTS = {}
+_LIST_FLIGHTS_LOCK = threading.Lock()
+
+def list_flight(key, work):
+    if not key:
+        return work()
+    with _LIST_FLIGHTS_LOCK:
+        event = _LIST_FLIGHTS.get(key)
+        if event is None:
+            event = threading.Event()
+            _LIST_FLIGHTS[key] = event
+            leader = True
+        else:
+            leader = False
+    if not leader:
+        event.wait()
+        return work()
+    try:
+        return work()
+    finally:
+        event.set()
+        with _LIST_FLIGHTS_LOCK:
+            if _LIST_FLIGHTS.get(key) is event:
+                _LIST_FLIGHTS.pop(key, None)
+
 # 解压前安全/体积判定缓存，超大归档免再整包解一遍。
 _LIST_VERDICTS = collections.OrderedDict()
 _LIST_VERDICT_TTL = 600.0
@@ -470,7 +535,9 @@ def _compact_listing(result, uid, paged=False):
     if paged and len(entries) > 3000 and any(names):
         indices = [i for i, name in enumerate(names) if name]
         sizes = {i: int(entries[i].get("Size") or 0) for i in indices}
-        pages = (sizes, sorted(indices, key=lambda i: names[i].casefold()))
+        folded = [name.casefold() if name else "" for name in names]
+        types = {i: os.path.splitext(names[i])[1].casefold() for i in indices}
+        pages = (sizes, sorted(indices, key=lambda i: folded[i]), folded, types)
         root, single = _yz_extract._top_folders(entries)
         result.update(paged=True, fileCount=len(indices), totalBytes=sum(sizes.values()),
                       outputRoot=root if single else _yz_extract._archive_stem(result["path"]))
@@ -569,17 +636,27 @@ def _selection_row(data, uid, key):
 
 
 def _page(names, pages, data):
-    sizes, order = pages
+    if len(pages) == 4:
+        sizes, order, folded, types = pages
+    else:
+        sizes, order = pages
+        folded = types = None
     term = str(data.get("query", "")).strip().casefold()
     if term:
-        order = [i for i in order if term in names[i].casefold()]
+        if folded is None:
+            order = [i for i in order if term in names[i].casefold()]
+        else:
+            order = [i for i in order if term in folded[i]]
     if data.get("only"):
         selected = set(data["ids"])
         order = [i for i in order if (i in selected) != bool(data.get("exclude"))]
     if data.get("sort") == "size":
         order = sorted(order, key=sizes.get, reverse=True)
     elif data.get("sort") == "type":
-        order = sorted(order, key=lambda i: os.path.splitext(names[i])[1].casefold())
+        if types is None:
+            order = sorted(order, key=lambda i: os.path.splitext(names[i])[1].casefold())
+        else:
+            order = sorted(order, key=types.get)
     offset = min(max(0, int(data.get("offset", 0))), max(0, (len(order)-1)//200*200))
     return {"matched": len(order), "offset": offset, "entries": [
         {"Path": names[i], "Size": sizes[i], "memberId": i} for i in order[offset:offset+200]]}

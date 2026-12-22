@@ -18,8 +18,6 @@ SETTINGS_LOCK = threading.RLock()
 
 # 默认值：主功能开关默认关闭；下级行为选项（缓存、成功后清理、层数/数量）默认开启，仅在上层开关开启后生效。
 _PREF_CHOICES = {
-    "navStyle": ("flat", "glass"),
-    "uiStyle": ("flat", "glass"),
     "defaultFormat": ("7z", "zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "gz", "bz2", "xz"),
     "defaultLevel": ("6", "1", "3", "9"),
     "defaultPolicy": ("rename", "skip", "overwrite"),
@@ -32,7 +30,7 @@ FEATURE_DEFAULTS = {
     "autoPasswordCacheTtl": 60,  # 缓存有效期（分钟，1-1440）
     "batchPassword": False,      # 同一批解压共用已验证密码
     "passwordOrder": "smart",    # 密码库尝试顺序：默认智能排序
-    "foldedSettings": 24,  # 默认折叠压缩解压偏好与外观
+    "foldedSettings": 24,  # 默认折叠清理与嵌套、压缩解压偏好
     "nestedBudgetMiB": 0,       # 0 表示只保留原有的单包限制
     "protectResources": False,
     "pairVolumes": False,
@@ -84,29 +82,56 @@ def _settings_path(uid):
     return "%s-%s%s" % (stem, int(uid), ext)
 
 
-def get_settings(uid=None):
-    """按网关用户隔离。旧版共用配置只作初始值，删除原包须由本人开启。"""
-    data = dict(FEATURE_DEFAULTS)
+_SETTINGS_CACHE = {}
+_SETTINGS_CACHE_LOCK = threading.Lock()
+_SETTINGS_CACHE_MAX = 64
+
+def _settings_parsed(path):
+    """按文件签名缓存解析后的有效键值；返回新 dict，避免调用方改到缓存。"""
     try:
-        with open(_settings_path(uid), "r", encoding="utf-8") as fh:
+        st = os.stat(path)
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
+    except OSError:
+        return False, None
+    with _SETTINGS_CACHE_LOCK:
+        cached = _SETTINGS_CACHE.get(path)
+        if cached and cached[0] == sig:
+            return True, dict(cached[1])
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
             raw = json.load(fh)
     except FileNotFoundError:
-        if uid is not None:
-            data.update(get_settings())
-            data["deleteOriginal"] = False
-        return data
+        return False, None
     except Exception as exc:
         _yz_http_helpers.log("读取设置失败，使用默认值: %s" % exc)
-        return data
+        return True, {}
     if not isinstance(raw, dict):
-        return data
+        return True, {}
+    parsed = {}
     for key in FEATURE_DEFAULTS:
         if key not in raw:
             continue
         try:
-            data[key] = _coerce_setting(key, raw[key])
+            parsed[key] = _coerce_setting(key, raw[key])
         except (ValueError, TypeError):
             continue
+    with _SETTINGS_CACHE_LOCK:
+        _SETTINGS_CACHE[path] = (sig, parsed)
+        while len(_SETTINGS_CACHE) > _SETTINGS_CACHE_MAX:
+            _SETTINGS_CACHE.pop(next(iter(_SETTINGS_CACHE)))
+    return True, dict(parsed)
+
+
+def get_settings(uid=None):
+    """按网关用户隔离。旧版共用配置只作初始值，删除原包须由本人开启。"""
+    data = dict(FEATURE_DEFAULTS)
+    found, parsed = _settings_parsed(_settings_path(uid))
+    if not found:
+        if uid is not None:
+            data.update(get_settings())
+            data["deleteOriginal"] = False
+        return data
+    data.update(parsed)
     return data
 
 
@@ -139,6 +164,8 @@ def update_settings(patch, uid=None):
             except OSError:
                 pass
             raise
+        with _SETTINGS_CACHE_LOCK:
+            _SETTINGS_CACHE.pop(path, None)
         if not updated.get("autoPassword") or not updated.get("autoPasswordCache"):
             auto_password_cache_clear(uid)
         if not updated["batchPassword"] or not updated["autoPassword"]:

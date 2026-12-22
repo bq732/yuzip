@@ -76,16 +76,22 @@ def do_list(job, params):
     if special and (aes_entries is None or not _zip_has_aes_entries(path)):
         raise _yz_http_helpers.PasswordRequired("此格式无法通过标准输入使用含换行的密码，请更换密码")
     wrapper = _yz_format.tar_wrapper(path)
+    _view = None
     if wrapper:
         _mark("probe")
-        # tar 流列目录整包解压一遍，重复打开同一归档（列表→解压前守卫）代价高，命中缓存直接复用成员列表；键须与文件末尾 _list_cache_put 一致。
-        _cached = _yz_listing._list_cache_get(_yz_listing._list_cache_key(path))
-        if _cached is not None:
+        ckey = _yz_listing._list_cache_key(path)
+        _view = _yz_listing._view_cache_get(ckey, codec)
+        if _view is not None:
             out, rc = "", 0
-            aes_entries = _cached
         else:
-            out = _yz_listing._tar_list_pipeline(job, path)
-            rc = 0
+            # tar 流列目录整包解压一遍，重复打开同一归档（列表→解压前守卫）代价高，命中缓存直接复用成员列表；键须与文件末尾 _list_cache_put 一致。
+            _cached = _yz_listing._list_cache_get(ckey)
+            if _cached is not None:
+                out, rc = "", 0
+                aes_entries = _cached
+            else:
+                out = _yz_listing._tar_list_pipeline(job, path)
+                rc = 0
         _mark("run7z")
     else:
         zpath, forced_type = _yz_splitstream.sfx_archive_path(path, job)
@@ -98,13 +104,18 @@ def do_list(job, params):
                 largs.insert(1, "-t%s" % forced_type)
         largs += ["--", zpath]
         _mark("probe")
-        _cached = _yz_listing._list_cache_get(_yz_listing._list_cache_key(zpath, pwd_arg, forced_type))
-        if _cached is not None:
+        ckey = _yz_listing._list_cache_key(zpath, pwd_arg, forced_type)
+        _view = _yz_listing._view_cache_get(ckey, codec)
+        if _view is not None:
             rc, out = 0, ""
-            aes_entries = _cached
         else:
-            # 某些构建从首卷定位后续分卷会失败，拼成完整归档再试。
-            rc, out, streamed = _yz_listing._stream_listing(largs, job, pwd_stdin)
+            _cached = _yz_listing._list_cache_get(ckey)
+            if _cached is not None:
+                rc, out = 0, ""
+                aes_entries = _cached
+            else:
+                # 某些构建从首卷定位后续分卷会失败，拼成完整归档再试。
+                rc, out, streamed = _yz_listing._stream_listing(largs, job, pwd_stdin)
         _mark("run7z")
         if rc != 0 and _yz_splitstream._looks_like_split_failure(path, out):
             # ZIP 分卷先试内存直读：SplitReader 顺序读各卷，中央目录在末卷也能定位，不落中转文件；列不出才回退合并。
@@ -129,49 +140,55 @@ def do_list(job, params):
                 largs[-1] = merged
                 rc, out, streamed = _yz_listing._stream_listing(largs, job, pwd_stdin)
                 _mark("run7z")
-    lowered = (out or "").lower()
-    if rc and aes_entries is None and _inspect_7z_errors(out)["has_pw_hint"]:
-        raise _yz_http_helpers.PasswordRequired("密码错误或压缩包已损坏，请检查密码后重试" if lpassword else
-                               "该压缩包已加密（含文件名），需要密码才能列出内容")
-    # 非 UTF-8 密码的 AES ZIP：7z 按 UTF-8 解释 -p 会误报密码错，而 aes_entries 已由 zipfile 无密码列出，故用自研派生实测 verifier 定夺，别冤枉正确密码也别放过错的。
-    if (aes_entries is not None and lpassword and pwd_encoding
-            and _yz_codec.is_legacy_encoding(pwd_encoding)):
-        verdict = verify_aes_zip_password(job, path, lpassword, pwd_encoding)
-        if verdict is False:
-            raise _yz_http_helpers.PasswordRequired("密码错误（按 %s 编码派生），请确认密码和编码" % pwd_encoding)
-        # verdict is None（非 AES / 无法判定）维持原状，不误伤普通包。
-    if aes_entries is not None:
-        parsed = aes_entries
+    if _view is not None:
+        entries, effective, guessed = _view
+        _mark("parse")
+        _mark("names")
     else:
-        parsed = streamed if streamed is not None else _yz_listing.parse_7z_listing(out)
-        if rc != 0 and not parsed:
-            # 魔数与后缀都走不通时给明确的「非压缩包」提示。
-            if from_suffix and "is not archive" in lowered:
-                raise ValueError("无法识别该文件为压缩包（按文件头和扩展名尝试均未能打开），已中止操作")
-            raise RuntimeError("7-Zip 无法读取压缩包（可能需要密码或分卷不完整）")
-    entries = parsed
-    # 前端「先列表、后解压」会让同一归档在守卫/探测/列表里被列多次；此处回填缓存。
-    if _cached is None:
-        if wrapper:
-            _yz_listing._list_cache_put(_yz_listing._list_cache_key(path), parsed)
+        lowered = (out or "").lower()
+        if rc and aes_entries is None and _inspect_7z_errors(out)["has_pw_hint"]:
+            raise _yz_http_helpers.PasswordRequired("密码错误或压缩包已损坏，请检查密码后重试" if lpassword else
+                                   "该压缩包已加密（含文件名），需要密码才能列出内容")
+        # 非 UTF-8 密码的 AES ZIP：7z 按 UTF-8 解释 -p 会误报密码错，而 aes_entries 已由 zipfile 无密码列出，故用自研派生实测 verifier 定夺，别冤枉正确密码也别放过错的。
+        if (aes_entries is not None and lpassword and pwd_encoding
+                and _yz_codec.is_legacy_encoding(pwd_encoding)):
+            verdict = verify_aes_zip_password(job, path, lpassword, pwd_encoding)
+            if verdict is False:
+                raise _yz_http_helpers.PasswordRequired("密码错误（按 %s 编码派生），请确认密码和编码" % pwd_encoding)
+            # verdict is None（非 AES / 无法判定）维持原状，不误伤普通包。
+        if aes_entries is not None:
+            parsed = aes_entries
         else:
-            _yz_listing._list_cache_put(_yz_listing._list_cache_key(zpath, pwd_arg, forced_type), parsed)
-    # 无法解码的名称按所选代码页以文本回传。
-    guessed = ""
-    _mark("parse")
-    # 每条目的乱码判定只算一次并复用。
-    garbled_flags = [_yz_codec.looks_garbled(e.get("Path", "")) for e in entries]
-    if not codec and any(garbled_flags):
-        guessed = _yz_codec.guess_codepage(entries)
-    effective = codec or guessed
-    for e, garbled in zip(entries, garbled_flags):
-        original = e.get("Path", "")
-        if effective and garbled:
-            e["FixedPath"] = _yz_codec.fix_name(original, effective)
-        else:
-            e["FixedPath"] = original
-        e["Garbled"] = garbled
-    _mark("names")
+            parsed = streamed if streamed is not None else _yz_listing.parse_7z_listing(out)
+            if rc != 0 and not parsed:
+                # 魔数与后缀都走不通时给明确的「非压缩包」提示。
+                if from_suffix and "is not archive" in lowered:
+                    raise ValueError("无法识别该文件为压缩包（按文件头和扩展名尝试均未能打开），已中止操作")
+                raise RuntimeError("7-Zip 无法读取压缩包（可能需要密码或分卷不完整）")
+        entries = parsed
+        # 前端「先列表、后解压」会让同一归档在守卫/探测/列表里被列多次；此处回填缓存。
+        if _cached is None:
+            if wrapper:
+                _yz_listing._list_cache_put(_yz_listing._list_cache_key(path), parsed)
+            else:
+                _yz_listing._list_cache_put(_yz_listing._list_cache_key(zpath, pwd_arg, forced_type), parsed)
+        # 无法解码的名称按所选代码页以文本回传。
+        guessed = ""
+        _mark("parse")
+        # 每条目的乱码判定只算一次并复用。
+        garbled_flags = [_yz_codec.looks_garbled(e.get("Path", "")) for e in entries]
+        if not codec and any(garbled_flags):
+            guessed = _yz_codec.guess_codepage(entries)
+        effective = codec or guessed
+        for e, garbled in zip(entries, garbled_flags):
+            original = e.get("Path", "")
+            if effective and garbled:
+                e["FixedPath"] = _yz_codec.fix_name(original, effective)
+            else:
+                e["FixedPath"] = original
+            e["Garbled"] = garbled
+        _mark("names")
+        _yz_listing._view_cache_put(ckey, codec, entries, effective, guessed)
     # 耗时明细写服务端日志（毫秒），并随响应返回给前端便于现场定位。
     _tm_ms = {k: round(v * 1000, 1) for k, v in _tm.items()}
     try:
@@ -609,6 +626,7 @@ def _native_callback(stop, job, guard_lock, limit_state):
                         prog = job.get("_zip_progress")
                         if prog is not None:
                             prog["done"] += plain_i
+                            _yz_core._job_speed_bytes(job, prog["done"])
                             total = max(1, int(prog.get("total") or 0))
                             value = min(99, int(prog["done"] * 100 / total))
                             if value > prog.get("last", -1):
@@ -886,6 +904,7 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
             _set_stage(job, "正在解压", progress=0)
         if job is not None:
             job["_zip_progress"] = {"done": 0, "total": max(1, int(need or 0)), "last": -1}
+            _yz_core._job_speed_total(job, need)
 
         # 同一个包的卷表只构建一次，避免每个成员都重复拼接路径 + 分配 ctypes 缓冲。
         native_parts = _native_part_list(_native_zip_parts(path))
@@ -963,6 +982,7 @@ def extract_tar_stream(job, path, dest, members, overwrite, threads, password, c
     # 解压前按 tar 成员估算总体积并检查链接/危险路径（与 7z 主路径守卫一致），同时拿成员列表判断选中名是否命中。
     _tar_total, tar_entries = _yz_listing._tar_stream_size_guard(path, job=job, size_confirmed=size_confirmed,
                                                      members=members, split=split)
+    _yz_core._job_speed_total(job, _tar_total)
     _set_cleanup_allowed(job, None if tar_entries is None else
                          [e.get("Path") or e.get("Name") for e in tar_entries],
                          prefix, codec)
@@ -2238,6 +2258,7 @@ def _extract_7z_branch(job, ctx):
     _set_stage(job, "正在检查压缩包")
     _total, entries = _yz_listing._archive_size_guard(zpath, job=job, password=pwd_arg, forced_type=forced_type,
                                           size_confirmed=size_confirmed, members=members)
+    _yz_core._job_speed_total(job, _total)
     if entries:
         expected = _yz_listing.check_targets(entries, members, None if job.get("_expected_files") else job)
         if not job.get("_expected_files"):

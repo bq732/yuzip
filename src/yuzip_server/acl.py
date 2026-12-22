@@ -58,6 +58,22 @@ class _UnsupportedScope(ValueError):
     pass
 
 
+_FRESH_SCOPE = threading.local()
+
+
+class fresh_scope:
+    """在一次批处理内复用 fresh 授权查询结果，避免逐文件重复请求网关。"""
+
+    def __enter__(self):
+        self._prev = getattr(_FRESH_SCOPE, "memo", None)
+        _FRESH_SCOPE.memo = {}
+        return _FRESH_SCOPE.memo
+
+    def __exit__(self, *exc):
+        _FRESH_SCOPE.memo = self._prev
+        return False
+
+
 def _trim_file(method, data):
     """仅服务端可调用的飞牛开放接口。网关拒绝、异常响应和超时均不能视作授权。"""
     token = os.environ.get("TRIM_API_TOKEN")
@@ -120,6 +136,10 @@ def check_acl(path, uid, mode="read", *, fresh=False):
         _yz_http_helpers.log("ACL check: missing or invalid X-Trim-Userid, denying")
         return False
     cache_key = ("read", path, uid) if mode == "read" else None
+    memo = getattr(_FRESH_SCOPE, "memo", None)
+    memo_key = ("acl", mode, path, uid) if memo is not None and not fresh and mode != "read" else None
+    if memo_key is not None and memo_key in memo:
+        return memo[memo_key]
     if cache_key is not None and not fresh:
         cached = _acl_cached(cache_key)
         if cached is not None:
@@ -135,6 +155,8 @@ def check_acl(path, uid, mode="read", *, fresh=False):
         result = data.get(key) is True and data.get("path", path) == path
         if cache_key is not None:
             _acl_cache_store(cache_key, result)
+        if memo_key is not None:
+            memo[memo_key] = result
         return result
     except Exception as exc:
         # ACL 不可达必须拒绝，不能退化成所有人可读写。
@@ -361,6 +383,10 @@ def _folders(uid, *, shared=False, fresh=False, revoke=None):
     uid = int(uid)
     lock, cache = _SHARED_SLOT if shared else _GRANT_SLOTS[uid % len(_GRANT_SLOTS)]
     owner = (_yz_config.API_SOCKET, None if shared else uid)
+    memo = getattr(_FRESH_SCOPE, "memo", None)
+    memo_key = ("shared", 0) if shared else ("user", uid)
+    if fresh and revoke is None and memo is not None and memo_key in memo:
+        return memo[memo_key]
     with lock:
         if (not fresh and revoke is None and cache.get("owner") == owner
                 and cache.get("expires", 0) > time.monotonic()):
@@ -394,6 +420,8 @@ def _folders(uid, *, shared=False, fresh=False, revoke=None):
                     if shared or str(key[2]) == str(uid):
                         del _ACL_CACHE[key]
         cache.update(owner=owner, paths=paths, expires=time.monotonic() + 2)
+        if fresh and revoke is None and memo is not None:
+            memo[memo_key] = paths
         return paths
 
 
@@ -581,6 +609,11 @@ def may_remove_original(path, uid):
 
 def acl_denied(path, uid, mode="read"):
     """网关 ACL 明确拒绝即拦下；新目标问最近已存在父目录；不做属主/进程权限兜底。"""
+    with fresh_scope():
+        return _acl_denied(path, uid, mode)
+
+
+def _acl_denied(path, uid, mode="read"):
     # 授权根边界：checkUserACL 只反映 OS 权限，界外一律拒绝。
     within = _within_authorized(path, uid, mode)
     if within is False:

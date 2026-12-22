@@ -190,11 +190,8 @@ def _settings_ui_autosave_contract():
     assert re.findall(r'data-tab="([^"]+)"', html) == ["extract", "create", "tasks", "settings"]
     assert 'id="panel-vault"' not in html
     panel = html.split('id="panel-settings"', 1)[1].split('</main>', 1)[0]
-    assert re.findall(r"<h2>([^<]+)</h2>", panel) == ["密码库", "授权管理", "自动解压与密码", "清理与嵌套", "默认压缩与解压行为", "外观"]
-    # 外观风格为分段按钮，直接提供 flat/glass 两个选项。
-    for style in ("navStyle", "uiStyle"):
-        options = panel.split('id="pref-%s"' % style, 1)[1].split('</div>', 1)[0]
-        assert re.findall(r'data-value="([^"]+)"', options) == ["flat", "glass"], style
+    assert re.findall(r"<h2>([^<]+)</h2>", panel) == ["密码库", "授权管理", "自动解压与密码", "清理与嵌套", "默认压缩与解压行为"]
+    assert "pref-navStyle" not in panel and "pref-uiStyle" not in panel
     for vault_id in ("vault-pass", "vault-label", "btn-vault-add", "vault-list"):
         assert panel.count('id="%s"' % vault_id) == 1, vault_id
     assert 'id="btn-save-settings"' not in html, "设置页不应保留手动保存按钮"
@@ -833,23 +830,12 @@ def _appearance_settings():
     uid = 5018
     server.update_settings({"recursiveDepth": 4}, uid=uid)
     original = server.get_settings(uid)
-    assert original["navStyle"] == original["uiStyle"] == "flat"
-    for nav, ui in (("glass", "flat"), ("glass", "glass"), ("flat", "glass"), ("flat", "flat")):
-        for key, value in (("navStyle", nav), ("uiStyle", ui)):
-            if server.get_settings(uid)[key] != value:
-                h = _FakeHandler("/api/settings", {key: value}, uid=str(uid))
-                server.Handler.do_POST(h)
-                assert h.response_json()["ok"]
-        saved = server.get_settings(uid)
-        assert (saved["navStyle"], saved["uiStyle"]) == (nav, ui)
-        assert saved["recursiveDepth"] == 4
-        other = server.get_settings(5019)
-        assert other["navStyle"] == other["uiStyle"] == "flat"
+    assert "navStyle" not in original and "uiStyle" not in original
     for key in ("navStyle", "uiStyle"):
-        h = _FakeHandler("/api/settings", {key: "invalid"}, uid=str(uid))
+        h = _FakeHandler("/api/settings", {key: "glass"}, uid=str(uid))
         server.Handler.do_POST(h)
         assert h.code == 400
-    return "flat by default, independent, account scoped, validated"
+    return "style keys removed from settings"
 check("appearance settings", _appearance_settings)
 
 

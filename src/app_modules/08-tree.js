@@ -346,7 +346,7 @@ function renderListing() {
     $('codepage').value = listing.guessedCodepage;
     toast(`检测到非 UTF-8 文件名，已按 ${listing.guessedCodepage.toUpperCase()} 还原`);
   } else if (listing.suggestCodepage && !$('codepage').value) {
-    toast('检测到乱码文件名，可在「文件名编码」里选择 GBK 后重新打开');
+    toast('文件名可能乱码，选「文件名编码」GBK 后重新打开');
   }
   $('tree-search').value = '';
   $('tree-only').checked = false;

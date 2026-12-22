@@ -254,20 +254,21 @@ def _do_archive_impl(job, params):
         raise ValueError("请至少选择一个文件或目录")
     sources = [_yz_pathutil.safe_path(p, must_exist=True) for p in sources]
     uid = params.get("uid")
-    for p in sources:
-        if _yz_acl.acl_denied(p, uid, "read"):
-            raise ValueError("当前用户没有读取源文件的权限: %s" % p)
-    fmt = params.get("fmt") or "7z"
-    # fmt 会拼进输出文件名，只接受标识符式格式名，拦住路径跳转。
-    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$", fmt) or ".." in fmt:
-        raise ValueError("无效的压缩格式: %s" % fmt)
-    raw_out = params.get("output") or ""
-    out = _yz_pathutil.safe_path(raw_out)
-    # 输出给的是目录时按源名自动补归档名，兼容以 / 结尾的输入。
-    if raw_out.rstrip().endswith(("/", os.sep)) or os.path.isdir(out):
-        out = _yz_pathutil.safe_path(os.path.join(out, archive_default_name(sources, fmt)))
-    if _yz_acl.acl_denied(os.path.dirname(out) or out, uid, "write"):
-        raise ValueError("当前用户没有写入输出目录的权限")
+    with _yz_acl.fresh_scope():
+        for p in sources:
+            if _yz_acl.acl_denied(p, uid, "read"):
+                raise ValueError("当前用户没有读取源文件的权限: %s" % p)
+        fmt = params.get("fmt") or "7z"
+        # fmt 会拼进输出文件名，只接受标识符式格式名，拦住路径跳转。
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$", fmt) or ".." in fmt:
+            raise ValueError("无效的压缩格式: %s" % fmt)
+        raw_out = params.get("output") or ""
+        out = _yz_pathutil.safe_path(raw_out)
+        # 输出给的是目录时按源名自动补归档名，兼容以 / 结尾的输入。
+        if raw_out.rstrip().endswith(("/", os.sep)) or os.path.isdir(out):
+            out = _yz_pathutil.safe_path(os.path.join(out, archive_default_name(sources, fmt)))
+        if _yz_acl.acl_denied(os.path.dirname(out) or out, uid, "write"):
+            raise ValueError("当前用户没有写入输出目录的权限")
     # 冲突改名须早于 _preexisting 记录，避免新名被当旧文件。
     auto_rename = bool(params.get("autoRename"))
     overwrite = bool(params.get("overwrite"))
@@ -317,6 +318,7 @@ def _do_archive_impl(job, params):
                 if job.get("cancelled"):
                     raise RuntimeError("任务已取消")
                 estimate += sum(os.lstat(os.path.join(directory, name)).st_size for name in files)
+        job["_source_total"] = estimate
         _yz_acl._check_free_space(out, estimate, job=job)
     # 非 zip 的自定义密码编码未实现，提前拦住说明原因。
     pwd_encoding_input = (params.get("passwordEncoding") or "").strip()
@@ -538,7 +540,7 @@ def _do_archive_impl(job, params):
                 with open(out, "wb") as dst:
                     # 多源 tar.zst 经 7zz tar 流转出，用所有源文件大小之和估算总输入量，
                     # 让进度条随 libzstd 已读字节推进；目录递归估算总字节，stat 失败按 0 处理。
-                    total = _source_total_bytes(srcs)
+                    total = job.get("_source_total") or _source_total_bytes(srcs)
 
                     def _progress(n):
                         # 进程内压缩逐块轮询取消，点停止立即中断。

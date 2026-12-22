@@ -192,7 +192,7 @@ async function onBatchExtract() {
   
   const splits = paths.filter(looksLikeSplitVolume);
   if (splits.length) {
-    showAlert('无法批量解压', '检测到分卷包（' + splitNameHint(paths) + '）。分卷包不支持多选，请只选择单个 .001 头文件单独解压。');
+    showAlert('无法批量解压', '检测到分卷包（' + splitNameHint(paths) + '）。分卷包不支持多选，请单独选择 .001 头文件。');
     return;
   }
   // 缓存密码只对含该绑定的包有效，否则会串到无关包
@@ -244,7 +244,7 @@ async function onBatchExtract() {
     
     const backendSplits = (pre && pre.splitVolumes) || [];
     if (backendSplits.length) {
-      showAlert('无法批量解压', '预检发现分卷包（' + backendSplits.length + ' 个）。分卷包不支持多选，请只选择单个 .001 头文件单独解压。');
+      showAlert('无法批量解压', '预检发现分卷包（' + backendSplits.length + ' 个）。分卷包不支持多选，请单独选择 .001 头文件。');
       return;
     }
     const wrongList = (pre && pre.wrongPassword) || [];

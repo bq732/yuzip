@@ -721,16 +721,30 @@ def _post_job_delete(handler, data, uid):
                                                   "cancelling": True})
     return
 
+def _list_flight_key(data):
+    try:
+        password = data.get("password") or ""
+        encoding = (data.get("passwordEncoding") or "").strip()
+        pwd_arg = _yz_settings.sevenz_password_arg(password, encoding)
+        base = _yz_listing._list_cache_key(data.get("path"), pwd_arg)
+        if base is None:
+            return None
+        return (base, (data.get("codepage") or "").strip())
+    except Exception:
+        return None
+
 def _post_list(handler, data, uid):
     # 列目录很快，直接返回结果而非任务 ID。
     job = _yz_jobs.ephemeral_job("list")
     try:
-        with _yz_jobs.sync_slot():
-            result, _auto_src = _yz_settings.auto_list_with_password(job, data)
-            if handler._path() == "/api/preview":
-                result = _yz_extract.preview_overwrite(data, result["entries"], uid)
-            else:
+        def _work():
+            with _yz_jobs.sync_slot():
+                result, _auto_src = _yz_settings.auto_list_with_password(job, data)
+                if handler._path() == "/api/preview":
+                    return _yz_extract.preview_overwrite(data, result["entries"], uid)
                 _yz_listing._compact_listing(result, uid, data.get("paged"))
+                return result
+        result = _yz_listing.list_flight(_list_flight_key(data), _work)
     except _yz_http_helpers.PasswordRequired as exc:
         _yz_http_helpers.error(handler, 401, str(exc), needPassword=True)
         return
@@ -1055,23 +1069,18 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/jobs":
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             compact = query.get("compact") == ["1"]
-            rows = _yz_jobs.list_jobs(uid, compact)
-            batches = {}
-            for j in rows:
-                if j.get("batchId"):
-                    b = batches.setdefault(j["batchId"], {"total": 0, "done": 0})
-                    b["total"] += 1
-                    b["done"] += int(j["done"] and j["state"] != "settling")
-            r = {"ok": True, "jobs": rows, "batches": batches}
             if compact:
-                limit = min(200, int(query.get("limit", ["40"])[0][:3])) if query.get("limit", [""])[0].isdigit() else 40
-                active = [j for j in rows if not j["done"] or not j["clearable"]]
-                history = [j for j in rows if j["clearable"]]
-                r.update(jobs=active + history[:limit], more=len(history) > limit)
+                raw_limit = query.get("limit", [""])[0]
+                limit = min(200, int(raw_limit[:3])) if raw_limit.isdigit() else 40
+                rows, more = _yz_jobs.list_jobs_page(uid, True, limit)
+                r = {"ok": True, "jobs": rows, "batches": _yz_jobs.job_batches(uid), "more": more}
                 if query.get("since"):
-                    r["ids"] = [j["id"] for j in r["jobs"]]
-                    r["jobs"] = [j for j in r["jobs"] if not j["clearable"]
+                    r["ids"] = [j["id"] for j in rows]
+                    r["jobs"] = [j for j in rows if not j["clearable"]
                                  or j["id"] not in query["since"][0].split(",")]
+            else:
+                rows = _yz_jobs.list_jobs(uid, False)
+                r = {"ok": True, "jobs": rows, "batches": _yz_jobs.job_batches(uid)}
             r.update(_yz_jobs.job_queue_info())
             if "downloads" in query:
                 snapshot = downloads.download_snapshot(uid, query["downloads"][0])

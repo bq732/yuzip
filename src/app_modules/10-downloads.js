@@ -78,6 +78,7 @@ async function pollDownloadStatus() {
     }
     if (result.revision !== downloadRevision) { renderDownloads(result); return; }
     downloadStatus = result;
+    syncDownloadRuleDetails(result.rules || []);
     scheduleDownloadPoll(result);
   } catch (e) {
     if (downloadStatus) {
@@ -160,11 +161,11 @@ function syncDownloadOptions() {
   $('download-carriers-row').hidden = !$('download-hidden').checked || !$('download-clean').checked;
   const warnings = [];
   if ((follow ? currentSettings().defaultPolicy : $('download-policy').value) === 'overwrite')
-    warnings.push('将自动覆盖输出目录中的同名文件。');
+    warnings.push('将覆盖输出目录中的同名文件。');
   if ($('download-delete').checked)
     warnings.push(fullDisk
-      ? '删除原包仅对拥有原包写入、删除和所在目录写入权限的下载生效；无权限的下载不会入队。'
-      : '需要原包写入、删除和所在目录写入权限。删除可能影响做种或后续校验。');
+      ? '删除原包需原包和所在目录的写权限；无权限的下载不会入队。'
+      : '删除可能影响做种或后续校验。');
   $('download-risk').hidden = !warnings.length;
   $('download-risk').textContent = warnings.join(' ');
 }
@@ -259,6 +260,53 @@ function hideDownloadLogin() {
   $('download-url').removeAttribute('href');
 }
 
+const downloadRuleRows = new Map();
+
+function downloadDetailLines(rule) {
+  const lines = [];
+  if (rule.checked) lines.push(['最近检查 ' + new Date(rule.checked * 1000).toLocaleString(), false]);
+  for (const line of String(rule.error || '').split('\n')) if (line) lines.push([line, true]);
+  for (const line of String(rule.summary || '').split('\n')) if (line) lines.push([line, false]);
+  for (const line of String(rule.last || '').split('\n')) if (line) lines.push([line, false]);
+  return lines;
+}
+
+function updateDownloadRowDetails(entry, rule) {
+  const lines = downloadDetailLines(rule);
+  const signature = JSON.stringify(lines);
+  if (entry.detailsSig === signature) return;
+  entry.detailsSig = signature;
+  entry.details.replaceChildren();
+  for (const [text, error] of lines) {
+    const line = document.createElement('div');
+    line.className = error ? 'download-detail download-error' : 'download-detail';
+    line.textContent = text;
+    entry.details.append(line);
+  }
+}
+
+function syncDownloadRuleDetails(rules) {
+  for (const rule of rules) {
+    const entry = downloadRuleRows.get(rule.id);
+    if (entry) updateDownloadRowDetails(entry, rule);
+  }
+}
+
+function createDownloadRuleRow() {
+  const row = document.createElement('article');
+  const title = document.createElement('strong');
+  const paths = document.createElement('p');
+  paths.className = 'download-path';
+  const prefs = document.createElement('p');
+  prefs.className = 'hint';
+  const details = document.createElement('div');
+  details.className = 'hint download-details';
+  const actions = document.createElement('div');
+  actions.className = 'path-row';
+  row.append(title, paths, prefs, details, actions);
+  return {row, title, paths, prefs, details, actions, detailsSig: '', actionsSig: ''};
+}
+
 function renderDownloads({connected, sessionSaved = connected, rules = [], providerErrors = {}, revision, loginError, checkInterval = 3, nextCheck = null, serverNow}) {
   downloadRevision = revision || 'initial';
   downloadProviderErrors = {...providerErrors};
@@ -291,76 +339,89 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
     : pending ? '等待检测' : loginError ? '请重新授权' : '未连接';
   if (!connected) $('download-form').hidden = true;
   const list = $('download-list');
-  list.replaceChildren();
+  let priority = $('download-priority-hint');
   if (rules.length > 1) {
-    const priority = document.createElement('p');
-    priority.className = 'hint download-priority-hint';
-    priority.id = 'download-priority-hint';
-    priority.textContent = '多个监控同时命中同一压缩包时，按下列顺序由排在最前的监控处理（仅提交一次）；可用「上移」「下移」调整优先级。';
-    list.append(priority);
+    if (!priority) {
+      priority = document.createElement('p');
+      priority.className = 'hint download-priority-hint';
+      priority.id = 'download-priority-hint';
+      priority.textContent = '多个监控命中同一文件时按列表顺序处理（仅提交一次）；可用「上移」「下移」调整。';
+      list.append(priority);
+    }
+  } else if (priority) {
+    priority.remove();
   }
+  const seedLabels = {keep:'BT 做种：解压并保留原包', skip:'BT 做种：等待做种完成后再处理', normal:'BT 做种：解压并按监控的删除原包设置'};
+  const seen = new Set();
+  const rows = [];
   for (const [ruleIndex, rule] of rules.entries()) {
-    const row = document.createElement('article');
-    const title = document.createElement('strong');
+    const key = rule.id || ('index-' + ruleIndex);
+    seen.add(key);
+    let entry = downloadRuleRows.get(key);
+    if (!entry) {
+      entry = createDownloadRuleRow();
+      downloadRuleRows.set(key, entry);
+    }
     const names = (rule.providers || []).map(p => downloadNames[p]).filter(Boolean).join(' + ');
     const scope = rule.source ? (rule.recursive ? '含子目录' : '仅本层') : '全盘下载';
-    title.textContent = [names, scope,
+    const titleText = [names, scope,
       rule.enabled ? (rule.error ? '检查失败' : connected ? '已启用' : '等待授权') : '已暂停'].join(' · ');
-    const paths = document.createElement('p');
-    paths.className = 'download-path';
-    paths.textContent = (rule.source
+    if (entry.title.textContent !== titleText) entry.title.textContent = titleText;
+    const pathsText = (rule.source
       ? rule.source + '\n→ '
       : '全部下载（仅处理有读写权限的目录）\n→ ') + (rule.dest || '各压缩包所在目录');
-    const prefs = document.createElement('p');
-    prefs.className = 'hint';
-    const seedLabels = {keep:'BT 做种：解压并保留原包', skip:'BT 做种：等待做种完成后再处理', normal:'BT 做种：解压并按监控的删除原包设置'};
-    prefs.textContent = [rule.followGlobal === false ? '独立设置' : '跟随全局设置',
+    if (entry.paths.textContent !== pathsText) entry.paths.textContent = pathsText;
+    const prefsText = [rule.followGlobal === false ? '独立设置' : '跟随全局设置',
       rule.deleteOriginal ? '成功后删除原包' : '保留原包',
       (rule.providers || []).includes('fnos') ? seedLabels[rule.seedPolicy || 'keep'] : ''
     ].filter(Boolean).join(' · ');
-    const details = document.createElement('div');
-    details.className = 'hint download-details';
-    const addDetail = (text, error) => {
-      if (!text) return;
-      const line = document.createElement('div');
-      line.className = error ? 'download-detail download-error' : 'download-detail';
-      line.textContent = text;
-      details.append(line);
-    };
-    if (rule.checked) addDetail('最近检查 ' + new Date(rule.checked * 1000).toLocaleString(), false);
-    for (const line of String(rule.error || '').split('\n')) addDetail(line, true);
-    for (const line of String(rule.summary || '').split('\n')) addDetail(line, false);
-    for (const line of String(rule.last || '').split('\n')) addDetail(line, false);
-    const actions = document.createElement('div');
-    actions.className = 'path-row';
-    function add(label, click, disabled = false, title = '') {
-      const b = document.createElement('button');
-      b.className = 'ghost';
-      b.textContent = label;
-      b.disabled = disabled;
-      if (title) b.title = title;
-      b.onclick = click;
-      actions.append(b);
+    if (entry.prefs.textContent !== prefsText) entry.prefs.textContent = prefsText;
+    updateDownloadRowDetails(entry, rule);
+    const stable = {...rule};
+    delete stable.checked; delete stable.error; delete stable.summary; delete stable.last;
+    const actionSig = JSON.stringify([connected, rules.length, ruleIndex, stable]);
+    if (entry.actionsSig !== actionSig) {
+      entry.actionsSig = actionSig;
+      entry.actions.replaceChildren();
+      function add(label, click, disabled = false, title = '') {
+        const b = document.createElement('button');
+        b.className = 'ghost';
+        b.textContent = label;
+        b.disabled = disabled;
+        if (title) b.title = title;
+        b.onclick = click;
+        entry.actions.append(b);
+      }
+      const run = action => refreshDownloads({action, id:rule.id},rule);
+      const scopeText = rule.source
+        ? '「' + rule.source + '」' + (rule.recursive ? '及子目录' : '')
+        : '全部下载目录';
+      if (connected && rule.enabled) add('立即检查', () => run('check'));
+      if (connected && rule.enabled) add('补查历史', () => run('history'));
+      if (connected) add('编辑', () => editDownload(rule));
+      if (connected && rules.length > 1) {
+        add('上移', () => refreshDownloads({action:'move', id:rule.id, direction:'up'}), ruleIndex === 0,
+          '提高优先级');
+        add('下移', () => refreshDownloads({action:'move', id:rule.id, direction:'down'}), ruleIndex === rules.length - 1,
+          '降低优先级');
+      }
+      if (connected || rule.enabled) add(rule.enabled ? '暂停' : '启用', () => run(rule.enabled ? 'pause' : 'resume'));
+      add('移除', () => showConfirm('移除对' + scopeText + '的监控？已提交的任务和文件不受影响。',
+        () => run('remove'), { title: '移除监控', action: '移除' }));
     }
-    const run = action => refreshDownloads({action, id:rule.id},rule);
-    const scopeText = rule.source
-      ? '「' + rule.source + '」' + (rule.recursive ? '及子目录' : '')
-      : '全部下载目录';
-    if (connected && rule.enabled) add('立即检查', () => run('check'));
-    if (connected && rule.enabled) add('补查历史', () => run('history'));
-    if (connected) add('编辑', () => editDownload(rule));
-    if (connected && rules.length > 1) {
-      add('上移', () => refreshDownloads({action:'move', id:rule.id, direction:'up'}), ruleIndex === 0,
-        '提高优先级：多个监控同时命中同一文件时，由列表靠前的监控处理');
-      add('下移', () => refreshDownloads({action:'move', id:rule.id, direction:'down'}), ruleIndex === rules.length - 1,
-        '降低优先级：多个监控同时命中同一文件时，由列表靠前的监控处理');
-    }
-    if (connected || rule.enabled) add(rule.enabled ? '暂停' : '启用', () => run(rule.enabled ? 'pause' : 'resume'));
-    add('移除', () => showConfirm('移除对' + scopeText + '的监控？已提交的任务和文件不受影响。',
-      () => run('remove'), { title: '移除监控', action: '移除' }));
-    row.append(title, paths, prefs, details, actions);
-    list.append(row);
+    rows.push(entry.row);
   }
+  for (const [key, entry] of [...downloadRuleRows]) {
+    if (!seen.has(key)) {
+      entry.row.remove();
+      downloadRuleRows.delete(key);
+    }
+  }
+  const desired = priority ? [priority, ...rows] : rows;
+  desired.forEach((node, index) => {
+    if (list.children[index] !== node) list.insertBefore(node, list.children[index] || null);
+  });
+  while (list.children.length > desired.length) list.lastElementChild.remove();
   scheduleDownloadPoll(downloadStatus);
 }
 
@@ -524,5 +585,5 @@ $('download-connect').onclick = () => {
   $('download-code').value = '';
   refreshDownloads({action:'connect',code});
 };
-$('download-logout').onclick = () => showConfirm('断开后停止查询所有下载器，保留监控配置。可在飞牛授权管理中撤销设备授权。',
+$('download-logout').onclick = () => showConfirm('断开后停止查询下载器，保留监控配置；可在飞牛授权管理中撤销设备授权。',
   () => refreshDownloads({action:'disconnect'}), { title: '断开下载联动', action: '断开' });
