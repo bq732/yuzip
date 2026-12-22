@@ -221,7 +221,7 @@ def _commit_stage(layout, stage, job=None, overwrite=False):
             candidate = os.path.join(stage, layout["root"])
             if os.path.isdir(candidate) and not os.path.islink(candidate):
                 source = candidate
-        files, dirs, size = _stage_inventory(source, final, job)
+        files, dirs, _size = _stage_inventory(source, final, job)
         # 大小写不敏感卷、解码后同名等仍可能在暂存阶段合并，不可当作成功。
         expected = job.get("_expected_paths")
         if expected:

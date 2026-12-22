@@ -3,13 +3,23 @@ const sourceStats = {};
 // /api/stat 单次≤200路径（core.py:67），超量400
 // 分批请求，避免超200时整批400、所有chip无大小
 const STAT_BATCH = 200;
+const STAT_CONCURRENCY = 4;
 async function statPaths(paths) {
-  const items = [];
-  for (let i = 0; i < paths.length; i += STAT_BATCH) {
-    const r = await api('/api/stat', 'POST', { paths: paths.slice(i, i + STAT_BATCH) });
-    items.push(...(r.items || []));
+  const batches = [];
+  for (let i = 0; i < paths.length; i += STAT_BATCH) batches.push(paths.slice(i, i + STAT_BATCH));
+  const results = new Array(batches.length);
+  let next = 0;
+  // 分批并发但保留顺序；服务端线程池有限，固定上限避免海量路径打满
+  async function worker() {
+    while (next < batches.length) {
+      const idx = next++;
+      const r = await api('/api/stat', 'POST', { paths: batches[idx] });
+      results[idx] = r.items || [];
+    }
   }
-  return items;
+  const workers = Math.min(STAT_CONCURRENCY, batches.length);
+  await Promise.all(Array.from({ length: workers }, worker));
+  return results.flat();
 }
 const srcStatGuard = createStaleGuard();
 // 多选写回也走此函数，否则 chip 显示不出大小

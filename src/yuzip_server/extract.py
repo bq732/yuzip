@@ -2359,7 +2359,7 @@ def _extract_7z_branch(job, ctx):
 
 def _do_extract_impl(job, params):
     ctx = _extract_context(job, params)
-    zpath, codec, password = ctx["zpath"], ctx["codec"], ctx["password"]
+    zpath = ctx["zpath"]
     # WinZip AES ZIP 统一走自研 Rust 内核：7z 的 -p 固定按 UTF-8 解释密码，无法按指定编码派生，
     # 且 WinZip AES 单成员解密需要分块并行；其他 ZIP（含旧式代码页、分卷、罕见压缩方式）交给 7-Zip。
     if _yz_format.is_zip(zpath) and _zip_has_aes_entries(zpath):

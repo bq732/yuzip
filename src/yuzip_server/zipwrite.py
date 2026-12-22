@@ -138,7 +138,7 @@ def _native_zip_write(job, out, prepared, level, password=None, total_bytes=0):
                         job, min(99, int(done_bytes[0] * 100 / total_bytes)))
                 else:
                     _yz_core._job_bump_progress(job, int((idx + 1) * 100 / total))
-                full, name, is_dir, _dt, _dd, arc = prepared[idx]
+                _full, _name, is_dir, _dt, _dd, arc = prepared[idx]
                 if not is_dir:
                     _yz_core._job_log(job, arc)
             return 0

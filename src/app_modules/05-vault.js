@@ -237,6 +237,7 @@ function backupPassphrase(saving) {
     backupResolve = resolve;
     $('backup-title').textContent = saving ? '设置备份密码' : '输入备份密码';
     $('backup-hint').textContent = saving ? '至少 10 个字符，请妥善保存。' : '请输入导出密码库时设置的备份密码。';
+    $('backup-ok').textContent = saving ? '导出密码库' : '导入密码库';
     const input = $('backup-pass');
     input.value = '';
     input.placeholder = saving ? '至少 10 个字符' : '备份密码';

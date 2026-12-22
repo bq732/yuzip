@@ -145,7 +145,7 @@ async function openBrowser(target, startPath, multi, isDir) {
   );
   $('browse-hint').hidden = !browseMulti || browseDirOnly;
   $('browse-current-folder').hidden = !browseMulti;
-  $('browse-ok').textContent = browseMulti ? '确定' : '选择此路径';
+  $('browse-ok').textContent = browseMulti ? '添加所选' : '选择此路径';
   // 起点取首段路径的父目录，别整串按 / 切
   const first = target.value.split(/\r?\n|,\s*(?=\/vol\d+\/)/)[0].trim();
   browsePath = (startPath || (first ? first.split('/').slice(0, -1).join('/') : '') || (cfg && cfg.home) || '');

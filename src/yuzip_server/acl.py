@@ -212,7 +212,7 @@ def _allocated(path):
             return os.lstat(path).st_blocks * 512
         size = 0
         count = 0
-        for folder, dirs, files in os.walk(path):
+        for folder, _dirs, files in os.walk(path):
             count += len(files) + 1
             if count > 4096:
                 break

@@ -225,7 +225,7 @@ const pwdQueue = createCallbackQueue((item) => {
   $('pwd-input').placeholder = archiveMode ? '压缩密码' : '解压密码';
   $('pwd-desc').textContent = desc || (archiveMode ? '留空则不加密。'
     : (settingPwd ? '留空则不使用密码。' : '该压缩包已加密，请输入解压密码。'));
-  $('pwd-ok').textContent = archiveMode ? '应用' : '确定';
+  $('pwd-ok').textContent = archiveMode ? '应用密码' : '使用密码';
 
   // 复用弹窗时先收起清除键，下面按内容再决定是否显示
   const clearBtn = $('pwd-clear');

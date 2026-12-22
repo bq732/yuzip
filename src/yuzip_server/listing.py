@@ -337,7 +337,7 @@ def _load_entries(path, job=None, password_arg="", forced_type=""):
             raise ValueError("密码不支持包含换行符或回车，请修改密码后重试")
         stdin_data = raw + b"\n"
     args += ["--", path]
-    _rc, out, entries = _stream_listing(args, job, stdin_data)
+    _rc, _out, entries = _stream_listing(args, job, stdin_data)
     if not entries and _yz_format.is_zip(path):
         try:
             with _yz_splitstream.zip_open(path) as zf:

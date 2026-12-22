@@ -642,7 +642,7 @@ const pwdQueue = createCallbackQueue((item) => {
   $('pwd-input').placeholder = archiveMode ? '压缩密码' : '解压密码';
   $('pwd-desc').textContent = desc || (archiveMode ? '留空则不加密。'
     : (settingPwd ? '留空则不使用密码。' : '该压缩包已加密，请输入解压密码。'));
-  $('pwd-ok').textContent = archiveMode ? '应用' : '确定';
+  $('pwd-ok').textContent = archiveMode ? '应用密码' : '使用密码';
 
   // 复用弹窗时先收起清除键，下面按内容再决定是否显示
   const clearBtn = $('pwd-clear');
@@ -1059,6 +1059,7 @@ function backupPassphrase(saving) {
     backupResolve = resolve;
     $('backup-title').textContent = saving ? '设置备份密码' : '输入备份密码';
     $('backup-hint').textContent = saving ? '至少 10 个字符，请妥善保存。' : '请输入导出密码库时设置的备份密码。';
+    $('backup-ok').textContent = saving ? '导出密码库' : '导入密码库';
     const input = $('backup-pass');
     input.value = '';
     input.placeholder = saving ? '至少 10 个字符' : '备份密码';
@@ -2323,13 +2324,23 @@ const sourceStats = {};
 // /api/stat 单次≤200路径（core.py:67），超量400
 // 分批请求，避免超200时整批400、所有chip无大小
 const STAT_BATCH = 200;
+const STAT_CONCURRENCY = 4;
 async function statPaths(paths) {
-  const items = [];
-  for (let i = 0; i < paths.length; i += STAT_BATCH) {
-    const r = await api('/api/stat', 'POST', { paths: paths.slice(i, i + STAT_BATCH) });
-    items.push(...(r.items || []));
+  const batches = [];
+  for (let i = 0; i < paths.length; i += STAT_BATCH) batches.push(paths.slice(i, i + STAT_BATCH));
+  const results = new Array(batches.length);
+  let next = 0;
+  // 分批并发但保留顺序；服务端线程池有限，固定上限避免海量路径打满
+  async function worker() {
+    while (next < batches.length) {
+      const idx = next++;
+      const r = await api('/api/stat', 'POST', { paths: batches[idx] });
+      results[idx] = r.items || [];
+    }
   }
-  return items;
+  const workers = Math.min(STAT_CONCURRENCY, batches.length);
+  await Promise.all(Array.from({ length: workers }, worker));
+  return results.flat();
 }
 const srcStatGuard = createStaleGuard();
 // 多选写回也走此函数，否则 chip 显示不出大小
@@ -4599,7 +4610,7 @@ async function openBrowser(target, startPath, multi, isDir) {
   );
   $('browse-hint').hidden = !browseMulti || browseDirOnly;
   $('browse-current-folder').hidden = !browseMulti;
-  $('browse-ok').textContent = browseMulti ? '确定' : '选择此路径';
+  $('browse-ok').textContent = browseMulti ? '添加所选' : '选择此路径';
   // 起点取首段路径的父目录，别整串按 / 切
   const first = target.value.split(/\r?\n|,\s*(?=\/vol\d+\/)/)[0].trim();
   browsePath = (startPath || (first ? first.split('/').slice(0, -1).join('/') : '') || (cfg && cfg.home) || '');
