@@ -26,7 +26,9 @@ async function loadSourceStats() {
       if (it.path) sourceStats[it.path] = it;
     });
     renderSources();
-  } catch (e) {  }
+  } catch (e) {
+    if (srcStatGuard.isCurrent(seq)) toast('无法读取文件大小：' + e.message);
+  }
 }
 
 
