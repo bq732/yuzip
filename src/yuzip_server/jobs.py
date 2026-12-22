@@ -205,6 +205,9 @@ def job_view(jid, uid=None, compact=False):
         return {
             **_job_summary(job),
             "done": job["done"], "ok": job["ok"], "progress": job["progress"],
+            "speedMBps": (0.0 if job["done"] or not job.get("_speed_bps")
+                          or time.monotonic() - job.get("_speed_t", 0) > 3.0
+                          else round(job["_speed_bps"] / 1048576.0, 1)),
             "stage": job.get("stage", ""),
             "runSeconds": job.get("runSeconds"),
             "timings": None if compact else dict(job.get("_timings", {})),
@@ -227,14 +230,54 @@ def job_view(jid, uid=None, compact=False):
             "path": ((job.get("params") or {}).get("path") or ""),
         }
 
-def list_jobs(uid=None, compact=False):
-    """当前用户保留任务的快照，最新的在前，供监控面板使用。"""
+def _list_jobs(uid=None, compact=False, limit=None):
     with _yz_core.JOBS_LOCK:
-        ids = [jid for jid, j in _yz_core.JOBS.items() if j.get("uid") in (None, str(uid))]
+        owned = [(jid, job) for jid, job in _yz_core.JOBS.items()
+                 if job.get("uid") in (None, str(uid))]
+        if compact and limit is not None:
+            active = []
+            history = []
+            for jid, job in owned:
+                item = (jid, job.get("started", 0))
+                if not job.get("done") or not _clearable(job):
+                    active.append(item)
+                else:
+                    history.append(item)
+            active.sort(key=lambda item: item[1], reverse=True)
+            history.sort(key=lambda item: item[1], reverse=True)
+            more = len(history) > limit
+            ids = [jid for jid, _ in active] + [jid for jid, _ in history[:limit]]
+        else:
+            ids = [jid for jid, _ in owned]
+            more = False
     views = [job_view(jid, uid, compact) for jid in ids]
     views = [v for v in views if v]
-    views.sort(key=lambda v: v.get("started", 0), reverse=True)
-    return views
+    if not (compact and limit is not None):
+        views.sort(key=lambda v: v.get("started", 0), reverse=True)
+    return views, more
+
+
+def list_jobs(uid=None, compact=False, limit=None):
+    """当前用户保留任务的快照，最新的在前，供监控面板使用。"""
+    return _list_jobs(uid, compact, limit)[0]
+
+
+def list_jobs_page(uid=None, compact=False, limit=40):
+    """分页返回任务快照与是否还有更多历史记录，避免为被截断的历史任务构造完整视图。"""
+    return _list_jobs(uid, compact, limit)
+
+
+def job_batches(uid=None):
+    """统计当前用户全部任务的批次进度，不受历史任务分页上限影响。"""
+    with _yz_core.JOBS_LOCK:
+        batches = {}
+        for job in _yz_core.JOBS.values():
+            if job.get("uid") not in (None, str(uid)) or not job.get("batchId"):
+                continue
+            batch = batches.setdefault(job["batchId"], {"total": 0, "done": 0})
+            batch["total"] += 1
+            batch["done"] += int(job.get("done") and _job_state(job) != "settling")
+        return batches
 
 def worker(jid, fn, params):
     with _yz_core.JOBS_LOCK:

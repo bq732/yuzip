@@ -66,10 +66,10 @@ def smoke(package):
             assert get("browse-roots")["browseRoots"] == get("config")["browseRoots"]
             assert request("/", headers=f"If-None-Match: {tag}\r\n")[0] == 304
             assert page("1001") == (tag, refs, version)
-            (root / "var/settings-1000.json").write_text('{"uiStyle":"glass","autoStartFromOpen":true}')
+            (root / "var/settings-1000.json").write_text('{"navStyle":"flat","autoStartFromOpen":true}')
             assert page() == (tag, refs, version)
             cfg = get("config?startup=1")
-            assert cfg["settings"]["uiStyle"] == "glass" and cfg["settings"]["autoStartFromOpen"]
+            assert cfg["settings"]["autoStartFromOpen"] and "navStyle" not in cfg["settings"]
             assert not get("config?startup=1", "1001")["settings"]["autoStartFromOpen"]
             assert request("/api/config?startup=1", "invalid")[0] == 401
             assert request("/app/com-yu-yuzip/?path=%2Fvol1%2Ftest.zip")[1]["ETag"] == tag

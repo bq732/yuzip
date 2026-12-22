@@ -240,7 +240,7 @@ const path = require('node:path');
             items:vaultDb.map(({id,label,encoding}) => ({id,label,encoding}))}});
         }
         if (name === 'api/settings') {
-          for (const key of ['navStyle','uiStyle']) assert(!(key in r.request().postDataJSON()));
+          assert(!('navStyle' in r.request().postDataJSON()) && !('uiStyle' in r.request().postDataJSON()));
           Object.assign(settings,r.request().postDataJSON());
           obj.settings = settings;
         }
@@ -388,25 +388,19 @@ const path = require('node:path');
       requestAnimationFrame(function sample() {
         const btn = document.getElementById('theme-toggle');
         if (!btn?.getClientRects().length) return requestAnimationFrame(sample);
-        const {theme, navStyle, uiStyle} = document.documentElement.dataset;
-        window.firstFrame = [theme, navStyle, uiStyle, btn.dataset.style];
+        window.firstFrame = [document.documentElement.dataset.theme];
       });
     });
     const initial = async expected => {
       await page.waitForFunction(() => !!window.firstFrame);
-      assert.deepEqual(await page.evaluate(() => window.firstFrame),expected);
+      assert.deepEqual(await page.evaluate(() => window.firstFrame),[expected]);
     };
-    settings.uiStyle = 'glass';
     let releaseConfig;
     configGate = new Promise(resolve => { releaseConfig = resolve; });
     await gotoUrl('http://yuzip.test/index.html?startup&mobileHost=1');
     await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
-    await initial(['dark','flat','flat','flat']);
+    await initial('dark');
     assert(await page.locator('#panel-extract[inert]').count());
-    await page.click('#tab-settings');
-    await page.click('.appearance .fold');
-    assert.match(await page.innerText('#appearance-note'),/当前浏览器.*其他浏览器或设备/);
-    await page.click('#pref-navStyle button[data-value="glass"]');
     releaseConfig();
     configGate = null;
     await page.waitForSelector('#config-status',{state:'hidden'});
@@ -415,25 +409,20 @@ const path = require('node:path');
     assert.equal(await page.textContent('#grant-count'),'1 个已授权目录');
     await page.waitForFunction(() => document.getElementById('vault-count').textContent === '1 / 200');
     assert.equal(await page.locator('#vault-list .vault-row').count(),1);
-    assert.equal(await page.getAttribute('html','data-nav-style'),'glass');
-    assert.equal(await page.getAttribute('html','data-ui-style'),'glass');
-    assert(await page.isVisible('#pref-uiStyle'));
-    await page.click('#pref-navStyle button[data-value="flat"]');
-    await page.click('.appearance .fold');
+    await page.click('#tab-settings');
+    assert.equal(await page.locator('.appearance').count(),0);
     await page.setViewportSize({width:1280,height:800});
     await gotoUrl('http://yuzip.test/index.html?startup&slowHost');
-    await page.waitForFunction(() => window.reads?.length && document.documentElement.dataset.uiStyle === 'glass');
-    await initial(['dark','flat','glass','flat']);
+    await page.waitForFunction(() => window.reads?.length);
+    await initial('dark');
     await page.evaluate(() => {
       window.change('dark');
       window.reads.forEach(resolve => resolve({theme:'light'}));
     });
     assert.equal(await page.getAttribute('html','data-theme'),'dark');
     await page.evaluate(() => localStorage.setItem('com.yu.yuzip.theme','dark'));
-    settings.navStyle = 'glass';
-    settings.uiStyle = 'flat';
     await gotoUrl('http://yuzip.test/index.html?startup&slowHost');
-    await initial(['dark','flat','glass','flat']);
+    await initial('dark');
     assert.equal(await page.evaluate(() => window.themeReads || 0),0);
     await page.evaluate(() => localStorage.removeItem('com.yu.yuzip.theme'));
     // 模块下载期间采样真正的 iframe 画布。透明 CSS 在内外 color-scheme 不同时仍可能被补成黑白底。
@@ -466,10 +455,9 @@ const path = require('node:path');
     moduleGate = null;
     await page.frame({name:'app'}).waitForFunction(() => !!window.firstFrame);
     // 宿主与固定主题相反。分别暂停样式、主模块，核对实际画布而非只看 data-theme。
-    for (const [theme, style, rgb, scriptFirst] of [
-      ['light','flat',[244,246,250]], ['dark','flat',[11,18,32]],
-      ['light','glass',[230,240,255]], ['dark','glass',[11,20,40]],
-      ['dark','flat',[11,18,32],true]
+    for (const [theme, rgb, scriptFirst] of [
+      ['light',[230,240,255]], ['dark',[11,20,40]],
+      ['dark',[11,20,40],true]
     ]) {
       let releaseStyle;
       styleGate = new Promise(resolve => { releaseStyle = resolve; });
@@ -478,12 +466,11 @@ const path = require('node:path');
         const darkHost = theme === 'light';
         await page.emulateMedia({colorScheme:darkHost ? 'dark' : 'light'});
         await gotoUrl('http://yuzip.test/host.html?' + (darkHost ? 'dark&darkScheme' : 'light'));
-        await page.evaluate(([theme,style]) => {
+        await page.evaluate(theme => {
           localStorage.setItem('com.yu.yuzip.theme',theme);
-          localStorage.setItem('com.yu.yuzip.uiStyle',style);
           const frame = document.querySelector('iframe');
           frame.src = frame.dataset.src;
-        },[theme,style]);
+        },theme);
         await page.waitForFunction(() => !!document.querySelector('iframe').contentDocument?.querySelector('link[rel=stylesheet]'));
         if (scriptFirst) {
           const downloaded = page.waitForResponse(response => response.url().includes('/app.js?held='));
@@ -491,7 +478,7 @@ const path = require('node:path');
           await (await downloaded).finished();
         }
         await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-        assert.deepEqual(await startupPixel(),rgb,theme + '/' + style + ' 样式下载时露出了飞牛背景');
+        assert.deepEqual(await startupPixel(),rgb,theme + ' 样式下载时露出了飞牛背景');
         assert.equal(await page.frame({name:'app'}).getAttribute('html','data-starting'),'frame');
         releaseStyle();
         await page.waitForFunction(() => !!document.querySelector('iframe').contentDocument?.querySelector('link[rel=stylesheet]')?.sheet);
@@ -511,7 +498,6 @@ const path = require('node:path');
     }
     await page.evaluate(() => {
       localStorage.removeItem('com.yu.yuzip.theme');
-      localStorage.setItem('com.yu.yuzip.uiStyle','glass');
     });
     console.log('PASS fixed themes over opposite host backgrounds while CSS and JS are loading');
     for (const theme of ['light','light','dark','dark']) {
@@ -523,7 +509,7 @@ const path = require('node:path');
       await app.waitForFunction(() => window.reads?.length);
       assert(await app.isVisible('#theme-toggle'), '等待飞牛主题时应能操作界面');
       await app.waitForFunction(() => !!window.firstFrame);
-      assert.deepEqual(await app.evaluate(() => window.firstFrame),[theme,'flat','glass','glass']);
+      assert.deepEqual(await app.evaluate(() => window.firstFrame),[theme]);
       assert.equal(await app.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme')),previous);
       await app.evaluate(theme => window.reads.forEach(resolve => resolve({theme})),theme);
       assert.equal(await app.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme')),theme);
@@ -607,7 +593,7 @@ const path = require('node:path');
       assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme),cached);
       releaseModule();
       moduleGate = null;
-      await initial([cached,'flat','glass','glass']);
+      await initial(cached);
       await page.evaluate(theme => window.reads.forEach(resolve => resolve({theme})),actual);
       await page.waitForFunction(theme => document.documentElement.dataset.theme === theme,actual);
       assert.equal(await page.evaluate(() => localStorage.getItem('com.yu.yuzip.hostTheme')),actual);
@@ -643,14 +629,13 @@ const path = require('node:path');
     const frame = page.frame({name:'app'});
     await frame.waitForFunction(() => window.reads?.length);
     await frame.waitForFunction(() => !!window.firstFrame);
-    assert.deepEqual(await frame.evaluate(() => window.firstFrame),['dark','flat','glass','glass']);
+    assert.deepEqual(await frame.evaluate(() => window.firstFrame),['dark']);
     await frame.evaluate(() => window.reads.forEach(resolve => resolve({theme:'light'})));
     await frame.waitForFunction(() => document.documentElement.dataset.theme === 'light');
     // 真正采样 iframe 右侧像素，透明预留区会漏出宿主页的红色背景。
     await page.setViewportSize({width:960,height:900});
     await frame.click('#tab-tasks');
-    for (const ui of ['flat','glass']) {
-      await frame.evaluate(style => { document.documentElement.dataset.uiStyle = style; }, ui);
+    {
       const shot = (await page.screenshot({clip:{x:957,y:400,width:3,height:64}})).toString('base64');
       const leaks = await page.evaluate(async encoded => {
         const img = new Image();
@@ -661,28 +646,22 @@ const path = require('node:path');
         const data = ctx.getImageData(0,0,3,64).data;
         return data.some((v,i) => i%4 === 0 && v > 230 && data[i+1] < 30 && data[i+2] < 100);
       },shot);
-      assert.equal(leaks,false,'预留区域露出宿主背景 ' + ui);
+      assert.equal(leaks,false,'预留区域露出宿主背景');
     }
     failConfig = true;
     const readsBefore = [configReads,rootReads];
     await gotoUrl('http://yuzip.test/index.html?startup&noHost');
-    await initial(['light','flat','glass','flat']);
+    await initial('light');
     await page.waitForSelector('#config-retry:visible');
     assert(await page.locator('#panel-extract[inert]').count());
     failConfig = false;
-    settings.navStyle = 'glass';
-    settings.uiStyle = 'flat';
     settings.foldedSettings = 24;
     await page.click('#config-retry');
     await page.waitForSelector('#panel-extract:not([inert])');
     assert.deepEqual([configReads,rootReads],[readsBefore[0]+2,readsBefore[1]]);
-    assert.equal(await page.getAttribute('html','data-ui-style'),'glass');
-    assert.equal(await page.getAttribute('html','data-nav-style'),'flat');
     await page.evaluate(() => localStorage.clear());
-    delete settings.navStyle;
-    delete settings.uiStyle;
     await page.setViewportSize({width:390,height:844});
-    console.log('PASS static first frame, slow/failed config, retry, migration, browser styles, theme and iframe gutter');
+    console.log('PASS static first frame, slow/failed config, retry, theme and iframe gutter');
     await gotoUrl('http://yuzip.test/index.html',{waitUntil:'networkidle'});
     const mode = () => page.locator('html').getAttribute('data-theme');
     assert.equal(await mode(),'dark');
@@ -711,11 +690,11 @@ const path = require('node:path');
     // 保留 Chromium 的传统滚动条，比较短任务页和长设置页的布局。
     for (const width of [1366,960,641,390]) {
       await page.setViewportSize({width,height:940});
-      // WebKit 改窗口后可能在两个动画帧之后仍沿用旧的 vw。等扁平导航适配新视口，
+      // WebKit 改窗口后可能在两个动画帧之后仍沿用旧的 vw。等胶囊导航适配新视口，
       // 然后在同一次 evaluate 内连续切页，仍逐项精确比较每次切页后的几何位置。
       await page.waitForFunction(w => innerWidth === w &&
         Math.abs(document.querySelector('.tabs').getBoundingClientRect().width -
-          (w > 640 ? Math.min(360, w / 2) : w)) < 1, width);
+          (w > 640 ? Math.min(460, Math.max(360, w * .38)) : Math.min(w - 24, 430))) < 1, width);
       const positions = await page.evaluate(() => ['extract','settings','extract'].map(tab => {
         document.getElementById('tab-' + tab).click();
         const geometry = ['.tabs','main','#theme-toggle'].flatMap(selector => {
@@ -734,25 +713,14 @@ const path = require('node:path');
     await page.waitForFunction(() => document.body.scrollTop === 0);
     console.log('PASS stable navigation and content across short and scrolling tabs');
     await page.click('#tab-settings');
-    assert.equal(await page.locator('#panel-settings .fold').count(),6);
+    assert.equal(await page.locator('#panel-settings .fold').count(),5);
     assert.equal(await page.locator('.card.folded').count(),2);
     await page.click('.defaults .fold');
-    await page.click('.appearance .fold');
-    const themeButton = new Map();
-    const appearance = () => page.evaluate(() => {
-      const nav = getComputedStyle(document.querySelector('.tabs'), '::before');
-      const card = getComputedStyle(document.querySelector('.appearance'));
-      return [nav.content !== 'none', card.backgroundImage !== 'none'];
-    });
-    assert.deepEqual(await appearance(), [false,false]);
-    // 外观风格用分段按钮直接切换，不再使用原生下拉。
-    assert.equal(await page.locator('.appearance select').count(),0);
-    assert.equal(await page.getAttribute('#pref-navStyle button[data-value="flat"]','aria-pressed'),'true');
-    assert.equal(await page.getAttribute('#pref-uiStyle button[data-value="flat"]','aria-pressed'),'true');
+    assert.equal(await page.locator('.appearance').count(),0);
     // 自动尝试密码提示不再写死密码库按 UTF-8 尝试。
     assert.doesNotMatch(await page.innerText('#panel-settings'),/密码库里的密码按 UTF-8 尝试/);
     assert.match(await page.innerText('#panel-settings'),/密码库里的密码按各自保存的编码尝试/);
-    // 浅色扁平风格主按钮悬浮保持蓝底白字，不能变白。
+    // 主按钮悬浮保持蓝底白字，不能变白。
     await page.hover('#btn-vault-add');
     const primaryHover = await page.locator('#btn-vault-add').evaluate(el => {
       const cs = getComputedStyle(el);
@@ -762,81 +730,37 @@ const path = require('node:path');
     assert(primaryHover.lum < 180,'主按钮悬浮不应变白：' + JSON.stringify(primaryHover));
     assert.equal(primaryHover.color,'rgb(255, 255, 255)');
     await page.mouse.move(1,1);
-    for (const [nav,ui] of [['glass','flat'],['glass','glass'],['flat','glass'],['flat','flat']]) {
-      await page.click(`#pref-navStyle button[data-value="${nav}"]`);
-      await page.click(`#pref-uiStyle button[data-value="${ui}"]`);
-      await page.waitForFunction(() => document.querySelector('#appearance-state').textContent.includes('已保存在此浏览器'));
-      for (const theme of ['light','dark']) {
-        await page.mouse.move(1,1);
-        await page.evaluate(theme => window.change(theme),theme);
-        for (const width of [320,390,640,641,768,1366]) {
-          await page.setViewportSize({width,height:800});
-          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-          assert.deepEqual(await appearance(),[nav === 'glass',ui === 'glass']);
-          const topbarFrame = await page.evaluate(() => {
-            const tb = document.querySelector('.topbar');
-            const pseudo = getComputedStyle(tb, '::before');
-            const cs = getComputedStyle(tb);
-            return {content: pseudo.content, image: pseudo.backgroundImage,
-              bg: cs.backgroundColor, filter: cs.backdropFilter || cs.webkitBackdropFilter};
-          });
-          if (nav === 'flat' && ui === 'glass') {
-            assert.equal(topbarFrame.content,'none','玻璃整体+扁平导航不应有顶栏伪元素背景框');
-            assert.equal(topbarFrame.bg,'rgba(0, 0, 0, 0)','玻璃整体+扁平导航顶栏应透明');
-            assert(!topbarFrame.filter || topbarFrame.filter === 'none','顶栏不应有模糊滤镜');
-          }
-          const button = await page.evaluate(() => {
-            const style = getComputedStyle(document.querySelector('#theme-toggle'));
-            return [style.borderRadius,style.color,style.backgroundColor,style.backgroundImage,
-              getComputedStyle(document.querySelector('#theme-toggle svg')).color];
-          });
-          const buttonStyle = width <= 640 ? ui : nav;
-          const key = buttonStyle + theme + width;
-          if (themeButton.has(key)) assert.deepEqual(button,themeButton.get(key),'主题按钮不应混入另一项风格');
-          themeButton.set(key,button);
-          assert.equal(button[0],buttonStyle === 'glass' ? '28px' : '8px');
-          assert.equal(button[3] !== 'none',buttonStyle === 'glass');
-          if (theme === 'dark' && buttonStyle === 'glass') {
-            assert.equal(button[1],'rgb(240, 246, 255)');
-            assert.equal(button[4],'rgb(179, 215, 255)');
-          }
-          const geom = await page.evaluate(() => {
-            const bar = document.querySelector('.tabs').getBoundingClientRect();
-            const toggle = document.querySelector('#theme-toggle').getBoundingClientRect();
-            return [document.body.scrollWidth <= document.body.clientWidth && document.documentElement.scrollWidth <= innerWidth,
-              innerWidth <= 640 ? bar.top > toggle.bottom : bar.right <= toggle.left,
-              innerWidth > 640 || bar.width === innerWidth];
-          });
-          assert.deepEqual(geom,[true,true,width > 640 || nav === 'flat'],[width,theme,nav,ui].join(' '));
+    for (const theme of ['light','dark']) {
+      await page.mouse.move(1,1);
+      await page.evaluate(theme => window.change(theme),theme);
+      for (const width of [320,390,640,641,768,1366]) {
+        await page.setViewportSize({width,height:800});
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        const button = await page.evaluate(() => {
+          const style = getComputedStyle(document.querySelector('#theme-toggle'));
+          return [style.borderRadius,style.color,style.backgroundImage,
+            getComputedStyle(document.querySelector('#theme-toggle svg')).color];
+        });
+        assert.equal(button[0],'28px');
+        assert(button[2] !== 'none');
+        if (theme === 'dark') {
+          assert.equal(button[1],'rgb(240, 246, 255)');
+          assert.equal(button[3],'rgb(179, 215, 255)');
         }
+        const geom = await page.evaluate(() => {
+          const bar = document.querySelector('.tabs').getBoundingClientRect();
+          const toggle = document.querySelector('#theme-toggle').getBoundingClientRect();
+          return [document.body.scrollWidth <= document.body.clientWidth && document.documentElement.scrollWidth <= innerWidth,
+            innerWidth <= 640 ? bar.top > toggle.bottom : bar.right <= toggle.left,
+            innerWidth > 640 || Math.abs(bar.width - Math.min(innerWidth - 24,430)) < 1];
+        });
+        assert.deepEqual(geom,[true,true,true],[width,theme].join(' '));
       }
     }
-    await page.click('#pref-navStyle button[data-value="glass"]');
-    await page.waitForFunction(() => document.querySelector('#appearance-state').textContent.includes('已保存在此浏览器'));
-    await reloadPage({waitUntil:'networkidle'});
-    assert.deepEqual(await appearance(),[true,false]);
-    await page.click('#tab-settings');
-    await page.evaluate(() => {
-      window.saveItem = Storage.prototype.setItem;
-      Storage.prototype.setItem = function(key,value) {
-        if (key === 'com.yu.yuzip.uiStyle') throw Error('storage unavailable');
-        return window.saveItem.call(this,key,value);
-      };
-    });
-    await page.click('#pref-uiStyle button[data-value="glass"]');
-    await page.waitForFunction(() => document.querySelector('#appearance-state').textContent.includes('失败'));
-    assert.deepEqual(await appearance(),[true,true]);
-    await page.evaluate(() => { Storage.prototype.setItem = window.saveItem; });
-    await page.click('.appearance .fold');
-    assert(await page.isVisible('#retry-uiStyle'));
-    await page.click('#retry-uiStyle');
-    await page.click('.appearance .fold');
-    await page.waitForFunction(() => document.querySelector('#appearance-state').textContent.includes('已保存在此浏览器'));
     await page.selectOption('#pref-defaultFormat','zip');
     await page.waitForFunction(() => document.querySelector('#defaults-state').textContent.includes('已保存'));
     await page.locator('#panel-settings .fold').evaluateAll(buttons => buttons.forEach(b=>b.click()));
     assert.match(await page.textContent('.defaults .fold-summary'),/ZIP/);
-    assert.match(await page.textContent('.appearance .fold-summary'),/导航栏 液体玻璃 · 界面 液体玻璃/);
     assert(await page.isHidden('#pref-defaultPolicy'));
     for (const width of [320,360,390,430,640,641,768,1024,1366]) {
       await page.setViewportSize({width,height:800});
@@ -845,7 +769,7 @@ const path = require('node:path');
         rows:new Set([...document.querySelectorAll('.tab')].map(t=>t.offsetTop)).size,
         hints:[...document.querySelectorAll('#panel-settings .card-head small')].filter(el=>el.offsetHeight).length
       }));
-      assert.deepEqual(geometry,{overflow:0,rows:1,hints:6},'folded settings at '+width+' '+JSON.stringify(geometry));
+      assert.deepEqual(geometry,{overflow:0,rows:1,hints:5},'folded settings at '+width+' '+JSON.stringify(geometry));
     }
     await page.click('.defaults .fold');
     assert(await page.isVisible('#pref-defaultPolicy'));
@@ -1757,7 +1681,7 @@ const path = require('node:path');
     console.log('PASS vault time labels, remark input, own confirm, toggle icons and Enter stability');
 
     assert.deepEqual(errors,[]);
-    console.log('PASS four appearance combinations, reload, failed save, fnOS theme, cancel, vault, settings, 9 widths, keep original, 30k tree, paged search, selection, overwrite preview, recovery and mobile theme without event bus');
+    console.log('PASS glass theme layouts, fnOS theme, cancel, vault, settings, 9 widths, keep original, 30k tree, paged search, selection, overwrite preview, recovery and mobile theme without event bus');
   } finally {
     await browser.close();
   }

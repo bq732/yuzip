@@ -1,5 +1,6 @@
 # —— 职责：密码库与临时产物：密钥重建、加解密、落盘与日志清理 ——
 import base64
+import copy
 import hashlib
 import hmac
 import json
@@ -283,23 +284,40 @@ def _flush_vault_hits():
             _yz_http_helpers.log("无法保存密码库使用统计")
 
 
+_VAULT_CACHE = {"sig": None, "data": None}
+
+def _vault_file_sig():
+    try:
+        st = os.stat(VAULT_FILE)
+        return (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
+    except OSError:
+        return None
+
 def _vault_load():
     """读库并把密码解成明文，兼容旧版未加密的条目。"""
-    try:
-        with open(VAULT_FILE, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    for items in data.values():
-        if not isinstance(items, list):
-            continue
-        for it in items:
-            if isinstance(it, dict) and "password" in it:
-                it["password"] = _vault_dec(it["password"])
-                it["encoding"] = vault_entry_encoding(it)
-    _vault_migrate_labels(data)
+    sig = _vault_file_sig()
+    cached = _VAULT_CACHE.get("data") if sig is not None and _VAULT_CACHE.get("sig") == sig else None
+    if cached is not None:
+        data = copy.deepcopy(cached)
+    else:
+        try:
+            with open(VAULT_FILE, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        for items in data.values():
+            if not isinstance(items, list):
+                continue
+            for it in items:
+                if isinstance(it, dict) and "password" in it:
+                    it["password"] = _vault_dec(it["password"])
+                    it["encoding"] = vault_entry_encoding(it)
+        _vault_migrate_labels(data)
+        if sig is not None:
+            _VAULT_CACHE["sig"] = sig
+            _VAULT_CACHE["data"] = copy.deepcopy(data)
     for owner, items in data.items():
         if not isinstance(items, list):
             continue
@@ -335,6 +353,8 @@ def _vault_save(data):
         json.dump(stored, fh, ensure_ascii=False, indent=2)
     os.replace(tmp, VAULT_FILE)
     _pending_hits.clear()
+    _VAULT_CACHE["sig"] = _vault_file_sig()
+    _VAULT_CACHE["data"] = copy.deepcopy(data)
     try:
         os.chmod(VAULT_FILE, 0o600)
     except OSError:

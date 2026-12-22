@@ -268,11 +268,12 @@ def _check_volume_set(parts, uid):
         raise ValueError("同名分卷序号冲突，已保留全部文件。请将不同组的外包分批解压")
     if len(parts) < 2 or numbers != list(range(1, len(parts) + 1)):
         raise ValueError("分卷不完整，已保留全部文件")
-    for _, identity in parts:
-        path = identity[0]
-        if (_yz_nested._original_identity(path) != identity or os.path.islink(path)
-                or _yz_acl.acl_denied(path, uid, "read")):
-            raise ValueError("分卷已改变或没有读取权限")
+    with _yz_acl.fresh_scope():
+        for _, identity in parts:
+            path = identity[0]
+            if (_yz_nested._original_identity(path) != identity or os.path.islink(path)
+                    or _yz_acl.acl_denied(path, uid, "read")):
+                raise ValueError("分卷已改变或没有读取权限")
     return [i[0] for _, i in parts]
 
 
@@ -312,15 +313,16 @@ def _cleanup_original_sources(sources, uid, job=None):
         else:
             return [], "原始压缩包已改变或没有删除权限，已保留"
         targets_map[jid] = (identity, targets)
-        for ident in targets:
-            path = ident[0] if isinstance(ident, tuple) and ident else ""
-            try:
-                if (not path or os.path.islink(path) or not os.path.isfile(path)
-                        or _yz_nested._original_identity(path) != ident
-                        or not _yz_acl.may_remove_original(path, uid)):
+        with _yz_acl.fresh_scope():
+            for ident in targets:
+                path = ident[0] if isinstance(ident, tuple) and ident else ""
+                try:
+                    if (not path or os.path.islink(path) or not os.path.isfile(path)
+                            or _yz_nested._original_identity(path) != ident
+                            or not _yz_acl.may_remove_original(path, uid)):
+                        return [], "原始压缩包已改变或没有删除权限，已保留"
+                except (OSError, ValueError):
                     return [], "原始压缩包已改变或没有删除权限，已保留"
-            except (OSError, ValueError):
-                return [], "原始压缩包已改变或没有删除权限，已保留"
     if not _begin_cleanup(job):
         return [], "已取消清理，已保留原始压缩包"
     removed = []
@@ -344,15 +346,16 @@ def _cleanup_volume_set(parts, uid, job):
         _check_volume_set(ordered, uid)
     except (ValueError, OSError):
         return False, 0
-    for _, identity in ordered:
-        path = identity[0]
-        try:
-            if (os.path.islink(path) or not os.path.isfile(path)
-                    or _yz_nested._original_identity(path) != identity
-                    or not _yz_acl.may_remove_original(path, uid)):
+    with _yz_acl.fresh_scope():
+        for _, identity in ordered:
+            path = identity[0]
+            try:
+                if (os.path.islink(path) or not os.path.isfile(path)
+                        or _yz_nested._original_identity(path) != identity
+                        or not _yz_acl.may_remove_original(path, uid)):
+                    return False, 0
+            except (OSError, ValueError):
                 return False, 0
-        except (OSError, ValueError):
-            return False, 0
     if not _begin_cleanup(job):
         return False, 0
     removed = 0

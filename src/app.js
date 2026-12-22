@@ -656,15 +656,15 @@ const pwdQueue = createCallbackQueue((item) => {
       : (prefill ? passwordEncodingValue(sessionPasswordEncoding) : '');
     const encDisabled = archiveMode ? !caps.passwordEncoding : false;
     setMuted(pwdEnc, encDisabled,
-      encDisabled ? '非 ZIP 格式的密码固定按 UTF-8 处理，无需选择编码' : '');
+      encDisabled ? '非 ZIP 固定使用 UTF-8' : '');
   }
   const pwdEncHint = $('pwd-encoding-hint');
   if (pwdEncHint) {
     pwdEncHint.textContent = !archiveMode
       ? '按打包时的编码选择，常见 GBK / UTF-8。'
       : caps.passwordEncoding
-        ? '自研 AES 写入器，密码必须使用创建压缩包时使用的编码。'
-        : '非 ZIP 格式的密码固定按 UTF-8 处理，无需选择编码。';
+        ? '密码须与创建压缩包时的编码一致。'
+        : '非 ZIP 格式固定使用 UTF-8。';
     pwdEncHint.hidden = !!(archiveMode && caps && !caps.passwordEncoding);
   }
 
@@ -2162,7 +2162,7 @@ function renderListing() {
     $('codepage').value = listing.guessedCodepage;
     toast(`检测到非 UTF-8 文件名，已按 ${listing.guessedCodepage.toUpperCase()} 还原`);
   } else if (listing.suggestCodepage && !$('codepage').value) {
-    toast('检测到乱码文件名，可在「文件名编码」里选择 GBK 后重新打开');
+    toast('文件名可能乱码，选「文件名编码」GBK 后重新打开');
   }
   $('tree-search').value = '';
   $('tree-only').checked = false;
@@ -2582,6 +2582,7 @@ async function pollDownloadStatus() {
     }
     if (result.revision !== downloadRevision) { renderDownloads(result); return; }
     downloadStatus = result;
+    syncDownloadRuleDetails(result.rules || []);
     scheduleDownloadPoll(result);
   } catch (e) {
     if (downloadStatus) {
@@ -2664,11 +2665,11 @@ function syncDownloadOptions() {
   $('download-carriers-row').hidden = !$('download-hidden').checked || !$('download-clean').checked;
   const warnings = [];
   if ((follow ? currentSettings().defaultPolicy : $('download-policy').value) === 'overwrite')
-    warnings.push('将自动覆盖输出目录中的同名文件。');
+    warnings.push('将覆盖输出目录中的同名文件。');
   if ($('download-delete').checked)
     warnings.push(fullDisk
-      ? '删除原包仅对拥有原包写入、删除和所在目录写入权限的下载生效；无权限的下载不会入队。'
-      : '需要原包写入、删除和所在目录写入权限。删除可能影响做种或后续校验。');
+      ? '删除原包需原包和所在目录的写权限；无权限的下载不会入队。'
+      : '删除可能影响做种或后续校验。');
   $('download-risk').hidden = !warnings.length;
   $('download-risk').textContent = warnings.join(' ');
 }
@@ -2763,6 +2764,53 @@ function hideDownloadLogin() {
   $('download-url').removeAttribute('href');
 }
 
+const downloadRuleRows = new Map();
+
+function downloadDetailLines(rule) {
+  const lines = [];
+  if (rule.checked) lines.push(['最近检查 ' + new Date(rule.checked * 1000).toLocaleString(), false]);
+  for (const line of String(rule.error || '').split('\n')) if (line) lines.push([line, true]);
+  for (const line of String(rule.summary || '').split('\n')) if (line) lines.push([line, false]);
+  for (const line of String(rule.last || '').split('\n')) if (line) lines.push([line, false]);
+  return lines;
+}
+
+function updateDownloadRowDetails(entry, rule) {
+  const lines = downloadDetailLines(rule);
+  const signature = JSON.stringify(lines);
+  if (entry.detailsSig === signature) return;
+  entry.detailsSig = signature;
+  entry.details.replaceChildren();
+  for (const [text, error] of lines) {
+    const line = document.createElement('div');
+    line.className = error ? 'download-detail download-error' : 'download-detail';
+    line.textContent = text;
+    entry.details.append(line);
+  }
+}
+
+function syncDownloadRuleDetails(rules) {
+  for (const rule of rules) {
+    const entry = downloadRuleRows.get(rule.id);
+    if (entry) updateDownloadRowDetails(entry, rule);
+  }
+}
+
+function createDownloadRuleRow() {
+  const row = document.createElement('article');
+  const title = document.createElement('strong');
+  const paths = document.createElement('p');
+  paths.className = 'download-path';
+  const prefs = document.createElement('p');
+  prefs.className = 'hint';
+  const details = document.createElement('div');
+  details.className = 'hint download-details';
+  const actions = document.createElement('div');
+  actions.className = 'path-row';
+  row.append(title, paths, prefs, details, actions);
+  return {row, title, paths, prefs, details, actions, detailsSig: '', actionsSig: ''};
+}
+
 function renderDownloads({connected, sessionSaved = connected, rules = [], providerErrors = {}, revision, loginError, checkInterval = 3, nextCheck = null, serverNow}) {
   downloadRevision = revision || 'initial';
   downloadProviderErrors = {...providerErrors};
@@ -2795,76 +2843,89 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
     : pending ? '等待检测' : loginError ? '请重新授权' : '未连接';
   if (!connected) $('download-form').hidden = true;
   const list = $('download-list');
-  list.replaceChildren();
+  let priority = $('download-priority-hint');
   if (rules.length > 1) {
-    const priority = document.createElement('p');
-    priority.className = 'hint download-priority-hint';
-    priority.id = 'download-priority-hint';
-    priority.textContent = '多个监控同时命中同一压缩包时，按下列顺序由排在最前的监控处理（仅提交一次）；可用「上移」「下移」调整优先级。';
-    list.append(priority);
+    if (!priority) {
+      priority = document.createElement('p');
+      priority.className = 'hint download-priority-hint';
+      priority.id = 'download-priority-hint';
+      priority.textContent = '多个监控命中同一文件时按列表顺序处理（仅提交一次）；可用「上移」「下移」调整。';
+      list.append(priority);
+    }
+  } else if (priority) {
+    priority.remove();
   }
+  const seedLabels = {keep:'BT 做种：解压并保留原包', skip:'BT 做种：等待做种完成后再处理', normal:'BT 做种：解压并按监控的删除原包设置'};
+  const seen = new Set();
+  const rows = [];
   for (const [ruleIndex, rule] of rules.entries()) {
-    const row = document.createElement('article');
-    const title = document.createElement('strong');
+    const key = rule.id || ('index-' + ruleIndex);
+    seen.add(key);
+    let entry = downloadRuleRows.get(key);
+    if (!entry) {
+      entry = createDownloadRuleRow();
+      downloadRuleRows.set(key, entry);
+    }
     const names = (rule.providers || []).map(p => downloadNames[p]).filter(Boolean).join(' + ');
     const scope = rule.source ? (rule.recursive ? '含子目录' : '仅本层') : '全盘下载';
-    title.textContent = [names, scope,
+    const titleText = [names, scope,
       rule.enabled ? (rule.error ? '检查失败' : connected ? '已启用' : '等待授权') : '已暂停'].join(' · ');
-    const paths = document.createElement('p');
-    paths.className = 'download-path';
-    paths.textContent = (rule.source
+    if (entry.title.textContent !== titleText) entry.title.textContent = titleText;
+    const pathsText = (rule.source
       ? rule.source + '\n→ '
       : '全部下载（仅处理有读写权限的目录）\n→ ') + (rule.dest || '各压缩包所在目录');
-    const prefs = document.createElement('p');
-    prefs.className = 'hint';
-    const seedLabels = {keep:'BT 做种：解压并保留原包', skip:'BT 做种：等待做种完成后再处理', normal:'BT 做种：解压并按监控的删除原包设置'};
-    prefs.textContent = [rule.followGlobal === false ? '独立设置' : '跟随全局设置',
+    if (entry.paths.textContent !== pathsText) entry.paths.textContent = pathsText;
+    const prefsText = [rule.followGlobal === false ? '独立设置' : '跟随全局设置',
       rule.deleteOriginal ? '成功后删除原包' : '保留原包',
       (rule.providers || []).includes('fnos') ? seedLabels[rule.seedPolicy || 'keep'] : ''
     ].filter(Boolean).join(' · ');
-    const details = document.createElement('div');
-    details.className = 'hint download-details';
-    const addDetail = (text, error) => {
-      if (!text) return;
-      const line = document.createElement('div');
-      line.className = error ? 'download-detail download-error' : 'download-detail';
-      line.textContent = text;
-      details.append(line);
-    };
-    if (rule.checked) addDetail('最近检查 ' + new Date(rule.checked * 1000).toLocaleString(), false);
-    for (const line of String(rule.error || '').split('\n')) addDetail(line, true);
-    for (const line of String(rule.summary || '').split('\n')) addDetail(line, false);
-    for (const line of String(rule.last || '').split('\n')) addDetail(line, false);
-    const actions = document.createElement('div');
-    actions.className = 'path-row';
-    function add(label, click, disabled = false, title = '') {
-      const b = document.createElement('button');
-      b.className = 'ghost';
-      b.textContent = label;
-      b.disabled = disabled;
-      if (title) b.title = title;
-      b.onclick = click;
-      actions.append(b);
+    if (entry.prefs.textContent !== prefsText) entry.prefs.textContent = prefsText;
+    updateDownloadRowDetails(entry, rule);
+    const stable = {...rule};
+    delete stable.checked; delete stable.error; delete stable.summary; delete stable.last;
+    const actionSig = JSON.stringify([connected, rules.length, ruleIndex, stable]);
+    if (entry.actionsSig !== actionSig) {
+      entry.actionsSig = actionSig;
+      entry.actions.replaceChildren();
+      function add(label, click, disabled = false, title = '') {
+        const b = document.createElement('button');
+        b.className = 'ghost';
+        b.textContent = label;
+        b.disabled = disabled;
+        if (title) b.title = title;
+        b.onclick = click;
+        entry.actions.append(b);
+      }
+      const run = action => refreshDownloads({action, id:rule.id},rule);
+      const scopeText = rule.source
+        ? '「' + rule.source + '」' + (rule.recursive ? '及子目录' : '')
+        : '全部下载目录';
+      if (connected && rule.enabled) add('立即检查', () => run('check'));
+      if (connected && rule.enabled) add('补查历史', () => run('history'));
+      if (connected) add('编辑', () => editDownload(rule));
+      if (connected && rules.length > 1) {
+        add('上移', () => refreshDownloads({action:'move', id:rule.id, direction:'up'}), ruleIndex === 0,
+          '提高优先级');
+        add('下移', () => refreshDownloads({action:'move', id:rule.id, direction:'down'}), ruleIndex === rules.length - 1,
+          '降低优先级');
+      }
+      if (connected || rule.enabled) add(rule.enabled ? '暂停' : '启用', () => run(rule.enabled ? 'pause' : 'resume'));
+      add('移除', () => showConfirm('移除对' + scopeText + '的监控？已提交的任务和文件不受影响。',
+        () => run('remove'), { title: '移除监控', action: '移除' }));
     }
-    const run = action => refreshDownloads({action, id:rule.id},rule);
-    const scopeText = rule.source
-      ? '「' + rule.source + '」' + (rule.recursive ? '及子目录' : '')
-      : '全部下载目录';
-    if (connected && rule.enabled) add('立即检查', () => run('check'));
-    if (connected && rule.enabled) add('补查历史', () => run('history'));
-    if (connected) add('编辑', () => editDownload(rule));
-    if (connected && rules.length > 1) {
-      add('上移', () => refreshDownloads({action:'move', id:rule.id, direction:'up'}), ruleIndex === 0,
-        '提高优先级：多个监控同时命中同一文件时，由列表靠前的监控处理');
-      add('下移', () => refreshDownloads({action:'move', id:rule.id, direction:'down'}), ruleIndex === rules.length - 1,
-        '降低优先级：多个监控同时命中同一文件时，由列表靠前的监控处理');
-    }
-    if (connected || rule.enabled) add(rule.enabled ? '暂停' : '启用', () => run(rule.enabled ? 'pause' : 'resume'));
-    add('移除', () => showConfirm('移除对' + scopeText + '的监控？已提交的任务和文件不受影响。',
-      () => run('remove'), { title: '移除监控', action: '移除' }));
-    row.append(title, paths, prefs, details, actions);
-    list.append(row);
+    rows.push(entry.row);
   }
+  for (const [key, entry] of [...downloadRuleRows]) {
+    if (!seen.has(key)) {
+      entry.row.remove();
+      downloadRuleRows.delete(key);
+    }
+  }
+  const desired = priority ? [priority, ...rows] : rows;
+  desired.forEach((node, index) => {
+    if (list.children[index] !== node) list.insertBefore(node, list.children[index] || null);
+  });
+  while (list.children.length > desired.length) list.lastElementChild.remove();
   scheduleDownloadPoll(downloadStatus);
 }
 
@@ -3028,7 +3089,7 @@ $('download-connect').onclick = () => {
   $('download-code').value = '';
   refreshDownloads({action:'connect',code});
 };
-$('download-logout').onclick = () => showConfirm('断开后停止查询所有下载器，保留监控配置。可在飞牛授权管理中撤销设备授权。',
+$('download-logout').onclick = () => showConfirm('断开后停止查询下载器，保留监控配置；可在飞牛授权管理中撤销设备授权。',
   () => refreshDownloads({action:'disconnect'}), { title: '断开下载联动', action: '断开' });
 
 // —— 职责：任务轮询、任务行渲染、启动任务 ——
@@ -3127,6 +3188,7 @@ function taskMetaText(j) {
   if (j.result?.nestedPartial) return '已解开 ' + (j.result.nestedCount || 0) + ' / ' + (j.result.nestedTotal || '—') + ' 个内层包';
   if (j.queued) return '等待执行名额';
   s += pct + '%';
+  if (!j.done && j.speedMBps > 0) s += ' · ' + j.speedMBps.toFixed(1) + ' MB/s';
   if (j.started) s += ' · 用时 ' + fmtElapsed(j.elapsed);
   if (j.batchId) s += ' · 批次 ' + j.batchId.slice(-5);
   return s;
@@ -3663,7 +3725,7 @@ function showSizeConfirm(id, message) {
   showConfirm(message || '该任务解压体积超过上限，是否继续解压？',
     () => resolveSizeConfirm(id, 'continued'), {
       title: '体积超限提醒', action: '继续解压', cancel: '取消解压',
-      hint: '继续解压将绕过体积上限，但压缩比异常与不安全路径仍会被拦截。超大文件可能占满磁盘，请确认空间充足。',
+      hint: '体积上限不再拦截，压缩比异常和不安全路径仍会拦截；请确认磁盘空间充足。',
       onCancel: () => resolveSizeConfirm(id, 'cancelled')
     });
 }
@@ -3973,7 +4035,7 @@ async function onBatchExtract() {
   
   const splits = paths.filter(looksLikeSplitVolume);
   if (splits.length) {
-    showAlert('无法批量解压', '检测到分卷包（' + splitNameHint(paths) + '）。分卷包不支持多选，请只选择单个 .001 头文件单独解压。');
+    showAlert('无法批量解压', '检测到分卷包（' + splitNameHint(paths) + '）。分卷包不支持多选，请单独选择 .001 头文件。');
     return;
   }
   // 缓存密码只对含该绑定的包有效，否则会串到无关包
@@ -4025,7 +4087,7 @@ async function onBatchExtract() {
     
     const backendSplits = (pre && pre.splitVolumes) || [];
     if (backendSplits.length) {
-      showAlert('无法批量解压', '预检发现分卷包（' + backendSplits.length + ' 个）。分卷包不支持多选，请只选择单个 .001 头文件单独解压。');
+      showAlert('无法批量解压', '预检发现分卷包（' + backendSplits.length + ' 个）。分卷包不支持多选，请单独选择 .001 头文件。');
       return;
     }
     const wrongList = (pre && pre.wrongPassword) || [];
@@ -4807,91 +4869,7 @@ function packSummary() {
 }
 $('panel-create').addEventListener('input',packSummary);
 $('panel-create').addEventListener('change',packSummary);
-// 桌面按钮在顶栏内，手机导航移到底部后，按钮留在内容区。
-const mobileNavigation = window.matchMedia?.('(max-width:640px)');
-function syncThemeButtonStyle() {
-  const styles = document.documentElement.dataset;
-  $('theme-toggle').dataset.style = (mobileNavigation?.matches ? styles.uiStyle : styles.navStyle) || 'flat';
-}
-if (mobileNavigation?.addEventListener) mobileNavigation.addEventListener('change', syncThemeButtonStyle);
-else mobileNavigation?.addListener?.(syncThemeButtonStyle);
 
-// 只迁移从未设置过的风格。慢响应不能覆盖用户在等待期间的选择。
-const appearanceKeys = ['navStyle', 'uiStyle'];
-const missingStyles = new Set();
-const appearanceLabels = {navStyle:'导航栏风格',uiStyle:'界面风格'};
-function normalizeStyle(value) {
-  return value === 'glass' ? 'glass' : 'flat';
-}
-// 分段按钮替代原生下拉：直接显示全部选项，点一次即生效，不依赖下拉展开状态。
-function syncStyleButtons(key, value) {
-  const group = $('pref-' + key);
-  if (!group) return;
-  const selected = normalizeStyle(value);
-  for (const btn of group.querySelectorAll('button[data-value]')) {
-    const on = btn.dataset.value === selected;
-    btn.setAttribute('aria-pressed', String(on));
-    btn.classList.toggle('active', on);
-  }
-}
-function applyStyle(key, value) {
-  const selected = normalizeStyle(value);
-  syncStyleButtons(key, selected);
-  document.documentElement.dataset[key] = selected;
-  syncThemeButtonStyle();
-  updateFoldSummaries();
-}
-function selectAppearance(key, value) {
-  const selected = normalizeStyle(value);
-  const state = $('appearance-state');
-  missingStyles.delete(key);
-  applyStyle(key, selected);
-  try {
-    localStorage.setItem('com.yu.yuzip.' + key, selected);
-    saveRetry(key);
-    state.textContent = '已保存在此浏览器';
-  } catch {
-    state.textContent = '保存失败，仅本次窗口生效';
-    // 恢复存储后点击重试：再次应用并尝试写入当前浏览器。
-    saveRetry(key, appearanceLabels[key], () => selectAppearance(key, selected));
-  }
-}
-function loadAppearance() {
-  for (const key of appearanceKeys) {
-    const group = $('pref-' + key);
-    const value = document.documentElement.dataset[key];
-    if (!value) missingStyles.add(key);
-    applyStyle(key, value);
-    for (const btn of group.querySelectorAll('button[data-value]')) {
-      btn.disabled = false;
-      btn.onclick = () => {
-        if (btn.getAttribute('aria-pressed') === 'true') return;
-        selectAppearance(key, btn.dataset.value);
-      };
-    }
-  }
-  window.addEventListener('storage', event => {
-    for (const key of appearanceKeys) {
-      if (event.key !== null && event.key !== 'com.yu.yuzip.' + key) continue;
-      missingStyles.delete(key);
-      saveRetry(key);
-      applyStyle(key, event.newValue);
-    }
-  });
-}
-function migrateAppearance(settings) {
-  for (const key of missingStyles) {
-    const storageKey = 'com.yu.yuzip.' + key;
-    let value = settings[key] === 'glass' ? 'glass' : 'flat';
-    try {
-      const saved = localStorage.getItem(storageKey);
-      if (saved === 'flat' || saved === 'glass') value = saved;
-      else localStorage.setItem(storageKey, value);
-    } catch { /* 禁用本地存储时继续使用本次窗口的外观。 */ }
-    applyStyle(key, value);
-  }
-  missingStyles.clear();
-}
 function loadDefaults() {
   const s = currentSettings();
   for (const [key, field] of [['defaultFormat','archive-fmt'],['defaultLevel','level'],['defaultPolicy','policy'],['defaultThreads','ex-threads']]) {
@@ -4927,8 +4905,7 @@ function loadDefaults() {
 }
 // 折叠摘要与保存状态分开，避免后台返回时覆盖摘要或展开后恢复旧状态。
 const foldControls = [];
-let appearanceToggled = false;
-// 现有五栏的折叠位已持久化，新增栏使用第 6 位，不随显示顺序变化。
+// 现有各栏的折叠位已持久化，新增栏使用下一个位，不随显示顺序变化。
 const settingCards = [...document.querySelectorAll('#panel-settings .card:not(.authorizations)'),
   document.querySelector('#panel-settings .authorizations')];
 function updateFoldSummaries() {
@@ -4936,13 +4913,7 @@ function updateFoldSummaries() {
   for (const card of settingCards) {
     if (!card.classList.contains('folded')) continue;
     const summary = card.querySelector('.fold-summary');
-    if (card.classList.contains('appearance')) {
-      const style = key => {
-        const btn = $('pref-' + key)?.querySelector('button[aria-pressed="true"]');
-        return btn ? btn.textContent : '';
-      };
-      summary.textContent = '导航栏 ' + style('navStyle') + ' · 界面 ' + style('uiStyle');
-    } else if (card.classList.contains('defaults')) {
+    if (card.classList.contains('defaults')) {
       summary.textContent = [...card.querySelectorAll('select')].map(el => {
         const text = el.selectedOptions[0]?.textContent || '';
         if (el.id === 'pref-defaultThreads') return '线程 ' + text;
@@ -4979,7 +4950,6 @@ for (const card of settingCards) {
   toggle.onclick = () => {
     setExpanded(card.classList.contains('folded'));
     if (cfg) persistFolds();
-    else if (card.classList.contains('appearance')) appearanceToggled = true;
     if (card.classList.contains('folded')) {
       if (card.querySelector('#vault-list')) maskVaultPasswords();
       updateFoldSummaries();
@@ -5030,10 +5000,7 @@ function retryPreference(key,control,value) {
 }
 function restoreFolds() {
   const mask = cfg?.settings?.foldedSettings ?? 24;
-  foldControls.forEach((apply,i) => {
-    if (!appearanceToggled || !settingCards[i].classList.contains('appearance')) apply(!(mask & (1 << i)));
-  });
-  if (cfg && appearanceToggled) persistFolds();
+  foldControls.forEach((apply,i) => apply(!(mask & (1 << i))));
   updateFoldSummaries();
 }
 let foldVersion = 0;
@@ -5081,9 +5048,8 @@ try {
   if (!lang.startsWith('zh')) document.title = 'YuZip';
 } catch (e) {  }
 
-// 外观可独立使用。业务控件只在本次网关配置通过校验、下拉和一次性选项就绪后解锁。
-const accountSections = document.querySelectorAll(
-  '#panel-extract, #panel-create, #panel-tasks, #panel-settings .card:not(.appearance)');
+// 业务控件只在本次网关配置通过校验、下拉和一次性选项就绪后解锁。
+const accountSections = document.querySelectorAll('#panel-extract, #panel-create, #panel-tasks, #panel-settings .card');
 function lockAccountSections(locked) {
   for (const section of accountSections) {
     section.toggleAttribute('inert', locked);
@@ -5113,7 +5079,6 @@ async function initializeAccount(request) {
     if (redirecting) return;
     if (error) throw Error(error);
     applyConfig(config);
-    migrateAppearance(cfg.settings);
     renderSettingsForm();
     resetOnceOptions();
     loadDefaults();
@@ -5130,9 +5095,12 @@ async function initializeAccount(request) {
   loadRecoveries(true);
   if (activeTab === 'settings') { loadVault(); loadAuthorizations(); }
   else if (!startupPath) {
-    // 打开前端即预热设置页的密码库与授权状态，首次进入设置页不再出现空列表、按钮禁用或卡片下移。
-    loadVault(true);
-    loadAuthorizations(true);
+    // 空闲时预热设置页的密码库与授权状态，避免与首屏文件列表、后台任务恢复抢占请求。
+    const preheat = () => {
+      if (activeTab !== 'settings') { loadVault(true); loadAuthorizations(true); }
+    };
+    if (window.requestIdleCallback) requestIdleCallback(preheat, {timeout: 1500});
+    else setTimeout(preheat, 200);
   }
   // 文件关联优先，避免恢复后台任务抢走焦点、打断仍在等待授权的打开操作。
   initFromUrl();
@@ -5146,7 +5114,6 @@ if (restoredTab) {
   startupPath = null;
   showTab(restoredTab);
 }
-loadAppearance();
 restoreFolds();
 renderSources();
 renderExtractChips();

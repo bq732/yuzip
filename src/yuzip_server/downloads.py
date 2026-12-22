@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 from . import acl, core, download_sources as sources, extract, format as formats, jobs, listing, pathutil, settings, splitstream
 
@@ -24,6 +25,9 @@ _MAX_PENDING_TRIES = 10
 _CHECK_INTERVAL = 3
 _CHECK_INTERVAL_MIN, _CHECK_INTERVAL_MAX = 1, 3600
 _DOWNLOAD_NEXT = {}
+_DOWNLOAD_ACTIVE = set()
+_DOWNLOAD_ACTIVE_LOCK = threading.Lock()
+_DOWNLOAD_POOL_SIZE = int(os.environ.get("YUZIP_DOWNLOAD_POOL_SIZE", "4"))
 _DOWNLOAD_BASELINE_ONCE = set()
 _DOWNLOAD_HISTORY = {}
 _HISTORY_TOKEN_TTL = 600
@@ -416,21 +420,22 @@ def verify_download(path, dest, uid, expected=None, remove=False):
             raise ValueError("分卷压缩包不完整，请手动检查") from None
         if not parts or len(parts) < 2 or os.path.realpath(parts[0]) != os.path.realpath(path):
             raise ValueError("分卷压缩包不完整，请手动检查")
-        for part in parts:
-            if pathutil.safe_path(part, must_exist=True) != part or os.path.islink(part):
-                raise ValueError("分卷文件指向链接")
-            pst = os.lstat(part)
-            if not stat.S_ISREG(pst.st_mode) or pst.st_nlink != 1:
-                raise ValueError("分卷文件不是独立的普通文件")
-            if not pst.st_size:
-                raise ValueError("分卷文件为空")
-            if acl._within_authorized(part, uid, "write") is False:
-                raise DownloadPermissionError("没有下载分卷读写权限")
-            if (acl.acl_denied(part, uid) or acl.check_acl(part, uid, fresh=True) is False
-                    or not os.access(part, os.R_OK)):
-                raise DownloadPermissionError("没有下载分卷读取权限")
-            if remove and not acl.may_remove_original(part, uid):
-                raise DownloadPermissionError("缺少分卷原包写入、删除或所在目录写入权限")
+        with acl.fresh_scope():
+            for part in parts:
+                if pathutil.safe_path(part, must_exist=True) != part or os.path.islink(part):
+                    raise ValueError("分卷文件指向链接")
+                pst = os.lstat(part)
+                if not stat.S_ISREG(pst.st_mode) or pst.st_nlink != 1:
+                    raise ValueError("分卷文件不是独立的普通文件")
+                if not pst.st_size:
+                    raise ValueError("分卷文件为空")
+                if acl._within_authorized(part, uid, "write") is False:
+                    raise DownloadPermissionError("没有下载分卷读写权限")
+                if (acl.acl_denied(part, uid) or acl.check_acl(part, uid, fresh=True) is False
+                        or not os.access(part, os.R_OK)):
+                    raise DownloadPermissionError("没有下载分卷读取权限")
+                if remove and not acl.may_remove_original(part, uid):
+                    raise DownloadPermissionError("缺少分卷原包写入、删除或所在目录写入权限")
         fmt = formats.detect_format(path)
         if not fmt or fmt == "iso":
             raise ValueError("未能按内容识别压缩包，请手动检查")
@@ -1044,6 +1049,14 @@ def _history_add(uid, state, rule, token, ids):
     return {"added": added, "already": already, "errors": _join_lines(errors)}
 
 
+def _view_signature(view):
+    """忽略每轮都会变化的 checked 与 nextCheck，避免无意义地刷新 revision。"""
+    rules = tuple(tuple((key, value) for key, value in item.items() if key != "checked")
+                  for item in view.get("rules", ()))
+    return (view.get("connected"), view.get("sessionSaved"), rules,
+            view.get("providerErrors"), view.get("loginError"), view.get("checkInterval"))
+
+
 def _download_view(uid, state):
     result = []
     for rule in state["rules"]:
@@ -1063,11 +1076,11 @@ def _download_view(uid, state):
             "checkInterval": _download_interval(state), "nextCheck": _DOWNLOAD_NEXT.get(uid)}
     with _DOWNLOAD_GUARD:
         previous = _DOWNLOAD_VIEWS.get(uid, {})
-        if all(previous.get(k) == v for k, v in view.items()):
-            view = previous
+        if previous and _view_signature(previous) == _view_signature(view):
+            view["revision"] = previous["revision"]
         else:
             view["revision"] = uuid.uuid4().hex
-            _DOWNLOAD_VIEWS[uid] = view
+        _DOWNLOAD_VIEWS[uid] = view
     return {**view, "serverNow": time.time()}
 
 
@@ -1271,40 +1284,54 @@ def download_action(uid, data):
         return _download_view(uid, state)
 
 
-def _download_loop():
+def _download_check_uid(uid):
     from . import http_helpers
-    while not _DOWNLOAD_STOP.is_set():
-        with _DOWNLOAD_GUARD:
-            users = list(_DOWNLOAD_USERS)
-        wake = 1.0
-        for uid in users:
-            if _DOWNLOAD_STOP.is_set():
+    try:
+        with _DOWNLOAD_LOCKS[int(uid) % len(_DOWNLOAD_LOCKS)]:
+            state = _load_downloads(uid)
+            if not (("providerErrors" in state or state.get("connected"))
+                    and any(r.get("enabled") for r in state.get("rules", []))):
+                _DOWNLOAD_NEXT.pop(uid, None)
                 return
-            due = _DOWNLOAD_NEXT.get(uid)
+            _download_check(uid, state, state["rules"])
+            interval = _download_interval(state)
+            _DOWNLOAD_NEXT[uid] = time.time() + interval
+            # 让界面按下一轮检查时间精确刷新，而不是跟随任务轮询的退避间隔。
+            _download_view(uid, state)
+    except Exception as exc:
+        interval = _download_interval({})
+        _DOWNLOAD_NEXT[uid] = time.time() + interval
+        http_helpers.log("download check failed (%s)" % type(exc).__name__)
+    finally:
+        with _DOWNLOAD_ACTIVE_LOCK:
+            _DOWNLOAD_ACTIVE.discard(uid)
+
+
+def _download_loop():
+    pool = ThreadPoolExecutor(max_workers=max(1, _DOWNLOAD_POOL_SIZE), thread_name_prefix="download-check")
+    try:
+        while not _DOWNLOAD_STOP.is_set():
+            with _DOWNLOAD_GUARD:
+                users = list(_DOWNLOAD_USERS)
+            wake = 1.0
             now = time.time()
-            if due is not None and now < due:
-                wake = min(wake, due - now)
-                continue
-            try:
-                with _DOWNLOAD_LOCKS[int(uid) % len(_DOWNLOAD_LOCKS)]:
-                    state = _load_downloads(uid)
-                    if not (("providerErrors" in state or state.get("connected"))
-                            and any(r.get("enabled") for r in state.get("rules", []))):
-                        _DOWNLOAD_NEXT.pop(uid, None)
+            for uid in users:
+                if _DOWNLOAD_STOP.is_set():
+                    return
+                with _DOWNLOAD_ACTIVE_LOCK:
+                    if uid in _DOWNLOAD_ACTIVE:
                         continue
-                    _download_check(uid, state, state["rules"])
-                    interval = _download_interval(state)
-                    _DOWNLOAD_NEXT[uid] = time.time() + interval
-                    # 让界面按下一轮检查时间精确刷新，而不是跟随任务轮询的退避间隔。
-                    _download_view(uid, state)
-                    wake = min(wake, interval)
-            except Exception as exc:
-                interval = _download_interval({})
-                _DOWNLOAD_NEXT[uid] = time.time() + interval
-                wake = min(wake, interval)
-                http_helpers.log("download check failed (%s)" % type(exc).__name__)
-        if _DOWNLOAD_STOP.wait(max(0.02, min(wake, 1.0))):
-            return
+                    due = _DOWNLOAD_NEXT.get(uid)
+                    if due is not None and now < due:
+                        wake = min(wake, due - now)
+                        continue
+                    _DOWNLOAD_ACTIVE.add(uid)
+                # 各账号的下载检查互相独立，放入线程池并发执行；同一账号仍由分片锁串行。
+                pool.submit(_download_check_uid, uid)
+            if _DOWNLOAD_STOP.wait(max(0.02, min(wake, 1.0))):
+                return
+    finally:
+        pool.shutdown(wait=False)
 
 
 def start_downloads():

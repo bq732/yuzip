@@ -105,53 +105,76 @@ def _merge_stage_into(source, final, overwrite, job, files, dirs):
                 created.append(directory)
             elif not os.path.isdir(directory):
                 raise ValueError("目标位置被同名文件占用：" + directory)
-        for dest, stamp in files.items():
-            if job.get("cancelled"):
-                raise RuntimeError("任务已取消")
-            src = os.path.join(source, os.path.relpath(dest, final))
-            _yz_pathutil.recheck_path(dest)
-            old = None
-            if os.path.lexists(dest):
-                if not overwrite:
-                    continue
-                if not os.path.isfile(dest):
-                    raise ValueError("目标位置被目录占用：" + dest)
-                if backup is None:
-                    backup = tempfile.mkdtemp(prefix=".yuzip-restore-", dir=os.path.dirname(final))
-                    record = open(os.path.join(backup, "restore.jsonl"), "x", encoding="utf-8")
-                    recovery = _open_recovery(backup, job.get("uid"))
-                    journal = open(os.path.join(_registry(), recovery), "a", encoding="utf8")
-                old = os.path.join(backup, str(len(undo)))
-                record.write(json.dumps([os.path.basename(old), dest]) + "\n")
+        pending = list(files.items())
+        pos = 0
+        while pos < len(pending):
+            chunk = pending[pos:pos + 32]
+            pos += len(chunk)
+            records = []
+            for dest, stamp in chunk:
+                if job.get("cancelled"):
+                    raise RuntimeError("任务已取消")
+                src = os.path.join(source, os.path.relpath(dest, final))
+                _yz_pathutil.recheck_path(dest)
+                old = None
+                if os.path.lexists(dest):
+                    if not overwrite:
+                        continue
+                    if not os.path.isfile(dest):
+                        raise ValueError("目标位置被目录占用：" + dest)
+                    if backup is None:
+                        backup = tempfile.mkdtemp(prefix=".yuzip-restore-", dir=os.path.dirname(final))
+                        record = open(os.path.join(backup, "restore.jsonl"), "x", encoding="utf-8")
+                        recovery = _open_recovery(backup, job.get("uid"))
+                        journal = open(os.path.join(_registry(), recovery), "a", encoding="utf8")
+                    old = os.path.join(backup, str(len(undo) + len(records)))
+                    record.write(json.dumps([os.path.basename(old), dest]) + "\n")
+                    journal.write(json.dumps([os.path.basename(old), dest, _stamp(dest)[:4]]) + "\n")
+                records.append((dest, stamp, src, old))
+            # 恢复记录先落盘，再移动原文件；同批文件共用一次 fsync，减少逐文件刷盘。
+            if records and record:
                 record.flush()
                 os.fsync(record.fileno())
-                journal.write(json.dumps([os.path.basename(old), dest, _stamp(dest)[:4]]) + "\n")
+            if records and journal:
                 journal.flush()
                 os.fsync(journal.fileno())
-                os.replace(dest, old)
-            undo.append((dest, old, stamp))
-            if old:
+            backed = []
+            for dest, stamp, src, old in records:
+                if old:
+                    os.replace(dest, old)
+                    undo.append((dest, old, stamp))
+                    backed.append(dest)
+            if backed:
                 _sync_dir(backup)
-                _sync_dir(os.path.dirname(dest))
-            # 排他创建，检查后并发出现的文件不允许被覆盖。
-            try:
-                os.link(src, dest)
-                os.unlink(src)
-            except FileExistsError:
-                raise
-            except OSError:
-                if os.path.lexists(dest):
-                    raise
-                with open(dest, "xb"):
-                    pass
+                for directory in {os.path.dirname(dest) for dest in backed}:
+                    _sync_dir(directory)
+            for dest, stamp, src, old in records:
+                if job.get("cancelled"):
+                    raise RuntimeError("任务已取消")
+                if not old:
+                    undo.append((dest, None, stamp))
+                # 排他创建，检查后并发出现的文件不允许被覆盖。
                 try:
-                    os.replace(src, dest)
-                except BaseException:
-                    os.unlink(dest)
+                    os.link(src, dest)
+                    os.unlink(src)
+                except FileExistsError:
                     raise
-            written[dest] = _stamp(dest)
-            if written[dest][:4] != stamp[:4]:
-                raise RuntimeError("目标文件在提交期间被其他程序修改")
+                except OSError:
+                    if os.path.lexists(dest):
+                        raise
+                    with open(dest, "xb"):
+                        pass
+                    try:
+                        os.replace(src, dest)
+                    except BaseException:
+                        os.unlink(dest)
+                        raise
+                written[dest] = _stamp(dest)
+                if written[dest][:4] != stamp[:4]:
+                    raise RuntimeError("目标文件在提交期间被其他程序修改")
+            if records:
+                for directory in {os.path.dirname(dest) for dest, _, _, _ in records}:
+                    _sync_dir(directory)
         if job.get("cancelled"):
             raise RuntimeError("已停止提交，正在恢复")
         return written
@@ -279,12 +302,21 @@ def _records(uid, key):
     if key in _active_backups or len(key) != 32 or not key.isalnum():
         return
     path = os.path.join(_registry(), key)
+    # 同一恢复记录内重复的目录权限检查只向网关核实一次。
+    denied_memo = {}
+
+    def denied(target, mode):
+        token = (target, mode)
+        if token not in denied_memo:
+            denied_memo[token] = _yz_acl.acl_denied(target, uid, mode)
+        return denied_memo[token]
+
     with open(path, encoding="utf8") as src:
         owner, folder, identity = json.loads(next(src))
         if owner != str(uid) or tuple(identity) != _stamp(folder)[:2]:
             return
         _yz_pathutil.recheck_path(folder)
-        if _yz_acl.acl_denied(folder, uid, "read"):
+        if denied(folder, "read"):
             return
         for line in src:
             # 每条完整记录同步后才允许移走原件。断电产生的半行不影响此前已同步的记录。
@@ -297,8 +329,8 @@ def _records(uid, key):
             _yz_pathutil.recheck_path(old)
             _yz_pathutil.recheck_path(dest)
             if (not os.path.isfile(old) or os.path.islink(old) or _stamp(old)[:4] != tuple(stamp)
-                    or _yz_acl.acl_denied(old, uid, "read")
-                    or _yz_acl.acl_denied(os.path.dirname(dest), uid, "write")):
+                    or denied(old, "read")
+                    or denied(os.path.dirname(dest), "write")):
                 continue
             yield old, dest, stamp
 
@@ -310,19 +342,20 @@ def recoveries(uid):
             keys = os.listdir(_registry())
         except FileNotFoundError:
             return rows
-        for key in keys:
-            try:
-                paths = []
-                count = 0
-                for old, dest, _ in _records(uid, key):
-                    if count < 20:
-                        paths.append(dest)
-                    count += 1
-                if count:
-                    rows.append({"id": key, "count": count, "folder": os.path.dirname(old),
-                                 "paths": paths})
-            except (OSError, ValueError, StopIteration, RuntimeError):
-                continue
+        with _yz_acl.fresh_scope():
+            for key in keys:
+                try:
+                    paths = []
+                    count = 0
+                    for old, dest, _ in _records(uid, key):
+                        if count < 20:
+                            paths.append(dest)
+                        count += 1
+                    if count:
+                        rows.append({"id": key, "count": count, "folder": os.path.dirname(old),
+                                     "paths": paths})
+                except (OSError, ValueError, StopIteration, RuntimeError):
+                    continue
     return rows
 
 
@@ -331,10 +364,15 @@ def restore(uid, key):
     restored = []
     with _recovery_lock:
         old = None
-        for old, dest, stamp in _records(uid, key):
-            if _yz_acl.acl_denied(os.path.dirname(old), uid, "write"):
-                raise ValueError("没有恢复目录写权限")
-            restored.append(_restore_entry(dest, old, stamp, unique=True))
+        denied_memo = {}
+        with _yz_acl.fresh_scope():
+            for old, dest, stamp in _records(uid, key):
+                target = os.path.dirname(old)
+                if target not in denied_memo:
+                    denied_memo[target] = _yz_acl.acl_denied(target, uid, "write")
+                if denied_memo[target]:
+                    raise ValueError("没有恢复目录写权限")
+                restored.append(_restore_entry(dest, old, stamp, unique=True))
         if not restored:
             raise ValueError("没有可恢复的文件，请刷新并检查权限")
         # 未恢复、被修改的备份保留。只清理已空的恢复目录。
